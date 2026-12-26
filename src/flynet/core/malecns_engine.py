@@ -34,7 +34,7 @@ import re
 import sys
 import warnings
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 import numpy as np
 import torch
@@ -55,6 +55,11 @@ if sys.platform == "win32":
                 pass
 
 from flynet.core.flycellatlas_biophysics import ENGINE_BIOPHYSICS_DEFAULTS
+from flynet.core.individuality import (
+    IndividualityConfig,
+    IndividualityReport,
+    apply_developmental_variability_tables,
+)
 from flynet.data.loader import (
     LEG_NAMES_6,
     MN_POOL_NAMES,
@@ -616,6 +621,45 @@ _CANONICAL_GROUP_MAP: dict[str, str] = {
     "tubu": "TuBu",
     "ammc_a1": "AMMC_A1",
     "gfc1_4": "GFC1_4",
+    "dn_freeze": "DN_freeze",
+    "exr1": "ExR1",
+    "helicon": "ExR1",
+    "er5": "ER5",
+    "r5": "ER5",
+    "dfb_exr1_pre": "dFB_ExR1_pre",
+    "lc6g": "LC6G",
+    "lc9": "LC9",
+    "lc31": "LC31",
+    "dnp02_04_11": "DNp02_04_11",
+    "dn_foxglove": "DN_Foxglove",
+    "foxglove": "DN_Foxglove",
+    "dn_bluebell": "DN_Bluebell",
+    "bluebell": "DN_Bluebell",
+    "an_brake": "AN_Brake",
+    "brake": "AN_Brake",
+    "dnge046": "DNge046",
+    "an_flight": "AN_flight",
+    "an_loco": "AN_loco",
+    "an_walk": "AN_loco",
+    "an_reaff": "AN_reaff",
+    "an_groom": "AN_groom",
+    "sez_fdg": "SEZ_Fdg",
+    "fdg": "SEZ_Fdg",
+    "sez_in1": "SEZ_IN1",
+    "in1": "SEZ_IN1",
+    "hugin_all": "Hugin_all",
+    "hugin": "Hugin_all",
+    "sez_cibarial_cpg": "SEZ_cibarial_cpg",
+    "mn11": "MN11",
+    "mn12": "MN12",
+    "neck_mn_all": "Neck_MN_all",
+    "neck_mn": "Neck_MN",
+    "dn_gaze": "DN_gaze",
+    "amn": "aMN",
+    "ovidn": "oviDN",
+    "oviin": "oviIN",
+    "pc1_dimorphic": "pC1_dimorphic",
+    "aipg_shared": "aIPg_shared",
 }
 
 
@@ -642,6 +686,8 @@ class MaleCNSEngine:
         enable_spontaneous_minis: bool | None = None,
         quantal_tbar_mode: str | None = None,
         seed: int | None = None,
+        individual_seed: int | None = None,
+        individuality_config: IndividualityConfig | Mapping[str, Any] | None = None,
         force_rebuild: bool = False,
     ) -> None:
         cfg = config or FlyConfig()
@@ -704,6 +750,11 @@ class MaleCNSEngine:
         self.pharm_5ht_bath: float = 0.0
         self._pharm_active: bool = False
 
+        # Ectotherm chill-coma neuromuscular paralysis [0..1] & internal locomotor speed (mm/s) for DNp09 freezing gate
+        self.chill_coma_paralysis: float = 0.0
+        self._locomotor_speed_mm_s: float = 0.0
+        self.dn_lat_inh_gain: float = 1.65
+
         use_data_dir = data_dir if data_dir is not None else cfg.data_dir
         t, atlas = load_preset_tables(
             preset=self.preset,
@@ -712,6 +763,45 @@ class MaleCNSEngine:
             n_delay_bins=n_delay_bins,
             force_rebuild=force_rebuild,
         )
+
+        # Optional per-individual developmental variability (strictly zero-overhead & bit-identical when None)
+        eff_ind_seed = getattr(cfg, "individual_seed", None) if individual_seed is None else individual_seed
+        eff_ind_cfg_raw = (
+            getattr(cfg, "individuality_config", None) if individuality_config is None else individuality_config
+        )
+        if eff_ind_seed is not None:
+            ind_cfg = IndividualityConfig.from_mapping(eff_ind_cfg_raw)
+            t, ind_report = apply_developmental_variability_tables(
+                t,
+                individual_seed=eff_ind_seed,
+                config=ind_cfg,
+            )
+            self.individual_seed: int | None = int(eff_ind_seed)
+            self.individuality_config: IndividualityConfig | None = ind_cfg
+            self.individuality_report: IndividualityReport = ind_report
+        else:
+            self.individual_seed = None
+            self.individuality_config = (
+                IndividualityConfig.from_mapping(eff_ind_cfg_raw) if eff_ind_cfg_raw is not None else None
+            )
+            self.individuality_report = IndividualityReport(
+                individual_seed=None,
+                active=False,
+                n_kc_claws_rewired=0,
+                n_olf_kcs_rewired=0,
+                delta_handedness=0.0,
+                delta_dcn_asym=0.0,
+                dcn_substrate="none",
+                ei_log_mae=0.0,
+                max_kc_degree_diff=0,
+                max_kc_conductance_diff=0.0,
+                n_synapses_perturbed=0,
+                n_spiking_vth_jittered=0,
+                v_th_jitter_std_mv=0.0,
+                specimen_lr_centered=False,
+                transform_ms=0.0,
+            )
+
         self.tables_np = t
         self.atlas: dict[str, Any] = atlas
         self.num_neurons: int = int(t["n_neurons"][0])
@@ -1067,8 +1157,155 @@ class MaleCNSEngine:
         self.dpm_i = _lidx("idx_DPM")
         self.dn_i = _lidx("idx_DN")
 
+        # Brain-compartment DN-DN coordination, AN behavioral-state broadcast & defensive choice ensembles
+        self._init_dn_an_defensive_circuits(t)
+
         self._alloc_state_buffers()
         self.reset_state()
+
+    def _init_dn_an_defensive_circuits(self, t: dict[str, Any]) -> None:
+        """Resolve DN-DN lateral shunting, AN behavioral-state broadcast, and defensive action ensembles."""
+        dev = self.device
+        n = self.num_neurons
+
+        def _resolve_t(*queries: str) -> torch.Tensor:
+            parts: list[np.ndarray] = []
+            for q in queries:
+                arr = self.resolve_indices(q)
+                if len(arr) > 0:
+                    parts.append(arr)
+            if not parts:
+                return torch.zeros(0, dtype=torch.long, device=dev)
+            return torch.from_numpy(np.unique(np.concatenate(parts))).to(device=dev, dtype=torch.long)
+
+        # 7-channel DN coordination clusters:
+        # [BDN2, DNa02, MDN, DNp09_freeze, DNp01_GF, DNp02_04_11, Foxglove_Bluebell]
+        bdn2_t = _resolve_t("DNg100", "BDN2")
+        if bdn2_t.numel() == 0:
+            bdn2_t = _resolve_t("DN_forward")
+        dna02_t = _resolve_t("DNa02")
+        mdn_t = _resolve_t("MDN")
+        dnp09_t = _resolve_t("DN_freeze", "DNp09")
+        gf_t = _resolve_t("DNp01_GF", "DNp01")
+        long_esc_t = _resolve_t("DNp02_04_11", "DNp02", "DNp04", "DNp11", "DNp06")
+        fg_bb_t = _resolve_t("DN_Foxglove", "DN_Bluebell", "GNG458", "CB0890", "DNg60")
+        self._dn_coord_idx_list: tuple[torch.Tensor, ...] = (
+            bdn2_t,
+            dna02_t,
+            mdn_t,
+            dnp09_t,
+            gf_t,
+            long_esc_t,
+            fg_bb_t,
+        )
+        self._dnp09_idx_t: torch.Tensor = dnp09_t
+        self._gf_idx_t: torch.Tensor = gf_t
+        self._lc6_long_idx_t: torch.Tensor = long_esc_t
+
+        # 5-channel AN behavioral-state ensembles:
+        # [AN_loco, AN_flight, AN_groom, AN_reaff, AN_Brake]
+        an_loco_t = _resolve_t("AN_loco", "AN08B026")
+        an_flight_t = _resolve_t("AN_flight", "AN19B019")
+        an_groom_t = _resolve_t("AN_groom", "AN17A076")
+        an_reaff_t = _resolve_t("AN_reaff", "AN06B009")
+        an_brake_t = _resolve_t("AN_Brake", "AN19A018")
+        self._an_state_idx_list: tuple[torch.Tensor, ...] = (
+            an_loco_t,
+            an_flight_t,
+            an_groom_t,
+            an_reaff_t,
+            an_brake_t,
+        )
+
+        # Compact COO of authentic EM GABA/GluCl edges from brain Walk-OFF / DN-competition hubs
+        # (Foxglove, Bluebell, DNge046, DNg108, GNG013) onto competing DNs (Braun & Ramdya 2024; Sapkal 2024)
+        walkoff_np = np.unique(
+            np.concatenate(
+                [
+                    arr
+                    for arr in (
+                        self.resolve_indices("DN_Foxglove"),
+                        self.resolve_indices("DN_Bluebell"),
+                        self.resolve_indices("GNG458"),
+                        self.resolve_indices("DNg60"),
+                        self.resolve_indices("DNge046"),
+                        self.resolve_indices("DNg108"),
+                        self.resolve_indices("GNG013"),
+                    )
+                    if len(arr) > 0
+                ]
+            )
+            if True
+            else [np.zeros(0, dtype=np.int64)]
+        ) if any(
+            len(self.resolve_indices(q)) > 0
+            for q in ("DN_Foxglove", "DN_Bluebell", "GNG458", "DNg60", "DNge046", "DNg108", "GNG013")
+        ) else np.zeros(0, dtype=np.int64)
+
+        dn_np = np.asarray(t.get("idx_DN", np.zeros(0, dtype=np.int64)), dtype=np.int64)
+        if len(walkoff_np) > 0 and len(dn_np) > 0:
+            wo_mask = np.zeros(n, dtype=bool)
+            wo_mask[walkoff_np] = True
+            indptr = np.asarray(t["w_tri_indptr"], dtype=np.int64)
+            indices = np.asarray(t["w_tri_indices"], dtype=np.int64)
+            data = np.asarray(t["w_tri_data"], dtype=np.float32)
+            pre_l: list[np.ndarray] = []
+            post_l: list[np.ndarray] = []
+            w_l: list[np.ndarray] = []
+            for blk in (1, 2):
+                off = blk * n
+                for post_i in dn_np:
+                    if wo_mask[post_i]:
+                        continue
+                    s = int(indptr[off + post_i])
+                    e = int(indptr[off + post_i + 1])
+                    if e <= s:
+                        continue
+                    row_pre = indices[s:e] % n
+                    hit = wo_mask[row_pre]
+                    if np.any(hit):
+                        pre_l.append(row_pre[hit].astype(np.int64))
+                        post_l.append(np.full(int(np.sum(hit)), int(post_i), dtype=np.int64))
+                        w_l.append(data[s:e][hit].astype(np.float32))
+            if pre_l:
+                all_pre = np.concatenate(pre_l)
+                all_post = np.concatenate(post_l)
+                all_w = np.concatenate(w_l)
+                uniq_post, post_loc = np.unique(all_post, return_inverse=True)
+                self._dn_lat_pre = torch.from_numpy(all_pre).to(device=dev, dtype=torch.long)
+                self._dn_lat_post_loc = torch.from_numpy(post_loc.astype(np.int64)).to(device=dev, dtype=torch.long)
+                self._dn_lat_tgt_global = torch.from_numpy(uniq_post.astype(np.int64)).to(device=dev, dtype=torch.long)
+                self._dn_lat_w = torch.from_numpy(all_w).to(device=dev, dtype=torch.float32)
+                self._dn_lat_gld_tgt = self.g_ld.squeeze(1).index_select(0, self._dn_lat_tgt_global).clone()
+            else:
+                self._dn_lat_pre = torch.zeros(0, dtype=torch.long, device=dev)
+                self._dn_lat_post_loc = torch.zeros(0, dtype=torch.long, device=dev)
+                self._dn_lat_tgt_global = torch.zeros(0, dtype=torch.long, device=dev)
+                self._dn_lat_w = torch.zeros(0, dtype=torch.float32, device=dev)
+                self._dn_lat_gld_tgt = torch.zeros(0, dtype=torch.float32, device=dev)
+        else:
+            self._dn_lat_pre = torch.zeros(0, dtype=torch.long, device=dev)
+            self._dn_lat_post_loc = torch.zeros(0, dtype=torch.long, device=dev)
+            self._dn_lat_tgt_global = torch.zeros(0, dtype=torch.long, device=dev)
+            self._dn_lat_w = torch.zeros(0, dtype=torch.float32, device=dev)
+            self._dn_lat_gld_tgt = torch.zeros(0, dtype=torch.float32, device=dev)
+
+        # AN-recipient LAL / CX velocity-integration neurons for locomotor state broadcast
+        lal_cx_np = np.array(
+            [
+                i
+                for i, ct in enumerate(self.cell_types)
+                if ct.startswith(("LAL", "LNO", "PFN", "PFL"))
+            ],
+            dtype=np.int64,
+        )
+        self._an_lal_cx_tgt: torch.Tensor = torch.from_numpy(lal_cx_np).to(device=dev, dtype=torch.long)
+
+        # Exponential smoothing decays for DN/AN/defensive/lateral-shunt GPU traces
+        self._q_dn_coord: float = math.exp(-self.dt_ms / 35.0)
+        self._q_an_state: float = math.exp(-self.dt_ms / 45.0)
+        self._q_def_state: float = math.exp(-self.dt_ms / 25.0)
+        self._q_dn_lat_girk: float = math.exp(-self.dt_ms / 22.0)
 
     def _recompute_kinetic_decays(self) -> None:
         """Compute all exponential decay scalars/vectors scaled by ectotherm `q10_kin`."""
@@ -1134,13 +1371,40 @@ class MaleCNSEngine:
 
     def set_body_temperature_c(self, temp_c: float, *, force: bool = False) -> None:
         """Update ectotherm body temperature (`Q10 ~ 2.2` channel/synapse kinetics, `Q10 ~ 2.6` Na+/K+ pump)."""
-        t_clamped = max(4.0, min(43.0, float(temp_c)))
+        t_clamped = max(0.0, min(45.0, float(temp_c)))
         if (not force) and abs(t_clamped - self.body_temp_c) < 0.05:
             return
         self.body_temp_c = t_clamped
         t_ref = float(self.params.get("temp_ref_c", 23.0))
         self.q10_kin = float(2.2 ** ((t_clamped - t_ref) / 10.0))
         self._recompute_kinetic_decays()
+
+    def set_chill_coma_paralysis(self, level: float) -> None:
+        """Set reversible chill-coma neuromuscular paralysis level in `[0.0, 1.0]` (`0.0` = normal)."""
+        self.chill_coma_paralysis = max(0.0, min(1.0, float(level)))
+
+    def set_locomotor_speed_mm_s(self, speed_mm_s: float) -> None:
+        """Set internal locomotor walking speed (mm/s) gating `DNp09` freezing vs escape (Zacarias 2018)."""
+        val = float(speed_mm_s)
+        self._locomotor_speed_mm_s = max(0.0, val) if math.isfinite(val) else 0.0
+
+    @property
+    def locomotor_speed_mm_s(self) -> float:
+        return float(self._locomotor_speed_mm_s)
+
+    @property
+    def defensive_choice(self) -> str:
+        """Current defensive action-selection state: `'idle' | 'freeze' | 'long_takeoff' | 'short_takeoff'`."""
+        gf_r, long_r, frz_r = self.defensive_state.detach().cpu().tolist()
+        if max(gf_r, long_r, frz_r) < 5.0:
+            return "idle"
+        if gf_r >= 12.0 and gf_r >= 0.80 * long_r and gf_r >= 0.80 * frz_r:
+            return "short_takeoff"
+        if frz_r >= long_r and frz_r >= gf_r:
+            return "freeze"
+        if long_r >= gf_r:
+            return "long_takeoff"
+        return "short_takeoff"
 
     def _alloc_state_buffers(self) -> None:
         n = self.num_neurons
@@ -1276,6 +1540,13 @@ class MaleCNSEngine:
         self.c_da_ppl2 = torch.zeros(1, dtype=torch.float32, device=dev)
         self.c_tyr = torch.zeros(1, dtype=torch.float32, device=dev)
         self.oa_optic_gain = torch.ones(1, dtype=torch.float32, device=dev)
+
+        # GPU-resident DN coordination, AN state-broadcast, defensive choice & DN lateral shunting buffers
+        self.dn_coord_rates = torch.zeros(7, dtype=torch.float32, device=dev)
+        self.an_state_rates = torch.zeros(5, dtype=torch.float32, device=dev)
+        self.an_broadcast_gains = torch.zeros(4, dtype=torch.float32, device=dev)
+        self.defensive_state = torch.zeros(3, dtype=torch.float32, device=dev)
+        self._dn_lat_girk = torch.zeros(int(self._dn_lat_tgt_global.numel()), dtype=torch.float32, device=dev)
 
         self.sp_cnt = torch.zeros((n, 1), dtype=torch.int32, device=dev)
         self.sim_time_ms: float = 0.0
@@ -1719,6 +1990,14 @@ class MaleCNSEngine:
         self.c_tyr.zero_()
         self.oa_optic_gain.fill_(1.0)
 
+        self.dn_coord_rates.zero_()
+        self.an_state_rates.zero_()
+        self.an_broadcast_gains.zero_()
+        self.defensive_state.zero_()
+        self._dn_lat_girk.zero_()
+        self.chill_coma_paralysis = 0.0
+        self._locomotor_speed_mm_s = 0.0
+
         self.sp_cnt.zero_()
         self.sim_time_ms = 0.0
 
@@ -1795,6 +2074,37 @@ class MaleCNSEngine:
         if self.enable_machrb and self.n_kc > 0:
             self._gk_dend_mod.index_add_(0, self.kc_i, 0.55 * self.gk_machrb)
             self._gk_extra.index_add_(0, self.kc_i, 0.45 * self.gk_machrb)
+
+        # 3b. Brain-compartment DN-DN lateral shunting (Foxglove/Bluebell/DNge046/DNg108/GNG013 -> competing DNs)
+        #     Reflects proximal-axon / SIZ GABA_B GIRK + 1.65x Rdl/GluCla shunting on authentic EM edges (Sapkal 2024; Braun 2024)
+        if self._dn_lat_tgt_global.numel() > 0:
+            lat_drive = self._dn_lat_girk
+            lat_hill = lat_drive / (lat_drive + 0.55)
+            lat_g_tot = (self.dn_lat_inh_gain * 1.95) * self._dn_lat_gld_tgt * lat_hill
+            if self.pharm_rdl_avail < 1.0:
+                lat_g_tot = lat_g_tot * self.pharm_rdl_avail
+            self._gk_dend_mod.index_add_(0, self._dn_lat_tgt_global, (0.35 * lat_g_tot).unsqueeze(1))
+            self._gk_extra.index_add_(0, self._dn_lat_tgt_global, (0.65 * lat_g_tot).unsqueeze(1))
+
+        # 3c. Locomotor AN -> LAL/CX sub-threshold behavioral-state modulation (Chen et al. 2023; strictly 0.0 at rest)
+        if self._an_lal_cx_tgt.numel() > 0:
+            cx_b_g = 0.15 * self.an_broadcast_gains[1]
+            self._ge_mod.index_add_(
+                0,
+                self._an_lal_cx_tgt,
+                cx_b_g.expand(self._an_lal_cx_tgt.numel()).unsqueeze(1),
+            )
+
+        # 3d. Zacarias et al. (Nat. Commun. 2018) walking-speed GABAergic shunting on DNp09 freezing command
+        if self._locomotor_speed_mm_s >= 0.5 and self._dnp09_idx_t.numel() > 0:
+            v_spd = self._locomotor_speed_mm_s
+            g_shunt_dnp09 = 6.5 * (v_spd * v_spd) / (v_spd * v_spd + 16.0)
+            if self.pharm_rdl_avail < 1.0:
+                g_shunt_dnp09 *= self.pharm_rdl_avail
+            k_dnp09 = int(self._dnp09_idx_t.numel())
+            g_s_t = torch.full((k_dnp09, 1), float(g_shunt_dnp09), dtype=torch.float32, device=self.device)
+            self._gk_dend_mod.index_add_(0, self._dnp09_idx_t, 0.50 * g_s_t)
+            self._gk_extra.index_add_(0, self._dnp09_idx_t, 0.50 * g_s_t)
 
         # 4. Presynaptic axo-axonic bouton shunting & GABA_B Cav2 release gating (Dallmann et al. Nature 2025; Olsen & Wilson 2008)
         feco_shunt = (
@@ -1874,6 +2184,60 @@ class MaleCNSEngine:
         _upd(self.c_da_fb, self.q_da_fb, self.da_fb_src, 0.05 * da_scale)
         _upd(self.c_da_ppl2, self.q_da_ppl2, self.da_ppl2_src, 0.05 * da_scale)
         _upd(self.c_tyr, self.q_tyr, self.tyr_src)
+
+        # Locomotor/flight AN19B019 + AN08B026 behavioral-state broadcast into OA arousal pools (strictly 0.0 at rest)
+        oa_an_boost = self.an_broadcast_gains[0]
+        self.c_oa_vuma1.add_(oa_an_boost, alpha=0.025)
+        self.c_oa_optic.add_(oa_an_boost, alpha=0.025)
+
+    def _update_dn_an_defensive_monitors(self) -> None:
+        """Zero-sync GPU update of DN coordination, AN behavioral-state broadcasts, defensive choice & DN shunting."""
+        sp_1d = self.last_spikes
+        rate_scale = 1000.0 / max(1e-6, self.dt_ms)
+
+        # 1. 7-channel DN coordination rates (Hz)
+        q_dn = self._q_dn_coord
+        a_dn = (1.0 - q_dn) * rate_scale
+        self.dn_coord_rates.mul_(q_dn)
+        for slot_i, idx_t in enumerate(self._dn_coord_idx_list):
+            if idx_t.numel() > 0:
+                self.dn_coord_rates[slot_i].add_(sp_1d.index_select(0, idx_t).mean(), alpha=a_dn)
+
+        # 2. 5-channel AN behavioral-state rates (Hz) & 4-channel broadcast gains [oa, cx, mb_dan, visual_reaff]
+        q_an = self._q_an_state
+        a_an = (1.0 - q_an) * rate_scale
+        self.an_state_rates.mul_(q_an)
+        for slot_i, idx_t in enumerate(self._an_state_idx_list):
+            if idx_t.numel() > 0:
+                self.an_state_rates[slot_i].add_(sp_1d.index_select(0, idx_t).mean(), alpha=a_an)
+
+        r_loco = self.an_state_rates[0]
+        r_flight = self.an_state_rates[1]
+        r_reaff = self.an_state_rates[3]
+        oa_num = r_loco + 1.2 * r_flight
+        cx_num = r_loco + r_flight
+        mb_num = r_loco + 0.8 * r_flight
+        self.an_broadcast_gains[0] = torch.clamp(oa_num / (15.0 + oa_num), 0.0, 1.0)
+        self.an_broadcast_gains[1] = torch.clamp(cx_num / (18.0 + cx_num), 0.0, 1.0)
+        self.an_broadcast_gains[2] = torch.clamp(mb_num / (18.0 + mb_num), 0.0, 1.0)
+        self.an_broadcast_gains[3] = torch.clamp(r_reaff / (15.0 + r_reaff), 0.0, 1.0)
+
+        # 3. 3-channel defensive action-selection rates: [gf_short_rate, lc6_long_rate, dnp09_freeze_rate]
+        q_def = self._q_def_state
+        a_def = (1.0 - q_def) * rate_scale
+        self.defensive_state.mul_(q_def)
+        if self._gf_idx_t.numel() > 0:
+            self.defensive_state[0].add_(sp_1d.index_select(0, self._gf_idx_t).mean(), alpha=a_def)
+        if self._lc6_long_idx_t.numel() > 0:
+            self.defensive_state[1].add_(sp_1d.index_select(0, self._lc6_long_idx_t).mean(), alpha=a_def)
+        if self._dnp09_idx_t.numel() > 0:
+            self.defensive_state[2].add_(sp_1d.index_select(0, self._dnp09_idx_t).mean(), alpha=a_def)
+
+        # 4. Brain-compartment Walk-OFF / DN-competition proximal GABA_B shunting trace (authentic EM edges only)
+        if self._dn_lat_pre.numel() > 0:
+            self._dn_lat_girk.mul_(self._q_dn_lat_girk)
+            pre_sp = sp_1d.index_select(0, self._dn_lat_pre)
+            self._dn_lat_girk.index_add_(0, self._dn_lat_post_loc, pre_sp * self._dn_lat_w)
 
     def _is_pharm_active(self) -> bool:
         return bool(
@@ -2120,6 +2484,13 @@ class MaleCNSEngine:
                 self._ggap_s_tot.squeeze(1).index_add_(0, self.rect_s_u, g_r)
 
         # 6-9. TorchScript-fused Unipolar 3-Compartment + Active Channels + Pump/KCC + STP/Graded Release
+        if self.chill_coma_paralysis > 0.05:
+            eff_para_avail = self.pharm_para_avail * (1.0 - 0.88 * self.chill_coma_paralysis)
+            eff_ca_rel_avail = self.pharm_ca_rel_avail * (1.0 - 0.70 * self.chill_coma_paralysis)
+        else:
+            eff_para_avail = self.pharm_para_avail
+            eff_ca_rel_avail = self.pharm_ca_rel_avail
+
         sp, sp_f, a_eff, v_d_n, p_rel_pre, r_grade_det, r_cat_burst = _fused_unipolar_3comp_step(
             self._v_d,
             self._v_s,
@@ -2283,10 +2654,10 @@ class MaleCNSEngine:
             self.e_h,
             self.e_k,
             self.graded_rrp_beta,
-            self.pharm_para_avail,
+            eff_para_avail,
             self.pharm_cav12_avail,
             self.pharm_cav3_avail,
-            self.pharm_ca_rel_avail,
+            eff_ca_rel_avail,
             self.q_rec_stp,
             self.q_fac_stp,
         )
@@ -2312,7 +2683,8 @@ class MaleCNSEngine:
             self._sp_kc_col.copy_(sp_f.index_select(0, self.kc_i))
             self.gk_machrb.mul_(self.q_machrb).add_(torch.sparse.mm(self.w_machrb_gpu, self._sp_kc_col))
 
-        # 12. Update wireless GPCR pools from live spikes
+        # 12. Update DN/AN/defensive zero-sync GPU monitors & wireless GPCR pools from live spikes
+        self._update_dn_an_defensive_monitors()
         self._update_wireless_gpcr_pools()
 
         # 13. Update EPG compass smoothed firing trace & cumulative spike counts
@@ -2393,6 +2765,7 @@ class MaleCNSEngine:
             "c_oa_vuma1", "c_oa_optic", "c_5ht_al", "c_5ht_cx",
             "c_da_cx", "c_da_fb", "c_da_ppl2", "c_tyr",
             "oa_optic_gain", "sp_cnt",
+            "dn_coord_rates", "an_state_rates", "an_broadcast_gains", "defensive_state", "_dn_lat_girk",
             "r_homeo_hz", "s_para", "s_siz", "s_exon_l", "_homeo_sp_acc",
             "_ge_mod", "_gk_extra", "_gk_dend_mod", "_axo_presyn_gate", "_feco_hook_efference_shunt",
             "_tree_ca_branch_mean",
@@ -2413,11 +2786,16 @@ class MaleCNSEngine:
             dtype=torch.int8,
         )
         tensors["_homeo_step_mod_t"] = torch.tensor([int(self._homeo_step_mod)], dtype=torch.int64)
+        tensors["_w4_scalars_t"] = torch.tensor(
+            [float(self.chill_coma_paralysis), float(self._locomotor_speed_mm_s)],
+            dtype=torch.float64,
+        )
         return {
             "preset": self.preset,
             "num_neurons": self.num_neurons,
             "sim_time_ms": float(self.sim_time_ms),
             "body_temp_c": float(self.body_temp_c),
+            "chill_coma_paralysis": float(self.chill_coma_paralysis),
             "homeo_step_mod": int(self._homeo_step_mod),
             "seed": int(self.seed),
             "rng_state": self.gen.get_state().cpu().clone(),
@@ -2441,12 +2819,15 @@ class MaleCNSEngine:
 
         tensors = state["tensors"]
         for k, val in tensors.items():
-            if k in ("_ext_flags_t", "_homeo_step_mod_t"):
+            if k in ("_ext_flags_t", "_homeo_step_mod_t", "_w4_scalars_t"):
                 continue
             if hasattr(self, k):
-                getattr(self, k).copy_(val.to(device=self.device))
+                dst_t = getattr(self, k)
+                src_t = val.to(device=self.device)
+                if dst_t.shape == src_t.shape:
+                    dst_t.copy_(src_t)
 
-        # Backward-compat fallbacks when loading legacy v1.2 checkpoints
+        # Backward-compat fallbacks when loading legacy v1.2/v1.3 checkpoints
         if "g_ach_fast" not in tensors:
             self.g_ach_fast.copy_(self.g_ach * self.f_ach_fast)
             self.g_ach_slow.copy_(self.g_ach * self.f_ach_slow)
@@ -2462,6 +2843,24 @@ class MaleCNSEngine:
             self.s_exon_l.copy_(self._s_exon_l_base)
         if "_tree_ca_branch_mean" not in tensors:
             self._tree_ca_branch_mean.copy_(self.ca_i)
+        if "dn_coord_rates" not in tensors:
+            self.dn_coord_rates.zero_()
+        if "an_state_rates" not in tensors:
+            self.an_state_rates.zero_()
+        if "an_broadcast_gains" not in tensors:
+            self.an_broadcast_gains.zero_()
+        if "defensive_state" not in tensors:
+            self.defensive_state.zero_()
+        if "_dn_lat_girk" not in tensors:
+            self._dn_lat_girk.zero_()
+
+        if "_w4_scalars_t" in tensors:
+            w4s = tensors["_w4_scalars_t"].detach().cpu().reshape(-1).tolist()
+            self.chill_coma_paralysis = float(w4s[0]) if len(w4s) > 0 else 0.0
+            self._locomotor_speed_mm_s = float(w4s[1]) if len(w4s) > 1 else 0.0
+        else:
+            self.chill_coma_paralysis = float(state.get("chill_coma_paralysis", 0.0))
+            self._locomotor_speed_mm_s = 0.0
 
         if "_homeo_step_mod_t" in tensors:
             self._homeo_step_mod = int(tensors["_homeo_step_mod_t"].reshape(-1)[0].item())

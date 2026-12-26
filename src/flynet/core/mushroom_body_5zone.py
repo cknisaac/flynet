@@ -1321,17 +1321,36 @@ class MushroomBody5Zone(nn.Module):
         return float(v_lh), float(v_mb), float(v_net)
 
     @torch.no_grad()
-    def apply_shy_sleep_downscaling(self, delta_power: float, dt_s: float) -> None:
-        """Synaptic Homeostasis Hypothesis (Bushey, Tononi & Cirelli *Science* 2011) slow-wave renormalization.
+    def apply_shy_sleep_downscaling(
+        self,
+        delta_power: float = 0.0,
+        dt_s: float | None = None,
+        *,
+        strength: float | None = None,
+        dt_ms: float | None = None,
+    ) -> None:
+        """Stage-2 DEEP_PES Synaptic Homeostasis Hypothesis (Bushey *Science* 2011; De Vivo *Science* 2017).
 
-        Proportionally downscales labile waking `edge_w` deviations toward `w_init` while strictly
-        sparing `Orb2`-oligomerized consolidated LTM traces!
+        Applies multiplicative BRP downscaling to wake-potentiated (`edge_w > w_init`) non-`Orb2`-locked
+        synapses (preserving relative weight rank and sparing consolidated `Orb2` LTM traces), while
+        preserving labile waking depression recovery (`edge_w < w_init`).
         """
-        if self._frozen or self.n_edges == 0 or delta_power <= 1e-5:
+        eff_strength = float(delta_power if strength is None else strength)
+        if dt_ms is not None:
+            eff_dt_s = float(dt_ms) * 1e-3
+        elif dt_s is not None:
+            eff_dt_s = float(dt_s)
+        else:
+            eff_dt_s = self.dt_s
+        if self._frozen or self.n_edges == 0 or eff_strength <= 1e-5 or eff_dt_s <= 0.0:
             return
-        k_shy = float(self.params["k_shy_sleep_s"]) * float(delta_power) * float(dt_s)
-        orb_free = (1.0 - self.edge_orb2 / 0.80).clamp_min(0.0)
-        self.edge_w.add_((self.w_init - self.edge_w) * (k_shy * orb_free)).clamp_(0.0, self.w_max)
+        rate = 1.0 - math.exp(-float(self.params["k_shy_sleep_s"]) * eff_strength * eff_dt_s)
+        prot = torch.clamp(self.edge_orb2 / 0.15, 0.0, 1.0)
+        unprot = 1.0 - prot
+        is_pot = self.edge_w > self.w_init
+        w_pot = self.w_init + (self.edge_w - self.w_init) * (1.0 - rate * unprot)
+        w_rec = self.edge_w + (self.w_init - self.edge_w) * (rate * unprot)
+        self.edge_w.copy_(torch.where(is_pot, w_pot, w_rec).clamp_(0.0, self.w_max))
         self._refresh_multipliers_()
         if self._engine is not None:
             self._engine.apply_kc_mbon_multipliers(self.mult_buf)
@@ -1434,6 +1453,7 @@ class MushroomBody5Zone(nn.Module):
         zt_hour: float | None = None,
         clock_amp: float = 0.0,
         pdf_occ: float = 0.60,
+        ecdysone_20e: float = 0.12,
     ) -> torch.Tensor:
         """Advance 5-zone compartmental MB plasticity, RPE feedback & spacing cascade by 1.0 ms."""
         eng = self._engine if engine is None else engine
@@ -1508,7 +1528,16 @@ class MushroomBody5Zone(nn.Module):
         d1_loc = (self.c_da_kc * self.c_da_kc) / (self.c_da_kc * self.c_da_kc + float(p["ec50_d1_uM"]) ** 2)
         d2_loc = self.c_da_kc / (self.c_da_kc + float(p["ec50_d2_uM"]))
         zone_mod = self.zone_cable_att * (1.0 + 0.22 * d1_loc) / (1.0 + 0.85 * apl_per_kc + 0.18 * d2_loc)
-        ca_in = (kc_sp * self.kc_ca_supp_factor).unsqueeze(1) * zone_mod
+        if kc_spikes is None and eng is not None and hasattr(eng, "v_siz_mV") and hasattr(eng, "v_th"):
+            # Near-threshold SIZ depolarization (within 1.5 mV of spike threshold) on KCab axons drives
+            # localized HVA Ca2+ bouton entry (Gruntman & Turner 2013); strictly 0.0 at rest and on subthreshold noise!
+            kc_vs = eng.v_siz_mV.index_select(0, self.kc_global_i)
+            kc_vth = eng.v_th.squeeze(1).index_select(0, self.kc_global_i)
+            sub_ca = 0.12 * self.kc_is_ab_f * torch.clamp((kc_vs - (kc_vth - 1.5)) * (1.0 / 1.5), 0.0, 1.0)
+            kc_ca_drive = (kc_sp + sub_ca) * self.kc_ca_supp_factor
+        else:
+            kc_ca_drive = kc_sp * self.kc_ca_supp_factor
+        ca_in = kc_ca_drive.unsqueeze(1) * zone_mod
         if p_cav12 < 1.0:
             ca_in.mul_(p_cav12)
 
@@ -1688,7 +1717,14 @@ class MushroomBody5Zone(nn.Module):
             g_rpe_inh = float(p["rpe_fbn_gain_ns"]) * (
                 omiss_app * self.dan_pam_mask + omiss_avd * self.dan_ppl1_mask
             )
-            eng.add_external_conductance(self.dan_global_i, g_exc_nS=g_soc_exc + g_ext_exc, g_inh_nS=g_rpe_inh)
+            # Locomotor AN behavioral-state broadcast onto MB DAN excitability (Zolin et al. Nature 2021; 0.0 at rest)
+            an_bg = getattr(eng, "an_broadcast_gains", None)
+            if an_bg is not None and an_bg.numel() >= 3:
+                g_an_dan = 0.22 * an_bg[2]
+                g_dan_exc_tot = g_soc_exc + g_ext_exc + g_an_dan
+            else:
+                g_dan_exc_tot = g_soc_exc + g_ext_exc
+            eng.add_external_conductance(self.dan_global_i, g_exc_nS=g_dan_exc_tot, g_inh_nS=g_rpe_inh)
 
         k_diff = float(p["ddat_k_diff_s"])
         if da_mbon_override is None:
@@ -1749,16 +1785,27 @@ class MushroomBody5Zone(nn.Module):
 
         perk_wave = torch.clamp(self.kc_perk - 0.10, min=0.0, max=0.28) * csw_phosphatase_gate * self.kc_is_ab_f
         # Light-entrained l-LNv PDF -> PDFR Gs/cAMP maintains dCREB2 transcriptional competence (Inami et al. 2020)
+        # Adult 20E ecdysone boosts DopEcR cAMP (+25%) & EcR -> CREB -> Orb2A consolidation (1.00 -> 1.85x; Ishimoto 2009/2013)
+        e20_f = float(ecdysone_20e)
+        if abs(e20_f - 0.12) <= 1e-9:
+            dope_camp = 1.0
+            ecdysone_ltm_gain = 1.0
+            e20_deg_factor = 1.0
+        else:
+            e20_exc = max(0.0, min(1.0, (e20_f - 0.12) / 0.88))
+            dope_camp = 1.0 + 0.25 * e20_exc
+            ecdysone_ltm_gain = max(0.65, min(1.85, 1.0 + 0.85 * (e20_f - 0.12) / 0.88))
+            e20_deg_factor = 1.0 - 0.15 * e20_exc
+
         r_pdf = max(0.0, min(1.2, float(pdf_occ)))
-        creb_gain_eff = float(p["creb_gain_s"]) * (0.55 + 0.75 * r_pdf)
+        creb_gain_eff = float(p["creb_gain_s"]) * (0.55 + 0.75 * r_pdf) * ecdysone_ltm_gain
         self.kc_creb.mul_(self.q_creb).add_(perk_wave, alpha=creb_gain_eff * dt)
         creb_exc = torch.clamp(self.kc_creb - float(p["creb_spaced_thresh"]), min=0.0)
         creb_4 = (creb_exc * creb_exc) ** 2
         spaced_orb2a = creb_4 / (creb_4 + 0.12 ** 4)
         basal_seed = float(p["basal_orb2a_seed"])
-        self.kc_orb2a_seed.copy_(
-            torch.maximum(self.kc_orb2a_seed * self.q_creb, basal_seed + (1.0 - basal_seed) * spaced_orb2a)
-        )
+        orb2a_target = (basal_seed + (1.0 - basal_seed) * spaced_orb2a) * ecdysone_ltm_gain
+        self.kc_orb2a_seed.copy_(torch.maximum(self.kc_orb2a_seed * self.q_creb, orb2a_target))
 
         # Post-spaced-training 0.15 Hz MP1 (PPL101) oscillation inhibits ARM & gates LTM (Plaçais et al. 2012, 2017)
         mean_spaced_t = (spaced_orb2a * self.kc_is_ab_f).max() if self.n_kc > 0 else cam_max_kc.new_zeros(())
@@ -1815,8 +1862,8 @@ class MushroomBody5Zone(nn.Module):
                 circ_mb = 0.74 + 0.58 * max(0.0, min(1.0, float(clock_amp))) * math.exp(-(d_zt * d_zt) / (2.0 * 3.8 * 3.8))
             else:
                 circ_mb = 1.0
-            k_rut_eff = float(p["k_rut"]) * circ_mb
-            k_orb2_deg_eff = self.k_orb2_deg * max(0.65, min(1.35, 1.30 - 0.50 * r_pdf))
+            k_rut_eff = float(p["k_rut"]) * circ_mb * dope_camp
+            k_orb2_deg_eff = self.k_orb2_deg * max(0.65, min(1.35, 1.30 - 0.50 * r_pdf)) * e20_deg_factor
             replay_boost = (3.2 * max(0.0, float(replay_ripple_wave))) if int(sleep_stage) == 3 else 0.0
 
             sc = self._cg_scalars_cpu

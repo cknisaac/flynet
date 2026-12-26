@@ -272,6 +272,10 @@ DEFAULT_MUJOCO_CFG: dict[str, float] = {
     "cxtr_roll_k": 130.0,
     "cxtr_roll_b": 1.70,
     "neural_vestibular_only": 1.0,  # Route haltere hCS gaze strictly through MaleCNS SNha->neck MN when engine is bound
+    "enable_clap_and_fling": 1.0,  # Weis-Fogh dorsal clap-and-fling wing interaction (inactive at <=155 deg hover)
+    "enable_gaze_haltere": 1.0,    # 5 ms haltere Coriolis inverse-dynamics feedforward neck reflex
+    "enable_gaze_ocelli": 1.0,     # 5 ms world-frame ocellar horizon roll/pitch neck reflex
+    "enable_gaze_optomotor": 1.0,  # 15 ms visual optomotor leaky gaze-hold neck feedback
     "ttm_jump_peak_uN_per_t2": 340.0,  # Calibrated so a single 1 ms TTMn spike crests at ~485 µN bilateral takeoff force!
 }
 
@@ -301,10 +305,15 @@ _NMJ_PARAMS: dict[str, Any] = {
     "k50": np.array([0.44, 0.44, 0.41], dtype=np.float64),
     "tau_rise_ms": np.array([24.0, 9.0, 4.2], dtype=np.float64),
     "tau_fall_ms": np.array([32.0, 9.0, 5.5], dtype=np.float64),
-    # Hyperbolic Hill force-velocity max shortening speed (rad/s)
-    "vmax_rad_s": np.array([22.0, 42.0, 72.0], dtype=np.float64),
-    "hill_curvature": 1.4,
-    "tau_se_vel_ms": 3.5,
+    # C1-smooth Zajac/Full-Ahn Hill force-length and force-velocity parameters
+    "vmax_l0_s": np.array([5.5, 11.0, 21.0], dtype=np.float64),
+    "vmax_rad_s": np.array([18.1, 36.3, 69.2], dtype=np.float64),
+    "hill_a_f0": 0.25,
+    "hill_f_ecc": 1.40,
+    "hill_v_ecc50": 0.080,
+    "hill_wl": 0.45,
+    "hill_curvature": 4.0,
+    "tau_se_vel_ms": 2.0,
     # Octopamine (OA in [0, 1]) modulation
     "oa_release_gain": 0.28,
     "oa_relax_accel": 0.60,
@@ -316,15 +325,42 @@ _MUSCLE_MAX_TORQUE_UNMM = np.array(
     [360.0, 390.0, 145.0, 130.0, 75.0, 65.0, 165.0, 185.0, 130.0, 95.0, 95.0, 90.0],
     dtype=np.float64,
 )
-# Effective tip force lever arm (mm) & anatomical internal apodeme moment arm (mm; micro-CT 28-62 µm)
+# Effective tip force lever arm (mm), anatomical internal apodeme moment arm r_apo (mm), & optimal fiber length l0 (mm)
 _MUSCLE_LEVER_MM = np.array(
     [1.15, 1.15, 0.94, 0.94, 0.45, 0.45, 1.15, 1.15, 1.10, 0.85, 0.85, 0.85],
     dtype=np.float64,
 )
 _APODEME_LEVER_MM = np.array(
-    [0.058, 0.052, 0.044, 0.039, 0.028, 0.025, 0.055, 0.055, 0.048, 0.036, 0.036, 0.034],
+    [0.048, 0.044, 0.044, 0.040, 0.032, 0.026, 0.045, 0.045, 0.040, 0.030, 0.030, 0.028],
     dtype=np.float64,
 )
+_MUSCLE_L0_MM = np.array(
+    [0.195, 0.175, 0.145, 0.160, 0.115, 0.095, 0.185, 0.185, 0.160, 0.125, 0.125, 0.120],
+    dtype=np.float64,
+)
+# Bi-articular secondary joint moment arms (mm): proximal Ti_flex -> CxTr & femoral LTM -> FTi
+_BIART_TI_FLEX_CXTR_MM = 0.010
+_BIART_LTM_FTI_MM = 0.018
+_HILL_VMAX_L0_S = np.array([5.5, 11.0, 21.0], dtype=np.float64)
+_HILL_K_AF0 = 0.25
+_HILL_F_ECC = 1.40
+_HILL_V_ECC50 = (_HILL_F_ECC - 1.0) / (1.0 + 1.0 / _HILL_K_AF0)  # Exact C1 match at v=0 (0.080)
+_HILL_WL = 0.45
+_CAPSULE_MARGIN_RAD = math.radians(12.0)
+
+# Expanded non-leg organ pool count: 26 legacy + 10 gaze/neck 3-axis + 4 aMN + 2 cibarial (MN11/MN12)
+_N_ORG_POOLS = 42
+_GAZE_K_NECK = 45.0
+_GAZE_B_NECK = 0.85
+_GAZE_HALT_GAIN = 0.28
+_GAZE_K_OC = np.array([0.0, 22.0, 22.0], dtype=np.float64)
+_GAZE_K_VIS_I = 34.0
+_GAZE_K_VIS_V = 0.25
+_ANT_MAX_RAD = math.radians(18.0)
+_ANT_SLOW_MAX_RAD = math.radians(15.0)
+_ANT_FAST_MAX_RAD = math.radians(14.0)
+_ANT_TAU_SLOW_MS = 85.0
+_ANT_TAU_FAST_MS = 12.0
 _LEG_STIFFNESS_SCALE = np.array([0.88, 1.00, 0.88, 1.00, 1.16, 1.16], dtype=np.float64)  # T1 < T2 < T3
 _POOL_NEFF = np.array([
     [3.0, 2.0, 1.5],  # 0: Tr_dep
@@ -363,8 +399,46 @@ _VIB_MODES_WEIGHT = np.array([0.45, 0.35, 0.20], dtype=np.float64)
 
 
 # ---------------------------------------------------------------------------
-# Geometry & Physics Helpers
+# Geometry, Hill Muscle & Physics Helpers
 # ---------------------------------------------------------------------------
+
+def hill_force_length(l_norm: np.ndarray | float) -> np.ndarray:
+    """Active insect sarcomere force-length relation f_L(l / l_0) with f_L(1.0) == 1.0."""
+    ln = np.asarray(l_norm, dtype=np.float64)
+    return np.maximum(0.05, np.exp(-(((ln - 1.0) / _HILL_WL) ** 2)))
+
+
+def hill_force_velocity(v_norm: np.ndarray | float) -> np.ndarray:
+    """Exact C1-smooth Hill force-velocity curve f_V(v / v_max) (K_Hill = 0.25, f_ecc = 1.40, v_ecc50 = 0.080)."""
+    vn = np.asarray(v_norm, dtype=np.float64)
+    v_pos = np.maximum(0.0, vn)
+    v_neg = np.maximum(0.0, -vn)
+    f_conc = np.maximum(0.05, (1.0 - v_pos) / (1.0 + v_pos / _HILL_K_AF0))
+    f_ecc = 1.0 + (_HILL_F_ECC - 1.0) * (v_neg / (v_neg + _HILL_V_ECC50))
+    return np.where(vn >= 0.0, f_conc, f_ecc)
+
+
+def hill_passive_pe(l_norm: np.ndarray | float) -> np.ndarray:
+    """Passive parallel-elastic sarcomere force f_PE(l / l_0) (strictly 0.0 for l / l_0 <= 1.08)."""
+    ln = np.asarray(l_norm, dtype=np.float64)
+    stretch = np.maximum(0.0, ln - 1.08)
+    return 0.06 * np.expm1(np.minimum(3.0, 5.5 * stretch))
+
+
+def cuticular_capsule_stop_torque(
+    q: np.ndarray,
+    qdot: np.ndarray,
+    q_min: np.ndarray,
+    q_max: np.ndarray,
+    margin_rad: float = _CAPSULE_MARGIN_RAD,
+) -> np.ndarray:
+    """Outer-margin exponential cuticular joint-capsule end-stop torque (exact 0.0 across interior ROM)."""
+    e_hi = np.maximum(0.0, q - (q_max - margin_rad))
+    e_lo = np.maximum(0.0, (q_min + margin_rad) - q)
+    elastic = -14.0 * (np.expm1(np.minimum(3.5, 11.0 * e_hi)) - np.expm1(np.minimum(3.5, 11.0 * e_lo)))
+    damp = -0.45 * np.minimum(1.0, (e_hi + e_lo) / max(1e-6, margin_rad)) * qdot
+    return elastic + damp
+
 
 def _seg_vec(length_mm: float, angle_deg: float) -> tuple[float, float]:
     rad = math.radians(angle_deg)
@@ -1050,6 +1124,10 @@ class MuJoCoFlyBodyPort:
         self._wing_hinge_c_scale = 1.0
         self._wing_hinge_k_scale = 1.0
         self._wing_hinge_phasic_adv = 0.0
+        self.enable_clap_and_fling: bool = bool(float(self.cfg.get("enable_clap_and_fling", 1.0)) >= 0.5)
+        self.enable_gaze_haltere: bool = bool(float(self.cfg.get("enable_gaze_haltere", 1.0)) >= 0.5)
+        self.enable_gaze_ocelli: bool = bool(float(self.cfg.get("enable_gaze_ocelli", 1.0)) >= 0.5)
+        self.enable_gaze_optomotor: bool = bool(float(self.cfg.get("enable_gaze_optomotor", 1.0)) >= 0.5)
         self._seed = int(seed)
         self._rng = np.random.default_rng(self._seed)
 
@@ -1058,15 +1136,19 @@ class MuJoCoFlyBodyPort:
         self.model = mujoco.MjModel.from_xml_string(xml)
         self.data = mujoco.MjData(self.model)
 
-        # 42 leg joint addresses (6 legs x 7 joints)
-        self._all_42_q = np.array(
+        # 42 leg joint addresses & compiled MJCF limits (6 legs x 7 joints)
+        self._all_42_jids = np.array(
             [
-                self.model.jnt_qposadr[self._id(mujoco.mjtObj.mjOBJ_JOINT, f"{pref}{leg}")]
+                self._id(mujoco.mjtObj.mjOBJ_JOINT, f"{pref}{leg}")
                 for leg in LEG_NAMES_6
                 for pref in JOINT_PREFIXES_7
             ],
             dtype=np.int64,
         )
+        self._all_42_q = self.model.jnt_qposadr[self._all_42_jids].astype(np.int64, copy=True)
+        self._all_42_v = self.model.jnt_dofadr[self._all_42_jids].astype(np.int64, copy=True)
+        self._all_42_qmin = self.model.jnt_range[self._all_42_jids, 0].astype(np.float64, copy=True)
+        self._all_42_qmax = self.model.jnt_range[self._all_42_jids, 1].astype(np.float64, copy=True)
         self._thc_yaw_q = self._joint_qpos_arr("thc_yaw_")
         self._thc_yaw_v = self._joint_dof_arr("thc_yaw_")
         self._thc_pitch_q = self._joint_qpos_arr("thc_pitch_")
@@ -1184,6 +1266,7 @@ class MuJoCoFlyBodyPort:
         self._tau_fall = _NMJ_PARAMS["tau_fall_ms"].copy()
         self._tier_w = _NMJ_PARAMS["tier_weights"].copy()
         self._vmax = _NMJ_PARAMS["vmax_rad_s"].copy()
+        self._vmax_l0_s = _HILL_VMAX_L0_S.copy()
 
         # Vibration complex phasors (100-400 Hz)
         self._vib_step_z = np.exp(-1.0 / _VIB_MODES_TAU_MS + 1j * 2.0 * math.pi * _VIB_MODES_HZ * 0.001)
@@ -1229,10 +1312,14 @@ class MuJoCoFlyBodyPort:
         self._sn_uniq_idx = np.empty(0, dtype=np.int64)
         self._sn_uniq_inv = np.empty(0, dtype=np.int64)
 
-        # Non-leg 26-pool neural motor bindings & 6-ch organ sensory bindings (PO / wCS / hCS)
+        # Non-leg 42-pool neural motor/gaze/aMN bindings & 6-ch organ sensory bindings (PO / wCS / hCS)
         self._org_flat_idx = np.empty(0, dtype=np.int64)
         self._org_flat_dst = np.empty(0, dtype=np.int64)
-        self._org_pool_sizes = np.ones(26, dtype=np.float64)
+        self._org_pool_sizes = np.ones(_N_ORG_POOLS, dtype=np.float64)
+        self._neck_pool_indices: dict[str, np.ndarray] = {}
+        self._gaze_dn_indices: dict[str, np.ndarray] = {}
+        self._amn_indices: dict[str, np.ndarray] = {}
+        self._amn_extra_R_idx = np.empty(0, dtype=np.int64)
         self._org_sn_flat_idx = np.empty(0, dtype=np.int64)
         self._org_sn_flat_ch = np.empty(0, dtype=np.int64)
         self._org_sn_has_dups = False
@@ -1294,6 +1381,7 @@ class MuJoCoFlyBodyPort:
             self._oa_eff_idx,
             self._in09_19_idx,
             self._org_flat_idx,
+            self._amn_extra_R_idx,
         ):
             if arr.size > 0:
                 parts.append(arr)
@@ -1382,6 +1470,21 @@ class MuJoCoFlyBodyPort:
         self._wing_hinge_c_scale = float(max(0.05, c_scale))
         self._wing_hinge_k_scale = float(max(0.05, k_scale))
         self._wing_hinge_phasic_adv = float(np.clip(phasic_advance, -1.0, 1.0))
+
+    def set_gaze_pathways(
+        self,
+        *,
+        haltere: bool | None = None,
+        ocelli: bool | None = None,
+        optomotor: bool | None = None,
+    ) -> None:
+        """Enable or ablate individual 3-axis head-neck gaze stabilization reflex pathways."""
+        if haltere is not None:
+            self.enable_gaze_haltere = bool(haltere)
+        if ocelli is not None:
+            self.enable_gaze_ocelli = bool(ocelli)
+        if optomotor is not None:
+            self.enable_gaze_optomotor = bool(optomotor)
 
     def bind_engine(self, engine: Any) -> None:
         """Bind a duck-typed FlyNet engine for MN readouts and SN proprioception."""
@@ -1510,26 +1613,151 @@ class MuJoCoFlyBodyPort:
         wing_song_L = np.unique(np.concatenate([song_pulse_L, song_sine_L]))
         wing_song_R = np.unique(np.concatenate([song_pulse_R, song_sine_R]))
 
+        def _u(*arrs: np.ndarray) -> np.ndarray:
+            non = [a for a in arrs if a.size > 0]
+            if not non:
+                return np.empty(0, dtype=np.int64)
+            return non[0] if len(non) == 1 else np.unique(np.concatenate(non))
+
+        # Complete 44 MaleCNS Neck_MN complement (including GNG276/283/641/648/650/653 CvN neck MNs)
         neck_queries = (
-            "neck_motor", "NMN", "ADNM1 MN", "ADNM2 MN", "FNM2",
+            "Neck_MN_all", "Neck_MN", "neck_motor", "NMN",
+            "ADNM1 MN", "ADNM2 MN", "FNM2",
             "MNnm03", "MNnm07,MNnm12", "MNnm08", "MNnm09", "MNnm10", "MNnm11", "MNnm13", "MNnm14",
-            "CvN4", "CvN5", "CvN6", "CvN7", "DNg01",
+            "CvN4", "CvN5", "CvN6", "CvN7",
+            "GNG276", "GNG283", "GNG641", "GNG648", "GNG650", "GNG653",
         )
         neck_L = _resolve_query_indices(engine, neck_queries, side="L")
         neck_R = _resolve_query_indices(engine, neck_queries, side="R")
         if neck_L.size == 0 and neck_R.size == 0:
-            neck_all = _resolve_query_indices(engine, ("neck_motor", "NMN", "DNg"))
-            if neck_all.size > 0:
-                mid = max(1, neck_all.size // 2)
-                neck_L = neck_all[:mid]
-                neck_R = neck_all[mid:] if neck_all.size > 1 else neck_all
+            neck_all_fb = _resolve_query_indices(engine, ("neck_motor", "NMN", "DNg01"))
+            if neck_all_fb.size > 0:
+                mid = max(1, neck_all_fb.size // 2)
+                neck_L = neck_all_fb[:mid]
+                neck_R = neck_all_fb[mid:] if neck_all_fb.size > 1 else neck_all_fb
+        neck_all = _u(neck_L, neck_R)
+
+        # EM-segregated 3-axis bilateral neck motor pools (signed yaw, pitch, roll)
+        neck_yaw_ipsi_q = ("GNG283", "GNG276", "GNG650", "GNG653", "MNnm11", "MNnm14", "FNM2", "MNnm07,MNnm12")
+        neck_yaw_contra_q = ("ADNM1 MN", "ADNM2 MN")
+        neck_yaw_L = _u(
+            _resolve_query_indices(engine, neck_yaw_ipsi_q, side="L"),
+            _resolve_query_indices(engine, neck_yaw_contra_q, side="R"),
+        )
+        neck_yaw_R = _u(
+            _resolve_query_indices(engine, neck_yaw_ipsi_q, side="R"),
+            _resolve_query_indices(engine, neck_yaw_contra_q, side="L"),
+        )
+        if neck_yaw_L.size == 0:
+            neck_yaw_L = neck_L
+        if neck_yaw_R.size == 0:
+            neck_yaw_R = neck_R
+
+        neck_roll_ipsi_q = ("CvN6", "CvN7", "MNnm08", "MNnm09", "MNnm10", "MNnm13", "GNG648", "MNnm03")
+        neck_roll_contra_q = ("CvN5", "GNG641")
+        neck_roll_L = _u(
+            _resolve_query_indices(engine, neck_roll_ipsi_q, side="L"),
+            _resolve_query_indices(engine, neck_roll_contra_q, side="R"),
+        )
+        neck_roll_R = _u(
+            _resolve_query_indices(engine, neck_roll_ipsi_q, side="R"),
+            _resolve_query_indices(engine, neck_roll_contra_q, side="L"),
+        )
+        if neck_roll_L.size == 0:
+            neck_roll_L = neck_L
+        if neck_roll_R.size == 0:
+            neck_roll_R = neck_R
+
+        neck_pit_up = _resolve_query_indices(engine, ("CvN6", "CvN7", "MNnm09", "MNnm10", "ADNM1 MN", "ADNM2 MN"))
+        neck_pit_dn = _resolve_query_indices(engine, ("CvN5", "GNG641", "FNM2", "MNnm08", "MNnm11"))
+        if neck_pit_up.size == 0:
+            neck_pit_up = neck_L
+        if neck_pit_dn.size == 0:
+            neck_pit_dn = neck_R
+
+        # Gaze descending & visual/ocellar premotor populations (DNp15/DNHS1, DNb03, DNp20/22/28, HS/VS/H2/VCH/DCH/OCG)
+        gaze_yaw_q = ("DNp15", "DNb03", "HSN", "HSE", "HSS", "H2", "VCH", "DCH")
+        gaze_roll_q = ("DNp20", "DNp22", "DNp28", "VS", "OCG")
+        gaze_yaw_dn_L = _resolve_query_indices(engine, gaze_yaw_q, side="L")
+        gaze_yaw_dn_R = _resolve_query_indices(engine, gaze_yaw_q, side="R")
+        gaze_roll_dn_L = _resolve_query_indices(engine, gaze_roll_q, side="L")
+        gaze_roll_dn_R = _resolve_query_indices(engine, gaze_roll_q, side="R")
+
+        self._neck_pool_indices = {
+            "all": neck_all,
+            "L": neck_L,
+            "R": neck_R,
+            "yaw_L": neck_yaw_L,
+            "yaw_R": neck_yaw_R,
+            "roll_L": neck_roll_L,
+            "roll_R": neck_roll_R,
+            "pitch_up": neck_pit_up,
+            "pitch_dn": neck_pit_dn,
+        }
+        self._gaze_dn_indices = {
+            "DNp15": _resolve_query_indices(engine, ("DNp15",)),
+            "DNb03": _resolve_query_indices(engine, ("DNb03",)),
+            "DNp20": _resolve_query_indices(engine, ("DNp20",)),
+            "DNp22": _resolve_query_indices(engine, ("DNp22",)),
+            "DNp28": _resolve_query_indices(engine, ("DNp28",)),
+            "HS": _resolve_query_indices(engine, ("HSN", "HSE", "HSS")),
+            "VS": _resolve_query_indices(engine, ("VS",)),
+            "H2": _resolve_query_indices(engine, ("H2",)),
+            "VCH_DCH": _resolve_query_indices(engine, ("VCH", "DCH")),
+            "OCG": _resolve_query_indices(engine, ("OCG",)),
+            "yaw_L": gaze_yaw_dn_L,
+            "yaw_R": gaze_yaw_dn_R,
+            "roll_L": gaze_roll_dn_L,
+            "roll_R": gaze_roll_dn_R,
+        }
+
+        # Complete 13 MaleCNS antennal motor neurons (aMN, strictly excluding retinal muscle PS349)
+        ps349_idx = _resolve_query_indices(engine, ("PS349",))
+        amn_abd_q = ("GNG649", "GNG652", "PS348")
+        amn_add_q = ("GNG651", "GNG133", "GNG668")
+        amn_abd_L = _resolve_query_indices(engine, amn_abd_q, side="L")
+        amn_abd_R = _resolve_query_indices(engine, amn_abd_q, side="R")
+        amn_add_L = _resolve_query_indices(engine, amn_add_q, side="L")
+        amn_add_R = _resolve_query_indices(engine, amn_add_q, side="R")
+        amn_raw_all = _resolve_query_indices(engine, ("aMN",))
+        amn_raw_L = _resolve_query_indices(engine, ("aMN",), side="L")
+        amn_raw_R = _resolve_query_indices(engine, ("aMN",), side="R")
+        if ps349_idx.size > 0:
+            amn_raw_all = np.setdiff1d(amn_raw_all, ps349_idx, assume_unique=True)
+            amn_raw_L = np.setdiff1d(amn_raw_L, ps349_idx, assume_unique=True)
+            amn_raw_R = np.setdiff1d(amn_raw_R, ps349_idx, assume_unique=True)
+            amn_abd_L = np.setdiff1d(amn_abd_L, ps349_idx, assume_unique=True)
+            amn_abd_R = np.setdiff1d(amn_abd_R, ps349_idx, assume_unique=True)
+            amn_add_L = np.setdiff1d(amn_add_L, ps349_idx, assume_unique=True)
+            amn_add_R = np.setdiff1d(amn_add_R, ps349_idx, assume_unique=True)
+        if amn_abd_L.size == 0 and amn_raw_L.size > 0:
+            amn_abd_L = amn_raw_L
+        if amn_abd_R.size == 0 and amn_raw_R.size > 0:
+            amn_abd_R = amn_raw_R
+        amn_typed = _u(amn_abd_L, amn_abd_R, amn_add_L, amn_add_R)
+        amn_all = _u(amn_typed, amn_raw_all)
+        amn_extra_R = np.setdiff1d(amn_raw_R, amn_typed, assume_unique=True) if amn_raw_R.size > 0 else np.empty(0, dtype=np.int64)
+        self._amn_extra_R_idx = amn_extra_R
+        self._amn_indices = {
+            "all": amn_all,
+            "L": _u(amn_abd_L, amn_add_L, amn_raw_L),
+            "R": _u(amn_abd_R, amn_add_R, amn_raw_R),
+            "abd_L": amn_abd_L,
+            "abd_R": amn_abd_R,
+            "add_L": amn_add_L,
+            "add_R": amn_add_R,
+        }
 
         lptc_L = _resolve_query_indices(engine, ("LPTC",), side="L")
         lptc_R = _resolve_query_indices(engine, ("LPTC",), side="R")
         halt_L = _resolve_query_indices(engine, ("hDVM MN", "hi1 MN", "hi2 MN", "hiii2 MN", "MNhm03", "MNhm42", "MNhm43"), side="L")
         halt_R = _resolve_query_indices(engine, ("hDVM MN", "hi1 MN", "hi2 MN", "hiii2 MN", "MNhm03", "MNhm42", "MNhm43"), side="R")
+        # Separate external proboscis unfolding (MN9 rostrum + MN6/7/8 haustellum) from internal cibarial suction (MN11/MN12)
         prob_ros = _resolve_query_indices(engine, ("MN_PER", "MN9"))
-        prob_hau = _resolve_query_indices(engine, ("MN_PER", "MN9", "MN11D", "MN11V", "MN12D", "MN6", "MN7", "MN8"))
+        prob_hau_ext = _resolve_query_indices(engine, ("MN6", "MN7", "MN8"))
+        prob_hau = _u(prob_ros, prob_hau_ext) if prob_hau_ext.size > 0 else prob_ros
+        mn11_idx = _resolve_query_indices(engine, ("MN11", "MN11D", "MN11V"))
+        mn12_idx = _resolve_query_indices(engine, ("MN12", "MN12D"))
         abd_L = _resolve_query_indices(engine, ("MNad", "abdomen_motor", "fruDsx"), side="L")
         abd_R = _resolve_query_indices(engine, ("MNad", "abdomen_motor", "fruDsx"), side="R")
 
@@ -1548,8 +1776,8 @@ class MuJoCoFlyBodyPort:
             song_pulse_R,  # 11: pulse song R
             halt_L,        # 12
             halt_R,        # 13
-            prob_ros,      # 14
-            prob_hau,      # 15
+            prob_ros,      # 14: MN9 rostrum protraction
+            prob_hau,      # 15: MN9 + MN6/7/8 external haustellum (decoupled from cibarial MN11/12)
             abd_L,         # 16
             abd_R,         # 17
             steer_neg_L,   # 18: -amp brake L (i1, i2, b3)
@@ -1560,6 +1788,22 @@ class MuJoCoFlyBodyPort:
             steer_frq_R,   # 23: box stiffness/freq R
             song_sine_L,   # 24: sine song L (dPR1, TN1)
             song_sine_R,   # 25: sine song R
+            neck_yaw_L,    # 26: segregated neck yaw L
+            neck_yaw_R,    # 27: segregated neck yaw R
+            neck_roll_L,   # 28: segregated neck roll L
+            neck_roll_R,   # 29: segregated neck roll R
+            neck_pit_up,   # 30: dorsal pitch-up neck MNs
+            neck_pit_dn,   # 31: ventral pitch-down neck MNs
+            gaze_yaw_dn_L, # 32: DNp15/DNb03/HS/H2 yaw L
+            gaze_yaw_dn_R, # 33: DNp15/DNb03/HS/H2 yaw R
+            gaze_roll_dn_L,# 34: DNp20/DNp22/DNp28/VS/OCG roll L
+            gaze_roll_dn_R,# 35: DNp20/DNp22/DNp28/VS/OCG roll R
+            amn_abd_L,     # 36: aMN slow wind/visual abductors L
+            amn_abd_R,     # 37: aMN slow wind/visual abductors R
+            amn_add_L,     # 38: aMN fast mechanosensory adductors L
+            amn_add_R,     # 39: aMN fast mechanosensory adductors R
+            mn11_idx,      # 40: cibarial emptying MN11D/V telemetry
+            mn12_idx,      # 41: cibarial filling MN12D telemetry
         )
         org_idx_parts: list[np.ndarray] = []
         org_dst_parts: list[np.ndarray] = []
@@ -1612,7 +1856,7 @@ class MuJoCoFlyBodyPort:
             self._org_sn_uniq_idx = np.empty(0, dtype=np.int64)
             self._org_sn_uniq_inv = np.empty(0, dtype=np.int64)
 
-        groom_ant = _resolve_query_indices(engine, ("aDN1", "aDN2", "DNg11", "DNg12"))
+        groom_ant = _resolve_query_indices(engine, ("DNg62", "DNge078", "aDN1", "aDN2", "DNg11", "DNg12"))
         groom_post = _resolve_query_indices(engine, ("DNp13", "DNb01", "DNg27"))
         groom_all_parts = [
             arr for arr in (_resolve_query_indices(engine, ("DN_groom",)), groom_ant, groom_post) if arr.size > 0
@@ -1621,7 +1865,8 @@ class MuJoCoFlyBodyPort:
 
         self._aux_indices = {
             "escape": _resolve_query_indices(engine, ("DN_escape", "DNp01_GF", "DNp01", "TTMn")),
-            "halt": _resolve_query_indices(engine, ("DN_halt", "DNp09")),
+            "halt": _resolve_query_indices(engine, ("DN_halt", "DN_Bluebell", "DN_Foxglove", "DNg60", "GNG458", "DNg93", "DNp42")),
+            "freeze": _resolve_query_indices(engine, ("DN_freeze", "DNp09")),
             "groom": groom_all,
             "groom_ant": groom_ant,
             "groom_post": groom_post,
@@ -1771,6 +2016,10 @@ class MuJoCoFlyBodyPort:
         self.muscle_torque_uNmm = np.zeros((6, 12), dtype=np.float64)
         self.muscle_force_uN = np.zeros((6, 12), dtype=np.float64)
         self._v_short_filt = np.zeros((6, 12), dtype=np.float64)
+        self._hill_l_norm = np.ones((6, 12), dtype=np.float64)
+        self._hill_f_vel = np.ones((6, 12, 3), dtype=np.float64)
+        self._biart_tau_ft = np.zeros(6, dtype=np.float64)
+        self._biart_tau_cxtr = np.zeros(6, dtype=np.float64)
 
         # Ache-Matheson history-dependent resting angles (rad)
         self.rest_cxtr = self._rest0_cxtr.copy()
@@ -1809,8 +2058,9 @@ class MuJoCoFlyBodyPort:
         self._sn_delay = np.zeros((ASCENDING_SN_DELAY_MS, 6, 10), dtype=np.float64)
 
         # Non-leg 15-DOF organ neural, 20 kHz Machin-Pringle dSA + passive torsional resilin wing pitch & unsteady aero
-        self._org_delay = np.zeros((NMJ_DELAY_MS, 26), dtype=np.float64)
-        self._org_rates_hz = np.zeros(26, dtype=np.float64)
+        self._org_delay = np.zeros((NMJ_DELAY_MS, _N_ORG_POOLS), dtype=np.float64)
+        self._org_rates_hz = np.zeros(_N_ORG_POOLS, dtype=np.float64)
+        self._amn_extra_R_rate_hz = 0.0
         self._ifm_ca_rate_hz = np.zeros(2, dtype=np.float64)
         self._ifm_ca = np.zeros(2, dtype=np.float64)
         self._ifm_x = np.zeros(2, dtype=np.float64)
@@ -1846,6 +2096,14 @@ class MuJoCoFlyBodyPort:
         self._haltere_phase_rad = 0.0
         self._wing_env = np.zeros(2, dtype=np.float64)
         self._prev_wing_v = np.zeros(6, dtype=np.float64)
+        # Weis-Fogh dorsal clap-and-fling state
+        self._cf_prox_peak = 0.0
+        self._cf_gamma = np.zeros(2, dtype=np.float64)
+        self._cf_latched = np.zeros(2, dtype=np.float64)
+        self.aero_lift_cf_uN = 0.0
+        self.wing_dorsal_gap_min_deg = 180.0
+        self.clap_fling_active = False
+        self._aero_1ms_cf_gap_min = 180.0
         self.aero_lift_uN = 0.0
         self.aero_lift_trans_uN = 0.0
         self.aero_lift_rot_uN = 0.0
@@ -1865,7 +2123,7 @@ class MuJoCoFlyBodyPort:
         self._ifm_wcs_strain_lr = np.zeros(2, dtype=np.float64)
         self._ifm_u_mean_sub = 0.0
         self._aero_1ms_steps = 0
-        self._aero_1ms_acc = np.zeros(14, dtype=np.float64)
+        self._aero_1ms_acc = np.zeros(15, dtype=np.float64)
         self._aero_1ms_aoa_num = np.zeros(2, dtype=np.float64)
         self._aero_1ms_aoa_den = np.zeros(2, dtype=np.float64)
         self._flight_power_uW = 0.0
@@ -1882,6 +2140,26 @@ class MuJoCoFlyBodyPort:
         self._wing_freq_hz = 200.0
         self._haltere_amp_rad = 0.55 if self._engine is None else 0.15
         self._neck_mn_tau = np.zeros(3, dtype=np.float64)
+        # Closed-loop 3-axis head-neck gaze stabilization (5 ms haltere FF, 5 ms ocelli, 15 ms optomotor)
+        self._gaze_fifo_halt = np.zeros((5, 3), dtype=np.float64)
+        self._gaze_fifo_oc = np.zeros((5, 3), dtype=np.float64)
+        self._gaze_fifo_vis = np.zeros((15, 3), dtype=np.float64)
+        self._gaze_halt_th_hat = np.zeros(3, dtype=np.float64)
+        self._gaze_oc_lp = np.zeros(3, dtype=np.float64)
+        self._gaze_vis_lp = np.zeros(3, dtype=np.float64)
+        self._gaze_vis_int = np.zeros(3, dtype=np.float64)
+        self._gaze_tau_halt = np.zeros(3, dtype=np.float64)
+        self._gaze_tau_oc = np.zeros(3, dtype=np.float64)
+        self._gaze_tau_vis = np.zeros(3, dtype=np.float64)
+        self._gaze_tau_total = np.zeros(3, dtype=np.float64)
+        self._gaze_body_sq = np.zeros(3, dtype=np.float64)
+        self._gaze_ret_sq = np.zeros(3, dtype=np.float64)
+        self._gaze_slip_reduction_3axis = np.zeros(3, dtype=np.float64)
+        self._head_world_rotmat = np.eye(3, dtype=np.float64)
+        # Zero-DOF active antennal scape-pedicel ODE (13 aMNs -> slow 85 ms abductors / fast 12 ms adductors)
+        self._ant_angles_rad = np.zeros(2, dtype=np.float64)
+        self._ant_theta_slow = np.zeros(2, dtype=np.float64)
+        self._ant_theta_fast = np.zeros(2, dtype=np.float64)
         self._prob_tgt_rad = np.zeros(2, dtype=np.float64)
         self._abd_tau = np.zeros(2, dtype=np.float64)
 
@@ -1941,6 +2219,7 @@ class MuJoCoFlyBodyPort:
         self._prev_ft_qdot[:] = self.data.qvel[self._ft_v]
         self._prev_theta_fti_deg[:] = 90.0 - np.degrees(self.data.qpos[self._ft_q])
         self._prev_wing_v[:] = self.data.qvel[self._wing_v]
+        self._head_world_rotmat = self.data.xmat[self._organ_body_ids["head"]].reshape(3, 3).copy()
         self._vib_z.fill(0.0j)
         self._dfdt_uN_s.fill(0.0)
         self._claw_hyst_deg.fill(0.0)
@@ -2148,14 +2427,14 @@ class MuJoCoFlyBodyPort:
         self._jump_leg_uN[:] = self._ttm_act * ttm_profile
         self.jump_force_uN = float(self._jump_leg_uN.sum())
 
-        # Hill force-length and hyperbolic force-velocity across all 7 joint coordinate axes
+        # Hill force-length f_L(l/l0), exact C1 force-velocity f_V(v/vmax), passive f_PE & bi-articular coupling
         q_thc_y = self.data.qpos[self._thc_yaw_q] * self._retract_yaw_sign
         v_thc_y = self.data.qvel[self._thc_yaw_v] * self._retract_yaw_sign
         q_thc_p = self.data.qpos[self._thc_pitch_q]
         v_thc_p = self.data.qvel[self._thc_pitch_v]
         q_thc_r = self.data.qpos[self._thc_roll_q] * self._side_sign
         v_thc_r = self.data.qvel[self._thc_roll_v] * self._side_sign
-        q_cxtr = self.data.qpos[self._cxtr_q]
+        q_cxtr = self.data.qpos[self._cxtr_q] - self._rest0_cxtr
         v_cxtr = self.data.qvel[self._cxtr_v]
         q_cxr = self.data.qpos[self._cxtr_roll_q] * self._side_sign
         v_cxr = self.data.qvel[self._cxtr_roll_v] * self._side_sign
@@ -2176,16 +2455,30 @@ class MuJoCoFlyBodyPort:
         self._v_short_filt += a_se * (v_raw - self._v_short_filt)
         v_short = self._v_short_filt
 
-        f_len = np.exp(-((q_m / 0.85) ** 2))[:, :, None]
-        c_h = _NMJ_PARAMS["hill_curvature"]
-        v_norm = v_short[:, :, None] / self._vmax[None, None, :]
-        f_vel_conc = np.maximum(0.15, (1.0 - v_norm) / (1.0 + c_h * np.maximum(0.0, v_norm)))
-        f_vel_ecc = 1.0 + 0.35 * np.tanh(-2.0 * np.minimum(0.0, v_norm))
-        f_vel = np.where(v_norm >= 0.0, f_vel_conc, f_vel_ecc)
+        # Per-muscle normalized fiber length l/l0 & shortening speed v_fib (l0/s), with bi-articular coupling
+        dl_mm = -_APODEME_LEVER_MM[None, :] * q_m
+        dl_mm[:, 2] -= _BIART_TI_FLEX_CXTR_MM * q_cxtr   # Proximal Ti_flex crosses CxTr
+        dl_mm[:, 4] -= _BIART_LTM_FTI_MM * q_ft          # Femoral LTM crosses flexor side of FTi
+        l_norm = np.clip(1.0 + dl_mm / _MUSCLE_L0_MM[None, :], 0.45, 1.65)
 
-        act_weighted = (self.activation * self._tier_w[None, None, :] * f_len * f_vel).sum(axis=2)
+        v_fib = (_APODEME_LEVER_MM[None, :] * v_short) / _MUSCLE_L0_MM[None, :]
+        v_fib[:, 2] += (_BIART_TI_FLEX_CXTR_MM * v_short[:, 0]) / _MUSCLE_L0_MM[2]
+        v_fib[:, 4] += (_BIART_LTM_FTI_MM * v_short[:, 2]) / _MUSCLE_L0_MM[4]
+        v_norm = v_fib[:, :, None] / self._vmax_l0_s[None, None, :]
+
+        f_len = hill_force_length(l_norm)[:, :, None]
+        f_vel = hill_force_velocity(v_norm)
+        f_pe = hill_passive_pe(l_norm)
+        self._hill_l_norm[:] = l_norm
+        self._hill_f_vel[:] = f_vel
+
+        act_weighted = (self.activation * self._tier_w[None, None, :] * f_len * f_vel).sum(axis=2) + f_pe
         self.muscle_torque_uNmm[:] = act_weighted * _MUSCLE_MAX_TORQUE_UNMM[None, :]
         self.muscle_force_uN[:] = self.muscle_torque_uNmm / _MUSCLE_LEVER_MM[None, :]
+
+        # Bi-articular secondary joint torques: femoral LTM -> FTi & proximal Ti_flex -> CxTr
+        self._biart_tau_ft[:] = self.muscle_force_uN[:, 4] * _BIART_LTM_FTI_MM
+        self._biart_tau_cxtr[:] = self.muscle_force_uN[:, 2] * _BIART_TI_FLEX_CXTR_MM
 
         # Dallmann et al. (Nature 2025): segregated IN09A direction-selective efference copy for FeCO Hook gating!
         act_iso = (self.activation * self._tier_w[None, None, :]).sum(axis=2)
@@ -2205,9 +2498,9 @@ class MuJoCoFlyBodyPort:
         tau_thc_yaw = self._retract_yaw_sign * np.where(thc_active, neural_thc_yaw, synergy_yaw)
         tau_thc_pitch = t_m[:, 8]
         tau_thc_roll = self._side_sign * (t_m[:, 9] - t_m[:, 10])
-        tau_cxtr = (t_m[:, 0] - t_m[:, 1]) + 0.85 * self._jump_leg_uN
+        tau_cxtr = (t_m[:, 0] - t_m[:, 1]) + self._biart_tau_cxtr + 0.85 * self._jump_leg_uN
         tau_cxtr_roll = self._side_sign * t_m[:, 11]
-        tau_ft = (t_m[:, 2] - t_m[:, 3]) - 0.65 * self._jump_leg_uN
+        tau_ft = (t_m[:, 2] - t_m[:, 3]) + self._biart_tau_ft - 0.65 * self._jump_leg_uN
         tau_ta = t_m[:, 4] - t_m[:, 5]
 
         # Neural-first grooming driving (aDN1/aDN2/DNg12 -> T1 MNs, DNp13/DNb01/DNg27 -> T3 MNs) when bound;
@@ -2358,6 +2651,15 @@ class MuJoCoFlyBodyPort:
         self.data.qfrc_applied[self._cxtr_v] = tau_nl_cxtr
         self.data.qfrc_applied[self._ft_v] = tau_nl_ft
         self.data.qfrc_applied[self._ta_v] = tau_nl_ta
+
+        # Outer-12 deg exponential cuticular joint-capsule end-stops across all 42 leg DOFs
+        tau_cap = cuticular_capsule_stop_torque(
+            self.data.qpos[self._all_42_q],
+            self.data.qvel[self._all_42_v],
+            self._all_42_qmin,
+            self._all_42_qmax,
+        )
+        self.data.qfrc_applied[self._all_42_v] += tau_cap
 
         # Weis-Fogh (1960) & Dickinson & Lighton (Science 1995): clutch-engaged pleural wing-hinge resilin elastic recoil
         # stores & returns ~82% of wing stroke/pitch inertial reversal energy!
@@ -2557,7 +2859,7 @@ class MuJoCoFlyBodyPort:
     # -----------------------------------------------------------------------
 
     def _extract_organ_rates_1ms(self, spikes_1d: np.ndarray) -> None:
-        """Decode 26 MaleCNS non-leg motor/steering/song pools through causal 5 ms efferent FIFO."""
+        """Decode 42 MaleCNS non-leg motor/gaze/aMN/song pools through causal 5 ms efferent FIFO."""
         slot = self.t_ms % NMJ_DELAY_MS
         delayed_hz = self._org_delay[slot].copy()
 
@@ -2570,7 +2872,7 @@ class MuJoCoFlyBodyPort:
                 idx = idx[mask]
                 dst = dst[mask]
             if idx.size > 0:
-                cnts = np.bincount(dst, weights=spikes_1d[idx], minlength=26)
+                cnts = np.bincount(dst, weights=spikes_1d[idx], minlength=_N_ORG_POOLS)
                 self._org_delay[slot] = (cnts / self._org_pool_sizes) * 1000.0
             else:
                 self._org_delay[slot].fill(0.0)
@@ -2579,6 +2881,14 @@ class MuJoCoFlyBodyPort:
 
         alpha_org = 1.0 - math.exp(-1.0 / 12.0)
         self._org_rates_hz += alpha_org * (delayed_hz - self._org_rates_hz)
+
+        # Track optional untyped right aMN fallback cell without diluting typed bilateral aMN abductor symmetry
+        if n > 0 and self._amn_extra_R_idx.size > 0:
+            v_ex = self._amn_extra_R_idx[self._amn_extra_R_idx < n]
+            ex_hz = (float(np.sum(spikes_1d[v_ex])) / v_ex.size) * 1000.0 if v_ex.size > 0 else 0.0
+        else:
+            ex_hz = 0.0
+        self._amn_extra_R_rate_hz += alpha_org * (ex_hz - self._amn_extra_R_rate_hz)
 
         # Asynchronous IFM [Ca2+]_ifm kinetics (tau ~ 140 ms; Gordon & Dickinson PNAS 2006):
         # Troponin Ca2+ occupancy saturates cleanly near ~0.78-0.82 across 5-20 Hz tonic DLMn/DVMn firing!
@@ -2591,8 +2901,12 @@ class MuJoCoFlyBodyPort:
 
         r = self._org_rates_hz
         _n = lambda val, sc: (1.0 - math.exp(-val / sc)) if val > 0.0 else 0.0
-        a_nL, a_nR = _n(r[0], 60.0), _n(r[1], 60.0)
         a_lptc_L, a_lptc_R = _n(r[2], 80.0), _n(r[3], 80.0)
+        a_nyL, a_nyR = _n(r[26], 60.0), _n(r[27], 60.0)
+        a_nrL, a_nrR = _n(r[28], 60.0), _n(r[29], 60.0)
+        a_npU, a_npD = _n(r[30], 60.0), _n(r[31], 60.0)
+        a_gyL, a_gyR = _n(r[32], 60.0), _n(r[33], 60.0)
+        a_grL, a_grR = _n(r[34], 60.0), _n(r[35], 60.0)
 
         # Signed 18-MN wing sclerite steering map (Melis & Dickinson Nature 2024; Whitehead Science 2022)
         a_posL, a_posR = _n(r[6], 35.0), _n(r[7], 35.0)     # b1, b2, iii1 (+amp, +forward stroke offset)
@@ -2640,10 +2954,23 @@ class MuJoCoFlyBodyPort:
         a_ph = _n(max(r[14], r[15]), 42.0)
         a_abL, a_abR = _n(r[16], 50.0), _n(r[17], 50.0)
 
-        # 1. Neck motor + optokinetic torques (µN*mm)
-        self._neck_mn_tau[0] = 28.0 * (a_nL - a_nR) + 10.0 * (a_lptc_L - a_lptc_R)
-        self._neck_mn_tau[1] = 16.0 * (0.5 * (a_nL + a_nR))
-        self._neck_mn_tau[2] = 20.0 * (a_nR - a_nL)
+        # 1. Segregated 3-axis Neck MN + Gaze DN/LPTC/OCG torques (µN*mm; signed yaw, pitch, roll)
+        self._neck_mn_tau[0] = 28.0 * (a_nyL - a_nyR) + 10.0 * (a_gyL - a_gyR) + 6.0 * (a_lptc_L - a_lptc_R)
+        self._neck_mn_tau[1] = 22.0 * (a_npD - a_npU)
+        self._neck_mn_tau[2] = 24.0 * (a_nrR - a_nrL) + 10.0 * (a_grR - a_grL)
+
+        # 1b. Zero-DOF active antennal scape-pedicel ODE (slow 85 ms wind/visual abductors vs fast 12 ms adductors)
+        r_abd_L = float(r[36])
+        r_abd_R = max(float(r[37]), self._amn_extra_R_rate_hz)
+        r_add_L = float(r[38])
+        r_add_R = float(r[39])
+        a_abd = np.array([_n(r_abd_L, 45.0), _n(r_abd_R, 45.0)], dtype=np.float64)
+        a_add = np.array([_n(r_add_L, 45.0), _n(r_add_R, 45.0)], dtype=np.float64)
+        a_slow = 1.0 - math.exp(-1.0 / _ANT_TAU_SLOW_MS)
+        a_fast = 1.0 - math.exp(-1.0 / _ANT_TAU_FAST_MS)
+        self._ant_theta_slow += a_slow * (_ANT_SLOW_MAX_RAD * a_abd - self._ant_theta_slow)
+        self._ant_theta_fast += a_fast * (-_ANT_FAST_MAX_RAD * a_add - self._ant_theta_fast)
+        self._ant_angles_rad[:] = np.clip(self._ant_theta_slow + self._ant_theta_fast, -_ANT_MAX_RAD, _ANT_MAX_RAD)
 
         # 2. Flight vs neural courtship mode detection
         caL = max(self._ifm_ca[0], a_wdL)
@@ -2779,8 +3106,86 @@ class MuJoCoFlyBodyPort:
         self._haltere_omega_hat[1] += a_gyro * (oy - self._haltere_omega_hat[1])
         self._haltere_omega_hat[2] += a_gyro * (oz - self._haltere_omega_hat[2])
 
+    def _step_gaze_stabilization_1ms(self) -> None:
+        """Advance Nyquist-stable 2-loop 3-axis gaze controller (5 ms haltere FF, 5 ms ocelli, 15 ms optomotor)."""
+        r_th = self.data.xmat[self._thorax_body_id].reshape(3, 3)
+        r_head = self.data.xmat[self._organ_body_ids["head"]].reshape(3, 3)
+        self._head_world_rotmat = r_head.copy()
+
+        adr = self._thorax_angvel_adr
+        w_world = self.data.sensordata[adr : adr + 3]
+        w_body = r_th.T @ w_world
+        # Axis order: [0=yaw (Z), 1=pitch (Y), 2=roll (X)] matching _neck_q / _neck_v / _act_neck
+        omega_body_ypr = np.array([float(w_body[2]), float(w_body[1]), float(w_body[0])], dtype=np.float64)
+        qdot_neck_ypr = self.data.qvel[self._neck_v].astype(np.float64, copy=False)
+        omega_ret_ypr = omega_body_ypr + qdot_neck_ypr
+
+        # World zenith [0, 0, 1] in head frame is row 2 of R_head_world
+        z_head = r_head[2, :]
+        pitch_w = math.atan2(-float(z_head[0]), float(z_head[2]))
+        roll_w = math.atan2(float(z_head[1]), float(z_head[2]))
+        th_oc_ypr = np.array([0.0, pitch_w, roll_w], dtype=np.float64)
+
+        oh_ypr = np.array(
+            [float(self._haltere_omega_hat[2]), float(self._haltere_omega_hat[1]), float(self._haltere_omega_hat[0])],
+            dtype=np.float64,
+        )
+
+        # Causal ring-buffer FIFOs: 5 ms haltere & ocellar latency, 15 ms visual optomotor latency
+        slot5 = self.t_ms % 5
+        slot15 = self.t_ms % 15
+        oh_del = self._gaze_fifo_halt[slot5].copy()
+        oc_del = self._gaze_fifo_oc[slot5].copy()
+        vis_del = self._gaze_fifo_vis[slot15].copy()
+        self._gaze_fifo_halt[slot5] = oh_ypr
+        self._gaze_fifo_oc[slot5] = th_oc_ypr
+        self._gaze_fifo_vis[slot15] = omega_ret_ypr
+
+        # 1. Fast 5 ms haltere inverse-dynamics feedforward (zero DC drift, open-loop stable)
+        self._gaze_halt_th_hat = math.exp(-1.0 / 120.0) * self._gaze_halt_th_hat + oh_del * 1e-3
+        if self.enable_gaze_haltere:
+            self._gaze_tau_halt[:] = -_GAZE_HALT_GAIN * (
+                _GAZE_K_NECK * self._gaze_halt_th_hat + _GAZE_B_NECK * oh_del
+            )
+        else:
+            self._gaze_tau_halt.fill(0.0)
+
+        # 2. Fast 5 ms world-frame ocellar horizon reflex (roll & pitch only)
+        a_oc = 1.0 - math.exp(-1.0 / 2.5)
+        self._gaze_oc_lp += a_oc * (oc_del - self._gaze_oc_lp)
+        if self.enable_gaze_ocelli:
+            self._gaze_tau_oc[:] = -_GAZE_K_OC * self._gaze_oc_lp
+        else:
+            self._gaze_tau_oc.fill(0.0)
+
+        # 3. 15 ms visual optomotor leaky gaze-hold (K_vis_v = 0.25 < b_neck = 0.85 -> >60 deg phase margin)
+        a_vis = 1.0 - math.exp(-1.0 / 6.0)
+        self._gaze_vis_lp += a_vis * (vis_del - self._gaze_vis_lp)
+        self._gaze_vis_int = math.exp(-1.0 / 240.0) * self._gaze_vis_int + self._gaze_vis_lp * 1e-3
+        if self.enable_gaze_optomotor:
+            self._gaze_tau_vis[:] = -(_GAZE_K_VIS_I * self._gaze_vis_int + _GAZE_K_VIS_V * self._gaze_vis_lp)
+        else:
+            self._gaze_tau_vis.fill(0.0)
+
+        self._gaze_tau_total[:] = np.clip(
+            self._gaze_tau_halt + self._gaze_tau_oc + self._gaze_tau_vis,
+            -80.0,
+            80.0,
+        )
+
+        # Running 200 ms RMS retinal slip reduction telemetry per axis
+        a_rms = 1.0 - math.exp(-1.0 / 200.0)
+        self._gaze_body_sq += a_rms * (omega_body_ypr * omega_body_ypr - self._gaze_body_sq)
+        self._gaze_ret_sq += a_rms * (omega_ret_ypr * omega_ret_ypr - self._gaze_ret_sq)
+        for ax_i in range(3):
+            if self._gaze_body_sq[ax_i] > 1e-4:
+                red = 1.0 - math.sqrt(max(0.0, self._gaze_ret_sq[ax_i]) / self._gaze_body_sq[ax_i])
+                self._gaze_slip_reduction_3axis[ax_i] = float(np.clip(red, -1.0, 1.0))
+            else:
+                self._gaze_slip_reduction_3axis[ax_i] = 0.0
+
     def _compute_wing_aerodynamics(self) -> tuple[float, float]:
-        """Finalize 1 ms unsteady LEV/Kramer/wake-capture/ground-effect aero telemetry from 20 kHz integrator."""
+        """Finalize 1 ms unsteady LEV/Kramer/wake-capture/clap-and-fling/ground-effect aero telemetry."""
         if self._aero_1ms_steps > 0:
             inv_n = 1.0 / float(self._aero_1ms_steps)
             acc = self._aero_1ms_acc
@@ -2798,6 +3203,11 @@ class MuJoCoFlyBodyPort:
             p_flight_mean = float(acc[11] * inv_n)
             wcs_l = float(acc[12] * inv_n)
             wcs_r = float(acc[13] * inv_n)
+            self.aero_lift_cf_uN = float(acc[14] * inv_n)
+            self.wing_dorsal_gap_min_deg = float(self._aero_1ms_cf_gap_min)
+            self.clap_fling_active = bool(
+                self.enable_clap_and_fling and (self.aero_lift_cf_uN > 0.05 or self.wing_dorsal_gap_min_deg < 22.0)
+            )
 
             self._aero_drag_power_uW = p_aero_mean
             self._aero_mech_power_uW = p_aero_mean
@@ -2823,6 +3233,9 @@ class MuJoCoFlyBodyPort:
         self.aero_lift_trans_uN = 0.0
         self.aero_lift_rot_uN = 0.0
         self.aero_lift_wc_uN = 0.0
+        self.aero_lift_cf_uN = 0.0
+        self.wing_dorsal_gap_min_deg = 180.0
+        self.clap_fling_active = False
         self.aero_thrust_uN = 0.0
         self.aero_side_force_uN = 0.0
         self.aero_yaw_torque_uN_mm = 0.0
@@ -2937,20 +3350,30 @@ class MuJoCoFlyBodyPort:
             self._wing_theta_dot *= math.exp(-dt_s / 0.002)
             self._wing_gamma *= math.exp(-dt_s / 0.002)
             self._wing_gamma_rev *= math.exp(-dt_s / 0.002)
+            self._cf_gamma *= math.exp(-dt_s / 0.00110)
+            self._cf_prox_peak = 0.0
+            self._cf_latched.fill(0.0)
             self.aero_ground_effect_factor = g_z
             return
+
+        cf_decay = math.exp(-dt_ifm / 0.00110)
+        cf_kj_pref = _RHO_AIR_G_MM3 * (0.75 * _WING_SPAN_MM)
+        half_pi = 0.5 * math.pi
+        use_cf = self.enable_clap_and_fling
 
         for _ in range(n_ifm):
             self._ifm_sim_t_s += dt_ifm
             x_diff = self._ifm_x[1] - self._ifm_x[0]
             w_omega = max(600.0, 2.0 * math.pi * self._wing_freq_hz)
 
-            fz_s = fl_s = fr_s = fw_s = fx_s = fy_s = tx_s = ty_s = tz_s = 0.0
+            fz_s = fl_s = fr_s = fw_s = fcf_s = fx_s = fy_s = tx_s = ty_s = tz_s = 0.0
             pa_s = pin_s = 0.0
             wcs_s0 = wcs_s1 = 0.0
             u_pair = 0.0
 
-            for s_i, side_sign in ((0, +1.0), (1, -1.0)):
+            # Pass 1: advance bilateral Machin-Pringle dSA stroke kinematics so both wings share synchronous dorsal gap
+            wing_kin: list[tuple[float, float, float, float, float, float, float, float, float]] = []
+            for s_i in (0, 1):
                 ca_g = ca_pair[s_i]
                 x = self._ifm_x[s_i]
                 v = self._ifm_v[s_i]
@@ -2976,8 +3399,8 @@ class MuJoCoFlyBodyPort:
                 self._ifm_v[s_i] = v_new
                 self._ifm_x[s_i] = x_new
 
-                # Stroke & figure-8 deviation kinematics (A_phi ~ 1.225 rad -> ~140 deg p-p hover)
-                amp_phi = float(np.clip(1.225 + self._wing_steer_amp[s_i], 0.30, 1.42))
+                # Stroke & figure-8 deviation kinematics (upper clip 1.48 rad -> 169.6 deg maximal escape clap-and-fling)
+                amp_phi = float(np.clip(1.225 + self._wing_steer_amp[s_i], 0.30, 1.48))
                 phi_center = float(np.clip(1.35 + self._wing_steer_off[s_i], 0.55, 1.85))
                 phi = phi_center + amp_phi * x_new
                 phi_dot = amp_phi * v_new
@@ -2996,8 +3419,34 @@ class MuJoCoFlyBodyPort:
                 drv_s = self._wing_drive_L if s_i == 0 else self._wing_drive_R
                 clutch_g = min(1.0, max(0.0, max(abs(x_new), drv_s) / 0.25))
                 sub_res_peak = max(sub_res_peak, 82.0 * clutch_g * abs(phi - phi_center))
+                wing_kin.append((x_new, amp_phi, phi_center, phi, phi_dot, phi_ddot, dev, dev_dot, acc))
 
-                # Stroke reversal tracking for Wagner starting vortex & Dickinson wake-capture
+            # Bilateral Weis-Fogh dorsal gap & smoothstep proximity gate (22 deg -> 10 deg; exact 0.0 at 140 deg hover!)
+            phi_tilde_L = max(-half_pi, min(half_pi, -wing_kin[0][1] * wing_kin[0][0]))
+            phi_tilde_R = max(-half_pi, min(half_pi, -wing_kin[1][1] * wing_kin[1][0]))
+            dorsal_gap_rad = max(0.0, math.pi - (phi_tilde_L + phi_tilde_R))
+            dorsal_gap_deg = math.degrees(dorsal_gap_rad)
+            if dorsal_gap_deg < self._aero_1ms_cf_gap_min:
+                self._aero_1ms_cf_gap_min = dorsal_gap_deg
+
+            if use_cf and dorsal_gap_deg < 22.0:
+                u_cf = max(0.0, min(1.0, (22.0 - dorsal_gap_deg) / 12.0))
+                p_cf = u_cf * u_cf * (3.0 - 2.0 * u_cf)
+                if p_cf > self._cf_prox_peak:
+                    self._cf_prox_peak = p_cf
+            else:
+                p_cf = 0.0
+
+            # Clear dorsal proximity peak once both wings pass ventral midstroke
+            if wing_kin[0][0] > 0.20 and wing_kin[1][0] > 0.20:
+                self._cf_prox_peak = 0.0
+
+            # Pass 2: unsteady LEV, Kramer, wake-capture, Weis-Fogh clap-and-fling & passive torsional pitch ODE
+            for s_i, side_sign in ((0, +1.0), (1, -1.0)):
+                x_new, amp_phi, phi_center, phi, phi_dot, phi_ddot, dev, dev_dot, _acc = wing_kin[s_i]
+                self._cf_gamma[s_i] *= cf_decay
+
+                # Stroke reversal tracking for Wagner starting vortex, wake-capture & Weis-Fogh fling latch
                 sgn_phi = 1.0 if phi_dot >= 0.0 else -1.0
                 th = self._wing_theta[s_i]
                 th_dot = self._wing_theta_dot[s_i]
@@ -3007,14 +3456,23 @@ class MuJoCoFlyBodyPort:
                     self._wing_t_rev_s[s_i] = 0.0
                     self._wing_rev_pitch_deg[s_i] = math.degrees(sgn_phi * th)
                     self._prev_phi_sign[s_i] = sgn_phi
+                    if use_cf and sgn_phi > 0.0 and x_new < 0.0 and self._cf_prox_peak > 0.0:
+                        # Dorsal reversal fling-vortex circulation latch (gamma_cf = 1.32, tau = 1.10 ms)
+                        self._cf_gamma[s_i] = 1.32 * self._cf_prox_peak * _WING_CHORD_MM * (_WING_R2_MM * w_omega * amp_phi)
+                        self._cf_latched[s_i] = self._cf_prox_peak
+                    elif sgn_phi < 0.0 and x_new > 0.0:
+                        # Ventral reversal clears downstroke fling latch
+                        self._cf_latched[s_i] = 0.0
+                        self._cf_gamma[s_i] = 0.0
 
                 # Signed geometric angle of attack alpha_eff in [0.02, pi - 0.02]
                 alpha_eff = min(math.pi - 0.02, max(0.02, 0.5 * math.pi - sgn_phi * th))
                 alpha_tilde = min(alpha_eff, math.pi - alpha_eff)
                 sigma_alpha = 1.0 if alpha_eff <= 0.5 * math.pi else -1.0
 
-                # 1. LEV delayed stall + Wagner starting vortex + near-ground G(z) (ZERO 1.28 hack!)
-                wagner = 1.0 - 0.22 * math.exp(-abs(phi - self._wing_rev_phi[s_i]) / 0.28)
+                # 1. LEV delayed stall + Wagner starting vortex (suppressed during dorsal fling) + near-ground G(z)
+                wag_scale = (1.0 - 0.85 * self._cf_latched[s_i]) if (use_cf and sgn_phi > 0.0) else 1.0
+                wagner = 1.0 - 0.22 * wag_scale * math.exp(-abs(phi - self._wing_rev_phi[s_i]) / 0.28)
                 cl_raw = 0.225 + 1.58 * math.sin(2.13 * alpha_tilde - deg72)
                 cl = sigma_alpha * cl_raw * wagner * g_z
                 cd = max(0.05, 1.92 - 1.55 * math.cos(2.04 * alpha_tilde - deg982)) * (1.0 + 0.12 * (g_z - 1.0))
@@ -3024,6 +3482,19 @@ class MuJoCoFlyBodyPort:
                 q_dyn = half_rho_s * (u_t * u_t)
                 f_l_tr = q_dyn * cl
                 f_d_tr = q_dyn * cd
+
+                # 1b. Weis-Fogh Kutta-Joukowski fling lift (downstroke) & dorsal clap-squeeze impulse (upstroke)
+                if use_cf:
+                    if sgn_phi > 0.0 and self._cf_gamma[s_i] > 1e-9:
+                        f_l_cf = cf_kj_pref * u_t * self._cf_gamma[s_i] * math.sin(alpha_tilde) * g_z
+                    elif sgn_phi < 0.0 and p_cf > 0.0:
+                        f_l_cf = 0.16 * p_cf * max(0.0, f_l_tr)
+                    else:
+                        f_l_cf = 0.0
+                    if f_l_cf > 0.0:
+                        f_d_tr += 0.32 * f_l_cf
+                else:
+                    f_l_cf = 0.0
 
                 # 2. Bound LEV circulation & Dickinson (1999) wake-capture impulse at reversals
                 self._wing_gamma[s_i] += a_gamma * (0.5 * u_t * _WING_CHORD_MM * max(0.0, cl_raw) - self._wing_gamma[s_i])
@@ -3082,7 +3553,7 @@ class MuJoCoFlyBodyPort:
                 self._aero_1ms_aoa_den[s_i] += w_aoa
 
                 # CoM-trimmed 6-DOF aerodynamic wrench (uN, uN*mm)
-                f_z = f_l_tr + f_l_rot + f_l_wc
+                f_z = f_l_tr + f_l_rot + f_l_wc + f_l_cf
                 f_x = max(0.0, f_z) * (sin_tilt + 0.35 * self._wing_steer_off[s_i]) + 0.08 * f_d_tr * math.sin(max(0.0, phi))
                 f_y = -side_sign * max(0.0, f_z) * math.sin(dev - dev_rest) * 0.35
 
@@ -3102,6 +3573,7 @@ class MuJoCoFlyBodyPort:
                 fl_s += f_l_tr
                 fr_s += f_l_rot
                 fw_s += f_l_wc
+                fcf_s += f_l_cf
                 fx_s += f_x
                 fy_s += f_y
                 tx_s += tau_x
@@ -3146,6 +3618,7 @@ class MuJoCoFlyBodyPort:
             acc_1[11] += p_flight_eff
             acc_1[12] += wcs_s0
             acc_1[13] += wcs_s1
+            acc_1[14] += fcf_s
 
         inv_sub = 1.0 / float(n_ifm)
         self._aero_body_wrench[:] = sub_wrench * inv_sub
@@ -3177,18 +3650,10 @@ class MuJoCoFlyBodyPort:
         self.data.ctrl[self._act_haltere[0]] = ah_ff + 15.0 * (qh_tgt - q_hL) + 0.018 * (vh_tgt - v_hL)
         self.data.ctrl[self._act_haltere[1]] = ah_ff + 15.0 * (qh_tgt - q_hR) + 0.018 * (vh_tgt - v_hR)
 
-        # 3. 3-DOF Head & Neck: MaleCNS neck MNs (neural hCS -> neck MN loop when engine bound; fallback only if unbound)
-        use_python_vest = (self._engine is None) or (float(self.cfg.get("neural_vestibular_only", 1.0)) < 0.5)
-        if use_python_vest:
-            oh = self._haltere_omega_hat
-            tau_vest_yaw = -6.0 * float(np.clip(oh[2], -8.0, 8.0))
-            tau_vest_pitch = -6.0 * float(np.clip(oh[1], -8.0, 8.0))
-            tau_vest_roll = -6.0 * float(np.clip(oh[0], -8.0, 8.0))
-        else:
-            tau_vest_yaw = tau_vest_pitch = tau_vest_roll = 0.0
-        self.data.ctrl[self._act_neck[0]] = self._neck_mn_tau[0] + tau_vest_yaw
-        self.data.ctrl[self._act_neck[1]] = self._neck_mn_tau[1] + tau_vest_pitch
-        self.data.ctrl[self._act_neck[2]] = self._neck_mn_tau[2] + tau_vest_roll
+        # 3. 3-DOF Head & Neck: segregated 44-Neck_MN neural drive + 2-loop 3-axis gaze stabilization
+        self.data.ctrl[self._act_neck[0]] = float(np.clip(self._neck_mn_tau[0] + self._gaze_tau_total[0], -80.0, 80.0))
+        self.data.ctrl[self._act_neck[1]] = float(np.clip(self._neck_mn_tau[1] + self._gaze_tau_total[1], -80.0, 80.0))
+        self.data.ctrl[self._act_neck[2]] = float(np.clip(self._neck_mn_tau[2] + self._gaze_tau_total[2], -80.0, 80.0))
 
         # 4. 2 x 3-DOF Wings (mirror 20 kHz passive torsional pitch + dSA stroke, OR spike-driven courtship song)
         dev_rest = math.radians(5.0)
@@ -3536,6 +4001,14 @@ class MuJoCoFlyBodyPort:
         abd_ang = self.data.qpos[self._abd_q].astype(np.float32)
 
         body_pose["head_angles_rad"] = head_ang
+        body_pose["head_world_rotmat"] = self._head_world_rotmat.astype(np.float32)
+        body_pose["gaze_slip_reduction_3axis"] = self._gaze_slip_reduction_3axis.astype(np.float32)
+        body_pose["gaze_haltere_torque_uNmm"] = self._gaze_tau_halt.astype(np.float32)
+        body_pose["gaze_ocellar_torque_uNmm"] = self._gaze_tau_oc.astype(np.float32)
+        body_pose["gaze_optomotor_torque_uNmm"] = self._gaze_tau_vis.astype(np.float32)
+        ant_ang_f32 = self._ant_angles_rad.astype(np.float32)
+        body_pose["antennal_angles_rad"] = ant_ang_f32
+        body_pose["antenna_angles_rad"] = ant_ang_f32.copy()
         body_pose["wing_angles_rad"] = wing_ang
         body_pose["haltere_angles_rad"] = halt_ang
         body_pose["proboscis_angles_rad"] = prob_ang
@@ -3545,7 +4018,14 @@ class MuJoCoFlyBodyPort:
         body_pose["aero_lift_trans_uN"] = float(self.aero_lift_trans_uN)
         body_pose["aero_lift_rot_uN"] = float(self.aero_lift_rot_uN)
         body_pose["aero_lift_wc_uN"] = float(self.aero_lift_wc_uN)
+        body_pose["aero_lift_cf_uN"] = float(self.aero_lift_cf_uN)
+        body_pose["aero_lift_clap_fling_uN"] = float(self.aero_lift_cf_uN)
+        body_pose["wing_dorsal_gap_deg"] = float(self.wing_dorsal_gap_min_deg)
+        body_pose["wing_dorsal_gap_min_deg"] = float(self.wing_dorsal_gap_min_deg)
+        body_pose["clap_fling_active"] = bool(self.clap_fling_active)
         body_pose["aero_ground_effect_factor"] = float(self.aero_ground_effect_factor)
+        body_pose["mn11_rate_hz"] = float(self._org_rates_hz[40])
+        body_pose["mn12_rate_hz"] = float(self._org_rates_hz[41])
         body_pose["aero_thrust_uN"] = float(self.aero_thrust_uN)
         body_pose["aero_side_force_uN"] = float(self.aero_side_force_uN)
         body_pose["aero_yaw_torque_uN_mm"] = float(self.aero_yaw_torque_uN_mm)
@@ -3604,7 +4084,7 @@ class MuJoCoFlyBodyPort:
             turn=turn,
             lateral=lateral,
             escape_jump=max(_norm_aux("escape", 50.0), float(np.clip(self.jump_force_uN / 480.0, 0.0, 1.0))),
-            freeze_halt=_norm_aux("halt", 60.0),
+            freeze_halt=max(_norm_aux("halt", 60.0), _norm_aux("freeze", 60.0)),
             groom=_norm_aux("groom", 60.0),
             wing_left=phys_wing_L,
             wing_right=phys_wing_R,
@@ -3761,6 +4241,7 @@ class MuJoCoFlyBodyPort:
         self._aero_1ms_acc.fill(0.0)
         self._aero_1ms_aoa_num.fill(0.0)
         self._aero_1ms_aoa_den.fill(0.0)
+        self._aero_1ms_cf_gap_min = 180.0
 
         # Sub-stepped MuJoCo integration (2 x 0.5 ms) with passive cuticular recoil,
         # 15-DOF organ actuators, haltere Coriolis gyro, tarsal adhesion & wing aerodynamics
@@ -3778,6 +4259,9 @@ class MuJoCoFlyBodyPort:
         warm_saved = self.data.qacc_warmstart.copy()
         mujoco.mj_forward(self.model, self.data)
         self.data.qacc_warmstart[:] = warm_saved
+
+        # Advance 1 ms causal 3-axis head-neck gaze stabilization controller (5 ms haltere/ocelli, 15 ms optomotor)
+        self._step_gaze_stabilization_1ms()
 
         self.t_ms += 1
         self._sense_1ms(refresh_contacts=True)
@@ -3997,6 +4481,9 @@ class MuJoCoFlyBodyPort:
             "muscle_torque_uNmm": self.muscle_torque_uNmm.copy(),
             "muscle_force_uN": self.muscle_force_uN.copy(),
             "v_short_filt": self._v_short_filt.copy(),
+            "hill_l_norm": self._hill_l_norm.copy(),
+            "hill_f_vel": self._hill_f_vel.copy(),
+            "biart_tau": np.vstack([self._biart_tau_ft, self._biart_tau_cxtr]).copy(),
             "rest_cxtr": self.rest_cxtr.copy(),
             "rest_ft": self.rest_ft.copy(),
             "rest_ta": self.rest_ta.copy(),
@@ -4106,6 +4593,42 @@ class MuJoCoFlyBodyPort:
             "neck_mn_tau": self._neck_mn_tau.copy(),
             "prob_tgt_rad": self._prob_tgt_rad.copy(),
             "abd_tau": self._abd_tau.copy(),
+            # Clap-and-fling, 3-axis gaze stabilization & zero-DOF active antennae
+            "cf_state": np.array(
+                [
+                    self._cf_prox_peak,
+                    self._cf_gamma[0],
+                    self._cf_gamma[1],
+                    self._cf_latched[0],
+                    self._cf_latched[1],
+                    self.aero_lift_cf_uN,
+                ],
+                dtype=np.float64,
+            ),
+            "cf_gap_min_deg": np.array([self.wing_dorsal_gap_min_deg], dtype=np.float64),
+            "gaze_fifo_halt": self._gaze_fifo_halt.copy(),
+            "gaze_fifo_oc": self._gaze_fifo_oc.copy(),
+            "gaze_fifo_vis": self._gaze_fifo_vis.copy(),
+            "gaze_filters": np.vstack(
+                [self._gaze_halt_th_hat, self._gaze_oc_lp, self._gaze_vis_lp, self._gaze_vis_int]
+            ).copy(),
+            "gaze_torques": np.vstack(
+                [self._gaze_tau_halt, self._gaze_tau_oc, self._gaze_tau_vis, self._gaze_tau_total]
+            ).copy(),
+            "gaze_rms_sq": np.vstack(
+                [self._gaze_body_sq, self._gaze_ret_sq, self._gaze_slip_reduction_3axis]
+            ).copy(),
+            "gaze_flags": np.array(
+                [
+                    int(self.enable_clap_and_fling),
+                    int(self.enable_gaze_haltere),
+                    int(self.enable_gaze_ocelli),
+                    int(self.enable_gaze_optomotor),
+                ],
+                dtype=np.int8,
+            ),
+            "ant_angles": np.vstack([self._ant_angles_rad, self._ant_theta_slow, self._ant_theta_fast]).copy(),
+            "amn_extra_R_rate_hz": np.array(float(self._amn_extra_R_rate_hz), dtype=np.float64),
             # Odometry & aux/custom channels
             "virtual_pos_mm": self._virtual_pos_mm.copy(),
             "virtual_yaw_rad": np.array(float(self._virtual_yaw_rad), dtype=np.float64),
@@ -4225,8 +4748,6 @@ class MuJoCoFlyBodyPort:
             ("_prev_ft_qdot", "prev_ft_qdot"),
             ("fti_angle_deg", "fti_angle_deg"),
             ("_sn_delay", "sn_delay"),
-            ("_org_delay", "org_delay"),
-            ("_org_rates_hz", "org_rates_hz"),
             ("_ifm_ca_rate_hz", "ifm_ca_rate_hz"),
             ("_ifm_ca", "ifm_ca"),
             ("_ifm_x", "ifm_x"),
@@ -4272,6 +4793,131 @@ class MuJoCoFlyBodyPort:
         ):
             if key in d:
                 getattr(self, attr)[:] = np.asarray(d[key], dtype=np.float64)
+
+        # Backward-compatible pad/slice for org_delay (legacy 26 -> current 42 pools) & org_rates_hz
+        if "org_delay" in d:
+            src_od = np.asarray(d["org_delay"], dtype=np.float64)
+            self._org_delay.fill(0.0)
+            r_copy = min(self._org_delay.shape[0], src_od.shape[0])
+            c_copy = min(self._org_delay.shape[1], src_od.shape[1]) if src_od.ndim == 2 else 0
+            if r_copy > 0 and c_copy > 0:
+                self._org_delay[:r_copy, :c_copy] = src_od[:r_copy, :c_copy]
+        if "org_rates_hz" in d:
+            src_or = np.asarray(d["org_rates_hz"], dtype=np.float64).ravel()
+            self._org_rates_hz.fill(0.0)
+            c_copy = min(self._org_rates_hz.size, src_or.size)
+            if c_copy > 0:
+                self._org_rates_hz[:c_copy] = src_or[:c_copy]
+
+        # Backward-compatible restore for Hill, clap-and-fling, 3-axis gaze & active antennal states
+        if "hill_l_norm" in d:
+            self._hill_l_norm[:] = np.asarray(d["hill_l_norm"], dtype=np.float64)
+        else:
+            self._hill_l_norm.fill(1.0)
+        if "hill_f_vel" in d:
+            self._hill_f_vel[:] = np.asarray(d["hill_f_vel"], dtype=np.float64)
+        else:
+            self._hill_f_vel.fill(1.0)
+        if "biart_tau" in d:
+            bt = np.asarray(d["biart_tau"], dtype=np.float64)
+            if bt.shape == (2, 6):
+                self._biart_tau_ft[:] = bt[0]
+                self._biart_tau_cxtr[:] = bt[1]
+        else:
+            self._biart_tau_ft.fill(0.0)
+            self._biart_tau_cxtr.fill(0.0)
+
+        if "cf_state" in d:
+            cf = np.asarray(d["cf_state"], dtype=np.float64).ravel()
+            if cf.size >= 6:
+                self._cf_prox_peak = float(cf[0])
+                self._cf_gamma[0] = float(cf[1])
+                self._cf_gamma[1] = float(cf[2])
+                self._cf_latched[0] = float(cf[3])
+                self._cf_latched[1] = float(cf[4])
+                self.aero_lift_cf_uN = float(cf[5])
+        else:
+            self._cf_prox_peak = 0.0
+            self._cf_gamma.fill(0.0)
+            self._cf_latched.fill(0.0)
+            self.aero_lift_cf_uN = 0.0
+        if "cf_gap_min_deg" in d:
+            self.wing_dorsal_gap_min_deg = float(np.asarray(d["cf_gap_min_deg"], dtype=np.float64).ravel()[0])
+        else:
+            self.wing_dorsal_gap_min_deg = 180.0
+        if "gaze_flags" in d:
+            gf = np.asarray(d["gaze_flags"]).ravel()
+            if gf.size >= 4:
+                self.enable_clap_and_fling = bool(int(gf[0]) != 0)
+                self.enable_gaze_haltere = bool(int(gf[1]) != 0)
+                self.enable_gaze_ocelli = bool(int(gf[2]) != 0)
+                self.enable_gaze_optomotor = bool(int(gf[3]) != 0)
+        self.clap_fling_active = bool(
+            self.enable_clap_and_fling and (self.aero_lift_cf_uN > 0.05 or self.wing_dorsal_gap_min_deg < 22.0)
+        )
+
+        if "gaze_fifo_halt" in d:
+            self._gaze_fifo_halt[:] = np.asarray(d["gaze_fifo_halt"], dtype=np.float64)
+        else:
+            self._gaze_fifo_halt.fill(0.0)
+        if "gaze_fifo_oc" in d:
+            self._gaze_fifo_oc[:] = np.asarray(d["gaze_fifo_oc"], dtype=np.float64)
+        else:
+            self._gaze_fifo_oc.fill(0.0)
+        if "gaze_fifo_vis" in d:
+            self._gaze_fifo_vis[:] = np.asarray(d["gaze_fifo_vis"], dtype=np.float64)
+        else:
+            self._gaze_fifo_vis.fill(0.0)
+        if "gaze_filters" in d:
+            gfl = np.asarray(d["gaze_filters"], dtype=np.float64)
+            if gfl.shape == (4, 3):
+                self._gaze_halt_th_hat[:] = gfl[0]
+                self._gaze_oc_lp[:] = gfl[1]
+                self._gaze_vis_lp[:] = gfl[2]
+                self._gaze_vis_int[:] = gfl[3]
+        else:
+            self._gaze_halt_th_hat.fill(0.0)
+            self._gaze_oc_lp.fill(0.0)
+            self._gaze_vis_lp.fill(0.0)
+            self._gaze_vis_int.fill(0.0)
+        if "gaze_torques" in d:
+            gt = np.asarray(d["gaze_torques"], dtype=np.float64)
+            if gt.shape == (4, 3):
+                self._gaze_tau_halt[:] = gt[0]
+                self._gaze_tau_oc[:] = gt[1]
+                self._gaze_tau_vis[:] = gt[2]
+                self._gaze_tau_total[:] = gt[3]
+        else:
+            self._gaze_tau_halt.fill(0.0)
+            self._gaze_tau_oc.fill(0.0)
+            self._gaze_tau_vis.fill(0.0)
+            self._gaze_tau_total.fill(0.0)
+        if "gaze_rms_sq" in d:
+            gr = np.asarray(d["gaze_rms_sq"], dtype=np.float64)
+            if gr.shape == (3, 3):
+                self._gaze_body_sq[:] = gr[0]
+                self._gaze_ret_sq[:] = gr[1]
+                self._gaze_slip_reduction_3axis[:] = gr[2]
+        else:
+            self._gaze_body_sq.fill(0.0)
+            self._gaze_ret_sq.fill(0.0)
+            self._gaze_slip_reduction_3axis.fill(0.0)
+        self._head_world_rotmat = self.data.xmat[self._organ_body_ids["head"]].reshape(3, 3).copy()
+
+        if "ant_angles" in d:
+            aa = np.asarray(d["ant_angles"], dtype=np.float64)
+            if aa.shape == (3, 2):
+                self._ant_angles_rad[:] = aa[0]
+                self._ant_theta_slow[:] = aa[1]
+                self._ant_theta_fast[:] = aa[2]
+        else:
+            self._ant_angles_rad.fill(0.0)
+            self._ant_theta_slow.fill(0.0)
+            self._ant_theta_fast.fill(0.0)
+        if "amn_extra_R_rate_hz" in d:
+            self._amn_extra_R_rate_hz = float(np.asarray(d["amn_extra_R_rate_hz"]).item())
+        else:
+            self._amn_extra_R_rate_hz = 0.0
 
         if "vib_z_real" in d and "vib_z_imag" in d:
             self._vib_z[:] = (

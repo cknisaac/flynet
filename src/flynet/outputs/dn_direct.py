@@ -9,8 +9,9 @@ Built-in decoded populations:
   - `DN_backward` (`MDN`)
   - `DN_turn_L` vs `DN_turn_R` (including `DNa02`, `DNa01`, `DNg13` split by hemisphere)
   - `DN_escape` (`DNp01` Giant Fiber / `TTMn`)
-  - `DN_halt` (`DNp09`)
-  - `DN_groom` (`aDN1`, `aDN2`, `DNg11`)
+  - `DN_halt` (`DNg60`/`Bluebell`, `GNG458`/`Foxglove`, `DNg93`, `DNp42`)
+  - `DN_freeze` (`DNp09` pursuit/freeze, cleanly separated from `DN_halt`)
+  - `DN_groom` (`DNg62`/`aDN1`, `DNge078`/`aDN2`, `DNg11`, `DNg12`, `DNp13`, `DNb01`, `DNg27`)
   - `DN_flight` (`DNg02` bilateral wing-stroke flight throttle; Namiki et al. 2022)
   - `DN_wing_L` / `DN_wing_R` (`pIP10`, `dPR1`, `DNg02`)
   - `MN_PER` (`MN9` proboscis extension motor neurons)
@@ -131,6 +132,7 @@ class DirectDNNeuralInterfacePort:
                 "DN_antigoal",
                 "DN_escape",
                 "DN_halt",
+                "DN_freeze",
                 "DN_groom",
                 "DN_groom_ant",
                 "DN_groom_post",
@@ -140,6 +142,26 @@ class DirectDNNeuralInterfacePort:
                 "MN_PER",
             )
         }
+        self._pose_indices: dict[str, np.ndarray] = {}
+        self._pose_rates_hz: dict[str, float] = {
+            k: 0.0
+            for k in (
+                "neck_yaw_L",
+                "neck_yaw_R",
+                "neck_roll_L",
+                "neck_roll_R",
+                "neck_pit_up",
+                "neck_pit_dn",
+                "amn_abd_L",
+                "amn_abd_R",
+                "amn_add_L",
+                "amn_add_R",
+            )
+        }
+        self._head_angles_rad = np.zeros(3, dtype=np.float64)
+        self._ant_angles_rad = np.zeros(2, dtype=np.float64)
+        self._ant_theta_slow = np.zeros(2, dtype=np.float64)
+        self._ant_theta_fast = np.zeros(2, dtype=np.float64)
         self._custom_channels: dict[str, _CustomChannel] = {}
         self._readout_union_idx = np.empty(0, dtype=np.int64)
         self._readout_idx_gpu: Any | None = None
@@ -153,6 +175,7 @@ class DirectDNNeuralInterfacePort:
 
     def _rebuild_readout_union(self) -> None:
         parts: list[np.ndarray] = [arr for arr in self._dn_indices.values() if arr.size > 0]
+        parts.extend(arr for arr in self._pose_indices.values() if arr.size > 0)
         parts.extend(ch.indices for ch in self._custom_channels.values() if ch.indices.size > 0)
         if parts:
             union_idx = np.unique(np.concatenate(parts)).astype(np.int64, copy=False)
@@ -204,8 +227,14 @@ class DirectDNNeuralInterfacePort:
         )
         # Ensure posterior-grooming DNb01 is never pooled into DN_forward
         dn_fwd = np.setdiff1d(dn_fwd_raw, dnb01_idx, assume_unique=True) if dnb01_idx.size > 0 else dn_fwd_raw
-        dn_groom_ant = _resolve_query_indices(engine, ("aDN1", "aDN2", "DNg11", "DNg12"))
+        dn_groom_ant = _resolve_query_indices(engine, ("DNg62", "DNge078", "aDN1", "aDN2", "DNg11", "DNg12"))
         dn_groom_post = _resolve_query_indices(engine, ("DNp13", "DNb01", "DNg27"))
+        dn_freeze = _resolve_query_indices(engine, ("DN_freeze", "DNp09"))
+        dn_halt_raw = _resolve_query_indices(
+            engine,
+            ("DN_halt", "DN_Bluebell", "DN_Foxglove", "DNg60", "GNG458", "DNg93", "DNp42"),
+        )
+        dn_halt = np.setdiff1d(dn_halt_raw, dn_freeze, assume_unique=True) if dn_freeze.size > 0 else dn_halt_raw
 
         self._dn_indices = {
             "DN_forward": dn_fwd,
@@ -228,7 +257,8 @@ class DirectDNNeuralInterfacePort:
             ),
             "DN_antigoal": _resolve_query_indices(engine, ("DN_antigoal", "DNa03", "PFL2")),
             "DN_escape": _resolve_query_indices(engine, ("DN_escape", "DNp01_GF", "DNp01", "TTMn")),
-            "DN_halt": _resolve_query_indices(engine, ("DN_halt", "DNp09")),
+            "DN_halt": dn_halt,
+            "DN_freeze": dn_freeze,
             "DN_groom": _union_indices(
                 _resolve_query_indices(engine, ("DN_groom",)),
                 dn_groom_ant,
@@ -248,6 +278,42 @@ class DirectDNNeuralInterfacePort:
             "MN_PER": _resolve_query_indices(engine, ("MN_PER", "MN9")),
         }
         self._dn_rates_hz = {k: 0.0 for k in self._dn_indices}
+
+        # Optional lightweight 3-axis neck & 13-aMN pose readout hooks
+        neck_yaw_ipsi = ("GNG283", "GNG276", "GNG650", "GNG653", "MNnm11", "MNnm14", "FNM2", "MNnm07,MNnm12")
+        neck_yaw_contra = ("ADNM1 MN", "ADNM2 MN")
+        neck_roll_ipsi = ("CvN6", "CvN7", "MNnm08", "MNnm09", "MNnm10", "MNnm13", "GNG648", "MNnm03")
+        neck_roll_contra = ("CvN5", "GNG641")
+        ps349 = _resolve_query_indices(engine, ("PS349",))
+
+        def _drop_ps349(arr: np.ndarray) -> np.ndarray:
+            return np.setdiff1d(arr, ps349, assume_unique=True) if (ps349.size > 0 and arr.size > 0) else arr
+
+        self._pose_indices = {
+            "neck_yaw_L": _union_indices(
+                _resolve_query_indices(engine, neck_yaw_ipsi, side="L"),
+                _resolve_query_indices(engine, neck_yaw_contra, side="R"),
+            ),
+            "neck_yaw_R": _union_indices(
+                _resolve_query_indices(engine, neck_yaw_ipsi, side="R"),
+                _resolve_query_indices(engine, neck_yaw_contra, side="L"),
+            ),
+            "neck_roll_L": _union_indices(
+                _resolve_query_indices(engine, neck_roll_ipsi, side="L"),
+                _resolve_query_indices(engine, neck_roll_contra, side="R"),
+            ),
+            "neck_roll_R": _union_indices(
+                _resolve_query_indices(engine, neck_roll_ipsi, side="R"),
+                _resolve_query_indices(engine, neck_roll_contra, side="L"),
+            ),
+            "neck_pit_up": _resolve_query_indices(engine, ("CvN6", "CvN7", "MNnm09", "MNnm10", "ADNM1 MN", "ADNM2 MN")),
+            "neck_pit_dn": _resolve_query_indices(engine, ("CvN5", "GNG641", "FNM2", "MNnm08", "MNnm11")),
+            "amn_abd_L": _drop_ps349(_resolve_query_indices(engine, ("GNG649", "GNG652", "PS348"), side="L")),
+            "amn_abd_R": _drop_ps349(_resolve_query_indices(engine, ("GNG649", "GNG652", "PS348"), side="R")),
+            "amn_add_L": _drop_ps349(_resolve_query_indices(engine, ("GNG651", "GNG133", "GNG668"), side="L")),
+            "amn_add_R": _drop_ps349(_resolve_query_indices(engine, ("GNG651", "GNG133", "GNG668"), side="R")),
+        }
+        self._pose_rates_hz = {k: 0.0 for k in self._pose_indices}
 
         # Re-resolve any previously registered custom channels
         for ch in self._custom_channels.values():
@@ -312,6 +378,12 @@ class DirectDNNeuralInterfacePort:
         self.t_ms = 0
         for k in self._dn_rates_hz:
             self._dn_rates_hz[k] = 0.0
+        for k in self._pose_rates_hz:
+            self._pose_rates_hz[k] = 0.0
+        self._head_angles_rad.fill(0.0)
+        self._ant_angles_rad.fill(0.0)
+        self._ant_theta_slow.fill(0.0)
+        self._ant_theta_fast.fill(0.0)
         for ch in self._custom_channels.values():
             ch.rate_hz = 0.0
         self._last_output = MotorOutput()
@@ -332,6 +404,8 @@ class DirectDNNeuralInterfacePort:
         lat_r = self._norm_rate(r.get("DN_lateral_R", 0.0))
         escape = self._norm_rate(r.get("DN_escape", 0.0), scale_hz=45.0)
         halt = self._norm_rate(r.get("DN_halt", 0.0))
+        freeze = self._norm_rate(r.get("DN_freeze", 0.0))
+        freeze_halt = max(halt, freeze)
         groom = self._norm_rate(r.get("DN_groom", 0.0))
         flight = self._norm_rate(r.get("DN_flight", 0.0))
         wing_l = max(self._norm_rate(r.get("DN_wing_L", 0.0)), flight)
@@ -362,12 +436,13 @@ class DirectDNNeuralInterfacePort:
                 val = 1.0 if val >= ch.threshold else 0.0
             custom_out[name] = float(val)
 
+        ant_f32 = self._ant_angles_rad.astype(np.float32)
         return MotorOutput(
             forward=forward,
             turn=turn,
             lateral=lateral,
             escape_jump=escape,
-            freeze_halt=halt,
+            freeze_halt=freeze_halt,
             groom=groom,
             wing_left=wing_l,
             wing_right=wing_r,
@@ -375,7 +450,13 @@ class DirectDNNeuralInterfacePort:
             leg_flexion=np.zeros(6, dtype=np.float32),
             leg_contacts=np.zeros(6, dtype=bool),
             joint_angles_rad=None,
-            body_pose={},
+            body_pose={
+                "halt": float(halt),
+                "freeze": float(freeze),
+                "head_angles_rad": self._head_angles_rad.astype(np.float32),
+                "antennal_angles_rad": ant_f32,
+                "antenna_angles_rad": ant_f32.copy(),
+            },
             custom_channels=custom_out,
         )
 
@@ -402,6 +483,36 @@ class DirectDNNeuralInterfacePort:
                 valid = idx[idx < n]
                 inst_hz = (float(np.sum(spikes_1d[valid])) / valid.size) * inv_dt_s if valid.size > 0 else 0.0
                 self._dn_rates_hz[name] += alpha * (inst_hz - self._dn_rates_hz[name])
+
+        for name, idx in self._pose_indices.items():
+            if idx.size == 0 or n == 0:
+                self._pose_rates_hz[name] *= (1.0 - alpha)
+            else:
+                valid = idx[idx < n]
+                inst_hz = (float(np.sum(spikes_1d[valid])) / valid.size) * inv_dt_s if valid.size > 0 else 0.0
+                self._pose_rates_hz[name] += alpha * (inst_hz - self._pose_rates_hz[name])
+
+        pr = self._pose_rates_hz
+        a_nyL, a_nyR = self._norm_rate(pr.get("neck_yaw_L", 0.0), 60.0), self._norm_rate(pr.get("neck_yaw_R", 0.0), 60.0)
+        a_nrL, a_nrR = self._norm_rate(pr.get("neck_roll_L", 0.0), 60.0), self._norm_rate(pr.get("neck_roll_R", 0.0), 60.0)
+        a_npU, a_npD = self._norm_rate(pr.get("neck_pit_up", 0.0), 60.0), self._norm_rate(pr.get("neck_pit_dn", 0.0), 60.0)
+        self._head_angles_rad[0] = math.radians(30.0) * (a_nyL - a_nyR)
+        self._head_angles_rad[1] = math.radians(25.0) * (a_npD - a_npU)
+        self._head_angles_rad[2] = math.radians(30.0) * (a_nrR - a_nrL)
+
+        a_abd = np.array(
+            [self._norm_rate(pr.get("amn_abd_L", 0.0), 45.0), self._norm_rate(pr.get("amn_abd_R", 0.0), 45.0)],
+            dtype=np.float64,
+        )
+        a_add = np.array(
+            [self._norm_rate(pr.get("amn_add_L", 0.0), 45.0), self._norm_rate(pr.get("amn_add_R", 0.0), 45.0)],
+            dtype=np.float64,
+        )
+        a_sl = 1.0 - math.exp(-self.dt_ms / 85.0)
+        a_fs = 1.0 - math.exp(-self.dt_ms / 12.0)
+        self._ant_theta_slow += a_sl * (math.radians(15.0) * a_abd - self._ant_theta_slow)
+        self._ant_theta_fast += a_fs * (-math.radians(14.0) * a_add - self._ant_theta_fast)
+        self._ant_angles_rad[:] = np.clip(self._ant_theta_slow + self._ant_theta_fast, -math.radians(18.0), math.radians(18.0))
 
         for ch in self._custom_channels.values():
             a_ch = 1.0 - math.exp(-self.dt_ms / ch.tau_ms)
@@ -444,6 +555,8 @@ class DirectDNNeuralInterfacePort:
         """Serialize all stateful DN and custom filter variables into pickle-free NumPy arrays."""
         dn_keys = sorted(self._dn_rates_hz.keys())
         dn_rates = np.array([float(self._dn_rates_hz[k]) for k in dn_keys], dtype=np.float64)
+        pose_keys = sorted(self._pose_rates_hz.keys())
+        pose_rates = np.array([float(self._pose_rates_hz[k]) for k in pose_keys], dtype=np.float64)
         custom_keys = sorted(self._custom_channels.keys())
         custom_rates = np.array([float(self._custom_channels[k].rate_hz) for k in custom_keys], dtype=np.float64)
         return {
@@ -454,6 +567,10 @@ class DirectDNNeuralInterfacePort:
             "rate_scale_hz": np.array(float(self.rate_scale_hz), dtype=np.float64),
             "dn_keys": np.array(dn_keys, dtype="U64"),
             "dn_rates": dn_rates,
+            "pose_keys": np.array(pose_keys, dtype="U64"),
+            "pose_rates": pose_rates,
+            "head_angles_rad": self._head_angles_rad.copy(),
+            "ant_angles": np.vstack([self._ant_angles_rad, self._ant_theta_slow, self._ant_theta_fast]).copy(),
             "custom_keys": np.array(custom_keys, dtype="U64"),
             "custom_rates": custom_rates,
         }
@@ -472,11 +589,38 @@ class DirectDNNeuralInterfacePort:
             self.rate_scale_hz = max(1.0, float(np.asarray(d["rate_scale_hz"]).item()))
         self._alpha_default = 1.0 - math.exp(-self.dt_ms / self.tau_ms)
         if "dn_keys" in d and "dn_rates" in d:
+            for k in self._dn_rates_hz:
+                self._dn_rates_hz[k] = 0.0
             keys = [str(k) for k in np.asarray(d["dn_keys"]).ravel()]
             vals = np.asarray(d["dn_rates"], dtype=np.float64).ravel()
             for k, v in zip(keys, vals):
                 if k in self._dn_rates_hz:
                     self._dn_rates_hz[k] = float(v)
+        if "pose_keys" in d and "pose_rates" in d:
+            for k in self._pose_rates_hz:
+                self._pose_rates_hz[k] = 0.0
+            pkeys = [str(k) for k in np.asarray(d["pose_keys"]).ravel()]
+            pvals = np.asarray(d["pose_rates"], dtype=np.float64).ravel()
+            for k, v in zip(pkeys, pvals):
+                if k in self._pose_rates_hz:
+                    self._pose_rates_hz[k] = float(v)
+        else:
+            for k in self._pose_rates_hz:
+                self._pose_rates_hz[k] = 0.0
+        if "head_angles_rad" in d:
+            self._head_angles_rad[:] = np.asarray(d["head_angles_rad"], dtype=np.float64).ravel()[:3]
+        else:
+            self._head_angles_rad.fill(0.0)
+        if "ant_angles" in d:
+            aa = np.asarray(d["ant_angles"], dtype=np.float64)
+            if aa.shape == (3, 2):
+                self._ant_angles_rad[:] = aa[0]
+                self._ant_theta_slow[:] = aa[1]
+                self._ant_theta_fast[:] = aa[2]
+        else:
+            self._ant_angles_rad.fill(0.0)
+            self._ant_theta_slow.fill(0.0)
+            self._ant_theta_fast.fill(0.0)
         if "custom_keys" in d and "custom_rates" in d:
             ckeys = [str(k) for k in np.asarray(d["custom_keys"]).ravel()]
             cvals = np.asarray(d["custom_rates"], dtype=np.float64).ravel()

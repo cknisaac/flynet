@@ -10,6 +10,7 @@ import numpy as np
 PresetName = Literal["full_malecns", "fast_75k", "lite_6k"]
 BodyMode = Literal["mujoco_treadmill", "mujoco_terrain", "vnc_motor", "dn_direct"]
 VisionArenaMode = Literal["panoramic_240", "flat_screen", "spherical_360"]
+SexType = Literal["male", "female"]
 
 
 @dataclass
@@ -46,6 +47,11 @@ class FlyConfig:
     quantal_tbar_mode: str = "whole_axon"
     dendrite_topology: str = "4p4d"
     pharmacology: Any | None = None
+    sex: SexType = "male"
+    individual_seed: int | None = None
+    individuality_config: Any | None = None
+    enable_spatial_neuromod: bool = False
+    spatial_neuromod_config: Any | None = None
 
 
 @dataclass
@@ -96,6 +102,8 @@ class SensoryInput:
     heat_nociception: float = 0.0
     custom_currents_pA: Mapping[int | str, float] | None = None
     cva_pheromone: float = 0.0
+    protein_ingest: float = 0.0
+    crowding_drive: float = 0.0
 
 
 @dataclass
@@ -166,6 +174,18 @@ class NeuralTelemetry:
     pfna_wind_heading_rad: float = 0.0
     social_mode: str = "idle"
     optical_heating_delta_c: float = 0.0
+    sex: str = "male"
+    individual_seed: int | None = None
+    er5_slow_wave_hz: float = 0.0
+    er5_slow_wave_power: float = 0.0
+    cibarial_pump_hz: float = 0.0
+    nemuri_level: float = 0.0
+    jh_hormone: float = 0.5
+    ecdysone_20e: float = 0.12
+    hsp70_level: float = 0.0
+    chill_coma_paralysis: float = 0.0
+    female_receptivity_state: float = 0.0
+    oviposition_drive: float = 0.0
 
 
 @dataclass

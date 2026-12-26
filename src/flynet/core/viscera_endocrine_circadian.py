@@ -176,6 +176,56 @@ _ENERGY_NORM_MM_NL: Final[float] = 80.0 * 66.0  # 5280.0 mM*nL trehalose-equiv a
 _PHOTOPERIOD_MODES: Final[tuple[str, ...]] = ("manual", "LD", "DD", "LL")
 _PHOTOPERIOD_MODE_TO_ID: Final[dict[str, int]] = {m: i for i, m in enumerate(_PHOTOPERIOD_MODES)}
 _V12_STATE_SCALAR_COUNT: Final[int] = 55
+_V14_BRIDGE_MAGIC: Final[float] = -9.87654321e12
+
+_SEZ_CPG_KEYS: Final[tuple[str, ...]] = (
+    "_cib_vol_nL",
+    "_cib_phase_state",
+    "_cib_pump_hz",
+    "_cib_phase_rad",
+    "_mn11_rate_hz",
+    "_mn12_rate_hz",
+    "_fdg_rate_hz",
+    "_in1_rate_hz",
+    "_in1_persist_drive",
+    "_hugin_rate_hz",
+    "_satiety_shutoff",
+    "_cib_phase_timer_ms",
+)
+
+_IMMUNE_EE_JH_KEYS: Final[tuple[str, ...]] = (
+    "_crop_protein_nL",
+    "_midgut_aa",
+    "_ee_dh31",
+    "_ee_astc",
+    "_ee_tk",
+    "_pathogen_gpos",
+    "_pathogen_gneg",
+    "_toll_dif",
+    "_imd_relish",
+    "_amp_drosomycin",
+    "_amp_diptericin",
+    "_nemuri_level",
+    "_upd3_cytokine",
+    "_adult_age_days",
+    "_social_experience",
+    "_jh_hormone",
+    "_ecdysone_20e",
+    "_hemolymph_k_mM",
+    "_cold_exposure_s",
+    "_chill_coma_state",
+    "_hsp70_level",
+    "_endocrine_speedup",
+)
+
+_FEMALE_REPRO_KEYS: Final[tuple[str, ...]] = (
+    "_sex_peptide_level",
+    "_egg_load",
+    "_eggs_laid",
+    "_oviposition_refractory_ms",
+    "_spr_sag_silencing",
+    "_mating_count",
+)
 
 # Ordered float64 scalar state keys for exact 0.0-drift serialization
 # Prefix [0..54] is the exact v1.2.0 55-scalar layout; [55..93] are v1.3.0 extensions (+39).
@@ -443,6 +493,80 @@ def _discover_viscera_endocrine_circadian_circuits(
         if "idx_MN_CIB" in t and len(t["idx_MN_CIB"]) > 0
         else engine.resolve_indices(("MN11D", "MN11V", "MN12D", "MN12V"))
     )
+    mn11_np = (
+        t["idx_MN11"].astype(np.int64)
+        if "idx_MN11" in t and len(t["idx_MN11"]) > 0
+        else np.array(
+            [i for i in range(n) if cts[i].startswith("MN11") or fws[i].startswith("MN11")],
+            dtype=np.int64,
+        )
+    )
+    mn12_np = (
+        t["idx_MN12"].astype(np.int64)
+        if "idx_MN12" in t and len(t["idx_MN12"]) > 0
+        else np.array(
+            [i for i in range(n) if cts[i].startswith("MN12") or fws[i].startswith("MN12")],
+            dtype=np.int64,
+        )
+    )
+    fdg_np = (
+        t["idx_Fdg"].astype(np.int64)
+        if "idx_Fdg" in t and len(t["idx_Fdg"]) > 0
+        else np.array(
+            [i for i in range(n) if cts[i] == "GNG588" or fws[i] == "GNG588"],
+            dtype=np.int64,
+        )
+    )
+    in1_parts: list[np.ndarray] = []
+    if "idx_IN1" in t and len(t["idx_IN1"]) > 0:
+        in1_parts.append(t["idx_IN1"].astype(np.int64))
+    in1_extra = np.array(
+        [
+            i
+            for i in range(n)
+            if cts[i] in ("GNG406", "PRW046", "PRW049", "GNG174")
+            or fws[i] in ("CB1659", "CB2071b", "CB2553")
+        ],
+        dtype=np.int64,
+    )
+    if len(in1_extra) > 0:
+        in1_parts.append(in1_extra)
+    in1_np = np.unique(np.concatenate(in1_parts)).astype(np.int64) if in1_parts else np.zeros(0, dtype=np.int64)
+    hugin_rg_np = np.array(
+        [i for i in range(n) if cts[i] == "Hugin-RG" or fws[i] == "Hugin-RG"],
+        dtype=np.int64,
+    )
+    hugin_all_parts: list[np.ndarray] = []
+    if "idx_Hugin_all" in t and len(t["idx_Hugin_all"]) > 0:
+        hugin_all_parts.append(t["idx_Hugin_all"].astype(np.int64))
+    hugin_extra = np.array(
+        [
+            i
+            for i in range(n)
+            if cts[i] in ("Hugin-RG", "SMP741", "DNg26", "GNG656")
+            or fws[i] in ("Hugin-RG", "CB0878", "CB2748")
+        ],
+        dtype=np.int64,
+    )
+    if len(hugin_extra) > 0:
+        hugin_all_parts.append(hugin_extra)
+    hugin_all_np = (
+        np.unique(np.concatenate(hugin_all_parts)).astype(np.int64)
+        if hugin_all_parts
+        else hugin_rg_np
+    )
+    aphm_np = np.array(
+        [i for i in range(n) if cts[i].startswith("aPhM") or fws[i].startswith("aPhM")],
+        dtype=np.int64,
+    )
+    gng334_019_np = np.array(
+        [i for i in range(n) if cts[i] in ("GNG334", "GNG019")],
+        dtype=np.int64,
+    )
+    gng099_np = np.array([i for i in range(n) if cts[i] == "GNG099"], dtype=np.int64)
+    gng001_np = np.array([i for i in range(n) if cts[i] == "GNG001"], dtype=np.int64)
+    ca_dh31_np = np.array([i for i in range(n) if cts[i] in ("DNES2", "DNES3")], dtype=np.int64)
+    sag_np = np.array([i for i in range(n) if cts[i] == "ANXXX150"], dtype=np.int64)
     dh44_np = (
         t["idx_DH44"].astype(np.int64)
         if "idx_DH44" in t and len(t["idx_DH44"]) > 0
@@ -616,6 +740,18 @@ def _discover_viscera_endocrine_circadian_circuits(
         "dn_forward": dn_fwd_np,
         "leg_mn": leg_mn_np,
         "cibarial_mn": np.unique(cib_np).astype(np.int64),
+        "mn11": np.unique(mn11_np).astype(np.int64),
+        "mn12": np.unique(mn12_np).astype(np.int64),
+        "fdg": np.unique(fdg_np).astype(np.int64),
+        "in1": np.unique(in1_np).astype(np.int64),
+        "hugin_all": np.unique(hugin_all_np).astype(np.int64),
+        "hugin_rg": np.unique(hugin_rg_np).astype(np.int64),
+        "aphm": np.unique(aphm_np).astype(np.int64),
+        "gng334_019": np.unique(gng334_019_np).astype(np.int64),
+        "gng099": np.unique(gng099_np).astype(np.int64),
+        "gng001": np.unique(gng001_np).astype(np.int64),
+        "ca_dh31": np.unique(ca_dh31_np).astype(np.int64),
+        "sag": np.unique(sag_np).astype(np.int64),
         "dh44": np.unique(dh44_np).astype(np.int64),
         "pam11": np.unique(pam11_np).astype(np.int64),
         "isn": np.unique(isn_np).astype(np.int64),
@@ -650,8 +786,12 @@ class VisceraEndocrineCircadianEngine:
         initial_zt_hour: float = 2.0,
         *,
         circadian_speedup: float = 1.0,
+        sex: str = "male",
         **param_overrides: float,
     ) -> None:
+        if sex not in ("male", "female"):
+            raise ValueError(f"sex must be 'male' or 'female', got {sex!r}")
+        self.sex: str = str(sex)
         self._engine = engine
         self.device: torch.device = engine.device
         self.num_neurons: int = int(engine.num_neurons)
@@ -704,6 +844,18 @@ class VisceraEndocrineCircadianEngine:
         self.dn_forward_indices: torch.Tensor = _t("dn_forward")
         self.leg_mn_indices: torch.Tensor = _t("leg_mn")
         self.cibarial_mn_indices: torch.Tensor = _t("cibarial_mn")
+        self.mn11_empty_indices: torch.Tensor = _t("mn11")
+        self.mn12_fill_indices: torch.Tensor = _t("mn12")
+        self.fdg_indices: torch.Tensor = _t("fdg")
+        self.in1_indices: torch.Tensor = _t("in1")
+        self.hugin_all_indices: torch.Tensor = _t("hugin_all")
+        self.hugin_rg_indices: torch.Tensor = _t("hugin_rg")
+        self.aphm_indices: torch.Tensor = _t("aphm")
+        self.gng334_019_indices: torch.Tensor = _t("gng334_019")
+        self.gng099_indices: torch.Tensor = _t("gng099")
+        self.gng001_indices: torch.Tensor = _t("gng001")
+        self.ca_dh31_indices: torch.Tensor = _t("ca_dh31")
+        self.sag_indices: torch.Tensor = _t("sag")
         self.dh44_indices: torch.Tensor = _t("dh44")
         self.pam11_indices: torch.Tensor = _t("pam11")
         self.isn_indices: torch.Tensor = _t("isn")
@@ -732,15 +884,16 @@ class VisceraEndocrineCircadianEngine:
         )
         self._motor_all_indices = torch.from_numpy(motor_cat).to(device=dev, dtype=torch.long)
 
-        # Precomputed GPU index tensor & CPU staging buffer for 1-transfer batched peptide sync (A8)
+        # Precomputed GPU index tensor & CPU staging buffer for 1-transfer batched peptide sync
+        # (Strictly excludes brain Tk id=7 so gut EEC Tk never triggers spurious male aggression!)
         self._visc_pep_idx = torch.tensor(
-            [27, 28, 29, 30, 1, 0, 8, 20, 23, 2, 3, 17, 19],
+            [27, 28, 29, 30, 1, 0, 8, 20, 23, 2, 3, 17, 19, 4, 9, 31],
             dtype=torch.long,
             device=dev,
         )
-        self._visc_pep_cpu = torch.zeros(13, dtype=torch.float32)
+        self._visc_pep_cpu = torch.zeros(16, dtype=torch.float32)
 
-        # Precomputed flat GPU index/slot tables for 1-transfer batched conductance injection (A8)
+        # Precomputed flat GPU index/slot tables for 1-transfer batched conductance injection
         exc_groups = (
             self.mn9_indices,             # 0
             self.cibarial_mn_indices,     # 1
@@ -766,31 +919,63 @@ class VisceraEndocrineCircadianEngine:
             self.dn1p_indices,            # 21
             self.sleep_target_indices,    # 22
             self.dn_forward_indices,      # 23
+            self.hugin_rg_indices,        # 24
+            self.ca_dh31_indices,         # 25
+            self.mn12_fill_indices,       # 26
+            self.mn11_empty_indices,      # 27
+            self.fdg_indices,             # 28
+            self.aphm_indices,            # 29
+            self.hugin_all_indices,       # 30
+            self.in1_indices,             # 31
+            self.gng334_019_indices,      # 32
+            self.gng099_indices,          # 33
+            self.gng001_indices,          # 34
         )
         inh_groups = (
             self.isn_indices,             # 0
             self.smpa_dan_indices,        # 1
             self.ppl101_indices,          # 2
             self.mn9_indices,             # 3
+            self.mn12_fill_indices,       # 4
+            self.mn11_empty_indices,      # 5
+            self.fdg_indices,             # 6
+            self.loco_dn_indices,         # 7
+            self.leg_mn_indices,          # 8
         )
 
-        def _pack_slots(groups: tuple[torch.Tensor, ...]) -> tuple[torch.Tensor, torch.Tensor]:
-            idx_parts: list[torch.Tensor] = []
-            slot_parts: list[torch.Tensor] = []
+        def _pack_slots(
+            groups: tuple[torch.Tensor, ...],
+        ) -> tuple[torch.Tensor, torch.Tensor, int]:
+            # Deduplicate target indices so CUDA index_add_ has zero atomicAdd race conditions.
+            n_slots = len(groups)
+            neuron_slots: dict[int, list[int]] = {}
             for slot_i, g_t in enumerate(groups):
                 if g_t.numel() > 0:
-                    idx_parts.append(g_t)
-                    slot_parts.append(torch.full((g_t.numel(),), slot_i, dtype=torch.long, device=dev))
-            if not idx_parts:
-                return torch.zeros(0, dtype=torch.long, device=dev), torch.zeros(0, dtype=torch.long, device=dev)
-            return torch.cat(idx_parts, dim=0), torch.cat(slot_parts, dim=0)
+                    for nid in g_t.detach().cpu().tolist():
+                        neuron_slots.setdefault(int(nid), []).append(slot_i)
+            if not neuron_slots:
+                empty = torch.zeros(0, dtype=torch.long, device=dev)
+                return empty, empty, 1
+            uniq_ids = sorted(neuron_slots.keys())
+            max_k = max(len(neuron_slots[nid]) for nid in uniq_ids)
+            slot_table: list[int] = []
+            for nid in uniq_ids:
+                s_list = neuron_slots[nid]
+                slot_table.extend(s_list)
+                if len(s_list) < max_k:
+                    slot_table.extend([n_slots] * (max_k - len(s_list)))
+            return (
+                torch.tensor(uniq_ids, dtype=torch.long, device=dev),
+                torch.tensor(slot_table, dtype=torch.long, device=dev),
+                max_k,
+            )
 
-        self._visc_exc_idx, self._visc_exc_slot = _pack_slots(exc_groups)
-        self._visc_inh_idx, self._visc_inh_slot = _pack_slots(inh_groups)
-        self._visc_g_exc_cpu = torch.zeros(len(exc_groups), dtype=torch.float32)
-        self._visc_g_inh_cpu = torch.zeros(len(inh_groups), dtype=torch.float32)
-        self._visc_g_exc_dev = torch.zeros(len(exc_groups), dtype=torch.float32, device=dev)
-        self._visc_g_inh_dev = torch.zeros(len(inh_groups), dtype=torch.float32, device=dev)
+        self._visc_exc_idx, self._visc_exc_slot, self._visc_exc_k = _pack_slots(exc_groups)
+        self._visc_inh_idx, self._visc_inh_slot, self._visc_inh_k = _pack_slots(inh_groups)
+        self._visc_g_exc_cpu = torch.zeros(len(exc_groups) + 1, dtype=torch.float32)
+        self._visc_g_inh_cpu = torch.zeros(len(inh_groups) + 1, dtype=torch.float32)
+        self._visc_g_exc_dev = torch.zeros(len(exc_groups) + 1, dtype=torch.float32, device=dev)
+        self._visc_g_inh_dev = torch.zeros(len(inh_groups) + 1, dtype=torch.float32, device=dev)
 
         # Pre-computed exponential smoothing factors
         self._q_rate: float = math.exp(-self.dt_ms / float(params["tau_rate_ema_ms"]))
@@ -896,6 +1081,52 @@ class VisceraEndocrineCircadianEngine:
         self._photoperiod_mode_id: float = 0.0
         self._siesta_drive: float = 0.0
         self._itp_clock_drive: float = 0.0
+        # SEZ ~6 Hz cibarial half-center CPG states (serialized in `sez_cpg_vec (12,)`)
+        self._cib_vol_nL: float = 0.0
+        self._cib_phase_state: float = 0.0
+        self._cib_pump_hz: float = 0.0
+        self._cib_phase_rad: float = 0.0
+        self._mn11_rate_hz: float = 0.0
+        self._mn12_rate_hz: float = 0.0
+        self._fdg_rate_hz: float = 0.0
+        self._in1_rate_hz: float = 0.0
+        self._in1_persist_drive: float = 0.0
+        self._hugin_rate_hz: float = 0.0
+        self._satiety_shutoff: float = 0.0
+        self._cib_phase_timer_ms: float = 0.0
+        self._sez_mn11_drive: float = 0.0
+        self._sez_mn12_drive: float = 0.0
+        # Gut-brain EE macronutrient, Toll/IMD/Nemuri immune, JH/20E, chill-coma & Hsp70 states
+        # (serialized in `immune_ee_jh_vec (22,)`)
+        self._crop_protein_nL: float = 0.0
+        self._midgut_aa: float = 0.0
+        self._ee_dh31: float = 0.0
+        self._ee_astc: float = 0.0
+        self._ee_tk: float = 0.0
+        self._pathogen_gpos: float = 0.0
+        self._pathogen_gneg: float = 0.0
+        self._toll_dif: float = 0.0
+        self._imd_relish: float = 0.0
+        self._amp_drosomycin: float = 0.0
+        self._amp_diptericin: float = 0.0
+        self._nemuri_level: float = 0.0
+        self._upd3_cytokine: float = 0.0
+        self._adult_age_days: float = 5.0
+        self._social_experience: float = 0.50
+        self._jh_hormone: float = 0.725
+        self._ecdysone_20e: float = 0.12
+        self._hemolymph_k_mM: float = 15.0
+        self._cold_exposure_s: float = 0.0
+        self._chill_coma_state: float = 0.0
+        self._hsp70_level: float = 0.0
+        self._endocrine_speedup: float = 1.0
+        # Female reproductive state (serialized in `female_repro_vec (6,)`; strictly zero in male mode)
+        self._sex_peptide_level: float = 0.0
+        self._egg_load: float = 0.0
+        self._eggs_laid: float = 0.0
+        self._oviposition_refractory_ms: float = 0.0
+        self._spr_sag_silencing: float = 0.0
+        self._mating_count: float = 0.0
         self._cached_neural_batch: list[float] | None = None
         self._cached_has_peptides: bool = False
 
@@ -924,13 +1155,25 @@ class VisceraEndocrineCircadianEngine:
     ) -> tuple[float, float, float, float]:
         # Sano et al. (PLoS Genet. 2015) & Yoshinari et al. (2021): IPC dILP2/3/5 responds to caloric energy,
         # fat-body/EEC CCHa2, and midgut incretin NPF — NOT non-caloric water crop stretch!
+        astc_fasting = max(0.0, self._ee_astc - 0.42)
         dilp_tgt = _clamp(
-            0.52 * energy + 0.38 * self._ccha2_hormone + 0.20 * self._incretin_npf + 0.15 * ipc_norm,
+            0.52 * energy
+            + 0.38 * self._ccha2_hormone
+            + 0.20 * self._incretin_npf
+            + 0.15 * ipc_norm
+            - 0.10 * astc_fasting
+            - 0.25 * self._upd3_cytokine,
             0.0,
             1.0,
         )
         akh_tgt = _clamp(
-            0.85 * hunger + 0.20 * (1.0 - dilp_tgt) - 0.10 * self._ccha2_hormone, 0.0, 1.0
+            0.85 * hunger
+            + 0.20 * (1.0 - dilp_tgt)
+            - 0.10 * self._ccha2_hormone
+            + 0.18 * astc_fasting
+            - 0.12 * self._ee_tk,
+            0.0,
+            1.0,
         )
         # Tayler et al. (Curr. Biol. 2012) & Zer-Krispil et al. (2018): Crz ejaculation burst elevates rewarding dNPF!
         crz_reward = 0.52 * max(e_crz, 0.65 * self._mating_refractory)
@@ -985,10 +1228,18 @@ class VisceraEndocrineCircadianEngine:
         eta_hyd = 1.0 - 0.35 * self.thirst_drive
         return d_h * v_stroke * self._heart_rate_hz * (1.0 + 0.45 * math.sin(self._cardiac_phase_rad)) * eta_hyd
 
+    def _compute_jh_target(self) -> float:
+        d = max(0.0, float(self._adult_age_days))
+        f_age = 0.18 + 0.82 * ((d * d) / (4.0 + d * d))
+        f_nutr = 0.65 + 0.35 * (0.60 * self._energy_reserve + 0.40 * self._protein_aa_reserve)
+        f_soc = 0.85 + 0.20 * self._social_experience
+        return _clamp(f_age * f_nutr * f_soc * (1.0 - 0.50 * self._upd3_cytokine), 0.05, 1.0)
+
     def _equilibrate_endocrine(self) -> None:
         h = self.hunger_drive
         e = self._energy_reserve
         cs = self._compute_crop_stretch()
+        self._ee_astc = _clamp(0.65 * (1.0 - e) + 0.35 * (1.0 - self._protein_aa_reserve), 0.0, 1.0)
         self._ccha2_hormone = _clamp(0.45 * e, 0.0, 1.0)
         self._incretin_npf = 0.0
         self._asta_gut_hormone = _clamp(0.25 * e, 0.0, 1.0)
@@ -1112,18 +1363,67 @@ class VisceraEndocrineCircadianEngine:
 
     @property
     def reward_motivation_gain(self) -> float:
-        """Biologically scaled appetitive food/reward gain (`0.35` stuffed -> `1.65` hungry), modulated by ISN reciprocity."""
+        """Biologically scaled appetitive food/reward gain (`0.35` stuffed -> `1.65` hungry), modulated by ISN & Upd3."""
         p = self.params
         g_min = float(p["motivation_gain_min"])
         g_span = float(p["motivation_gain_max"]) - g_min
         # Jourjine et al. (Cell 2016): high osmolality (Nanchung -> inhibits ISN) suppresses sugar feeding!
         isn_sugar_bias = 0.20 * self._akh_hormone - 0.25 * self.thirst_drive
         need = _clamp(
-            0.80 * self.hunger_drive + 0.25 * self._akh_hormone + isn_sugar_bias - 0.35 * self._compute_crop_stretch(),
+            0.80 * self.hunger_drive
+            + 0.25 * self._akh_hormone
+            + isn_sugar_bias
+            - 0.35 * self._compute_crop_stretch()
+            - 0.55 * self._upd3_cytokine,
             0.0,
             1.0,
         )
         return g_min + g_span * need
+
+    @property
+    def sugar_motivation_gain(self) -> float:
+        """Alias for `reward_motivation_gain` (`0.35..1.65`)."""
+        return self.reward_motivation_gain
+
+    @property
+    def sugar_hunger_drive(self) -> float:
+        """Carbohydrate-specific hunger drive in `[0, 1]` decoupled from protein hunger."""
+        hex_norm = self._midgut_hexose / (0.35 + self._midgut_hexose)
+        return _clamp(
+            (1.0 - self._energy_reserve)
+            + 0.18 * self._ee_tk
+            - 0.30 * hex_norm
+            - 0.25 * self._compute_crop_stretch()
+            - 0.55 * self._upd3_cytokine,
+            0.0,
+            1.0,
+        )
+
+    @property
+    def protein_hunger_drive(self) -> float:
+        """Protein / essential amino-acid hunger drive in `[0, 1]` decoupled from sugar hunger."""
+        return _clamp(
+            (1.0 - self._protein_aa_reserve)
+            - 0.35 * self._ee_dh31
+            - 0.25 * self._ee_tk
+            - 0.20 * self._compute_crop_stretch()
+            - 0.55 * self._upd3_cytokine,
+            0.0,
+            1.0,
+        )
+
+    @property
+    def protein_motivation_gain(self) -> float:
+        """Biologically scaled protein/yeast foraging motivation gain (`0.35..1.65`)."""
+        p = self.params
+        g_min = float(p["motivation_gain_min"])
+        g_span = float(p["motivation_gain_max"]) - g_min
+        return g_min + g_span * self.protein_hunger_drive
+
+    @property
+    def macronutrient_preference_index(self) -> float:
+        """Macronutrient foraging balance in `[-1, +1]` (`+1` protein/yeast, `-1` sugar)."""
+        return _clamp(self.protein_hunger_drive - self.sugar_hunger_drive, -1.0, 1.0)
 
     @property
     def water_motivation_gain(self) -> float:
@@ -1138,7 +1438,7 @@ class VisceraEndocrineCircadianEngine:
     @property
     def protein_hunger(self) -> float:
         """Essential amino-acid / yeast hunger drive in `[0, 1]` driving `CNMa` + `PPM1201 -> FB4`."""
-        return _clamp(1.0 - self._protein_aa_reserve, 0.0, 1.0)
+        return self.protein_hunger_drive
 
     @property
     def salt_hunger(self) -> float:
@@ -1149,6 +1449,273 @@ class VisceraEndocrineCircadianEngine:
     def swallowing_gate(self) -> float:
         """Closed-loop `MN9` + `MN11/12` cibarial suction gate in `[0, 1]` opening internal `PhG` taste."""
         return float(self._swallowing_gate)
+
+    @property
+    def swallow_gate(self) -> float:
+        """Alias for `swallowing_gate` in `[0, 1]`."""
+        return float(self._swallowing_gate)
+
+    @property
+    def cibarial_pump_hz(self) -> float:
+        """Active SEZ cibarial half-center pumping frequency (`~6.0 Hz` on low-viscosity sucrose)."""
+        return float(self._cib_pump_hz)
+
+    @property
+    def cibarial_phase_rad(self) -> float:
+        """Instantaneous cibarial CPG phase angle in `[0, 2*pi)`."""
+        return float(self._cib_phase_rad)
+
+    @property
+    def cibarial_vol_nL(self) -> float:
+        """Instantaneous physical cibarial chamber fill volume (`0..1.35 nL` per stroke)."""
+        return float(self._cib_vol_nL)
+
+    @property
+    def sez_mn11_drive(self) -> float:
+        """Active SEZ `MN11D/V` cibarial half-center drive in `[0, 1]` (anti-phase with `MN12`)."""
+        return float(self._sez_mn11_drive)
+
+    @property
+    def sez_mn12_drive(self) -> float:
+        """Active SEZ `MN12D` cibarial half-center drive in `[0, 1]` (anti-phase with `MN11`)."""
+        return float(self._sez_mn12_drive)
+
+    @property
+    def sez_in1_drive(self) -> float:
+        """Persistent `IN1` (`GNG406`/`PRW046`) pharyngeal sucrose-hunger integration drive in `[0, 1]`."""
+        return float(self._in1_persist_drive)
+
+    @property
+    def in1_sucrose_drive(self) -> float:
+        """Alias for `sez_in1_drive` in `[0, 1]`."""
+        return float(self._in1_persist_drive)
+
+    @property
+    def hugin_satiety_shutoff(self) -> float:
+        """Dual `Piezo/ENS` + `Hugin` + `dILP` crop-stretch satiety shutoff gate in `[0, 1]`."""
+        return float(self._satiety_shutoff)
+
+    @property
+    def mn11_rate_hz(self) -> float:
+        return float(self._mn11_rate_hz)
+
+    @property
+    def mn12_rate_hz(self) -> float:
+        return float(self._mn12_rate_hz)
+
+    @property
+    def fdg_rate_hz(self) -> float:
+        return float(self._fdg_rate_hz)
+
+    @property
+    def hugin_rate_hz(self) -> float:
+        return float(self._hugin_rate_hz)
+
+    @property
+    def crop_protein_nL(self) -> float:
+        """Dietary protein fluid volume stored in the crop (`0..1000 nL`)."""
+        return float(self._crop_protein_nL)
+
+    @property
+    def midgut_aa(self) -> float:
+        """Luminal midgut amino-acid pool (`tau = 8.0 s`) driving enteroendocrine `DH31`/`Tk`."""
+        return float(self._midgut_aa)
+
+    @property
+    def ee_dh31(self) -> float:
+        """Gut enteroendocrine `DH31` level in `[0, 1]` (protein-activated peristalsis & courtship switch)."""
+        return float(self._ee_dh31)
+
+    @property
+    def ee_tk(self) -> float:
+        """Gut enteroendocrine `Tk` level in `[0, 1]` (strictly decoupled from brain `Tk` aggression!)."""
+        return float(self._ee_tk)
+
+    @property
+    def ee_astc(self) -> float:
+        """Fasting enteroendocrine `AstC` somatostatin level in `[0, 1]`."""
+        return float(self._ee_astc)
+
+    @property
+    def hugin_rg_drive(self) -> float:
+        """`Piezo` crop/midgut distension & EEC satiety drive onto `Hugin-RG` in `[0, 1]`."""
+        crop_s = self._compute_crop_stretch()
+        midgut_s = _clamp((self._midgut_hexose + self._midgut_aa - 0.60) / 1.80, 0.0, 1.0)
+        gut_piezo = _clamp(max(crop_s, 0.65 * crop_s + 0.45 * midgut_s), 0.0, 1.0)
+        return _clamp(
+            0.55 * gut_piezo
+            + 0.25 * self._asta_gut_hormone
+            + 0.20 * self._ee_dh31
+            + 0.15 * _clamp(self._ens_rate_hz / 40.0, 0.0, 1.0),
+            0.0,
+            1.0,
+        )
+
+    @property
+    def pathogen_gpos(self) -> float:
+        return float(self._pathogen_gpos)
+
+    @property
+    def pathogen_gneg(self) -> float:
+        return float(self._pathogen_gneg)
+
+    @property
+    def toll_dif(self) -> float:
+        return float(self._toll_dif)
+
+    @property
+    def imd_relish(self) -> float:
+        return float(self._imd_relish)
+
+    @property
+    def amp_drosomycin(self) -> float:
+        return float(self._amp_drosomycin)
+
+    @property
+    def amp_diptericin(self) -> float:
+        return float(self._amp_diptericin)
+
+    @property
+    def nemuri_level(self) -> float:
+        """Infection- and sleep-deprivation-induced `NEMURI` sleep AMP level in `[0, 1]`."""
+        return float(self._nemuri_level)
+
+    @property
+    def upd3_cytokine(self) -> float:
+        """Hemocyte/fat-body `Upd3 / JAK-STAT` immunometabolic cytokine level in `[0, 1]`."""
+        return float(self._upd3_cytokine)
+
+    @property
+    def insulin_sensitivity(self) -> float:
+        """Peripheral `ImpL2`/JAK-STAT insulin sensitivity (`1.0` healthy -> `0.40` septic)."""
+        return float(1.0 - 0.60 * self._upd3_cytokine)
+
+    @property
+    def adult_age_days(self) -> float:
+        return float(self._adult_age_days)
+
+    @property
+    def social_experience(self) -> float:
+        return float(self._social_experience)
+
+    @property
+    def jh_hormone(self) -> float:
+        """Corpora Allata Juvenile Hormone (`JH`) titer in `[0.05, 1.0]`."""
+        return float(self._jh_hormone)
+
+    @property
+    def jh_or47b_gain(self) -> float:
+        """`JH`/`Met` age- and social-dependent `Or47b` (`ORN_VA1v`) sensitivity gain (`1.00x` at Day 5)."""
+        return _clamp(1.0 + 1.22 * (self._jh_hormone - 0.72165), 0.35, 1.65)
+
+    @property
+    def jh_courtship_gain(self) -> float:
+        """`JH`-dependent adult male courtship vigor gain (`1.00x` at Day 5)."""
+        return _clamp(1.0 + 0.75 * (self._jh_hormone - 0.72165), 0.45, 1.35)
+
+    @property
+    def ecdysone_20e(self) -> float:
+        """Adult steroid hormone 20-hydroxyecdysone (`20E`) titer (`0.12` basal -> `1.0` stress/rejection surge)."""
+        return float(self._ecdysone_20e)
+
+    @property
+    def ecdysone_ltm_gain(self) -> float:
+        """`20E` (`DopEcR`/`EcR`) Mushroom Body `CREB`/`Orb2` LTM consolidation gain (`1.00..1.85x`)."""
+        return _clamp(1.0 + 0.85 * (self._ecdysone_20e - 0.12) / 0.88, 0.65, 1.85)
+
+    @property
+    def hemolymph_k_mM(self) -> float:
+        """Hemolymph potassium `[K+]_h` in mM (`15.0 mM` rest -> up to `46.0 mM` cold hyperkalemia)."""
+        return float(self._hemolymph_k_mM)
+
+    @property
+    def cold_exposure_s(self) -> float:
+        """Cumulative sub-`6.5 C` cold-exposure duration burden in seconds governing CCRT."""
+        return float(self._cold_exposure_s)
+
+    @property
+    def chill_coma_state(self) -> float:
+        """Reversible neuromuscular chill-coma paralysis state in `[0, 1]`."""
+        return float(self._chill_coma_state)
+
+    @property
+    def chill_coma_paralysis(self) -> float:
+        """Alias for `chill_coma_state` in `[0, 1]`."""
+        return float(self._chill_coma_state)
+
+    @property
+    def in_chill_coma(self) -> bool:
+        return bool(self._chill_coma_state > 0.5)
+
+    @property
+    def hemo_k_excess(self) -> float:
+        """Normalized hyperkalemic `[K+]_h` excess in `[0, 1]` coupled to glial CNS `[K+]_o` coma."""
+        return _clamp((self._hemolymph_k_mM - 20.0) / 18.0, 0.0, 1.0)
+
+    @property
+    def hsp70_level(self) -> float:
+        """Heat-shock-primed `Hsp70` molecular chaperone level in `[0, 1]`."""
+        return float(self._hsp70_level)
+
+    @property
+    def ct_max_effective_c(self) -> float:
+        """Dynamic acute `CTmax` spreading-depolarization threshold (`38.8 C` unprimed -> `~41.2 C` primed)."""
+        return float(38.8 + 2.4 * self._hsp70_level + 0.25 * max(0.0, self._ecdysone_20e - 0.12))
+
+    @property
+    def ct_min_effective_c(self) -> float:
+        """Acute chill-coma onset `CTmin` threshold (`6.0 C`)."""
+        return 6.0
+
+    @property
+    def endocrine_speedup(self) -> float:
+        """Time-scaling multiplier for slow endocrine, immune, chill-coma, and Hsp70 assays."""
+        return float(self._endocrine_speedup)
+
+    @endocrine_speedup.setter
+    def endocrine_speedup(self, value: float) -> None:
+        self._endocrine_speedup = _clamp(float(value), 0.0, 1e6)
+
+    @property
+    def sex_peptide_level(self) -> float:
+        """Seminal Sex Peptide (`SP`) titer in `[0, 1]` (`0.0` in males and virgin females)."""
+        return float(self._sex_peptide_level)
+
+    @property
+    def egg_load(self) -> float:
+        """Mature oocyte load in `[0, 1]` (`0.0` in male mode)."""
+        return float(self._egg_load)
+
+    @property
+    def eggs_laid(self) -> int:
+        """Cumulative integer count of deposited eggs (`0` in male mode)."""
+        return int(round(self._eggs_laid))
+
+    @property
+    def oviposition_refractory_ms(self) -> float:
+        """Post-oviposition retraction cooldown timer in ms."""
+        return float(self._oviposition_refractory_ms)
+
+    @property
+    def spr_sag_silencing(self) -> float:
+        """`SP -> SPR` (`G_i`) silencing of `SPSN -> SAG` in `[0, 1]` (`0` virgin, `~0.94` mated)."""
+        return float(self._spr_sag_silencing)
+
+    @property
+    def sag_activity(self) -> float:
+        """Active ascending `SAG` (`ANXXX150`) receptivity tone in `[0, 1]` (`1` virgin, `<0.1` mated)."""
+        return _clamp(1.0 - self._spr_sag_silencing, 0.0, 1.0) if self.sex == "female" else 0.0
+
+    @property
+    def spsn_activity(self) -> float:
+        """Uterine `SPSN` activity in `[0, 1]` suppressed by `SP -> SPR`."""
+        if self.sex != "female":
+            return 0.0
+        return float(1.0 / (1.0 + (self._sex_peptide_level / 0.25) ** 2))
+
+    @property
+    def mating_count(self) -> int:
+        return int(round(self._mating_count))
 
     @property
     def dh44_caloric_signal(self) -> float:
@@ -1450,7 +2017,92 @@ class VisceraEndocrineCircadianEngine:
         )
         self._crop_sugar_nL = 0.75 * self._crop_volume_nL
         self._crop_calorie_nL = self._crop_sugar_nL
+        self._crop_protein_nL = 0.0
         self._equilibrate_endocrine()
+
+    def immune_challenge(
+        self,
+        pathogen_load: float,
+        kind: str = "gram_pos",
+    ) -> dict[str, float]:
+        """Inject a Gram-positive (Toll -> Dif -> Drosomycin) or Gram-negative (IMD -> Relish -> Diptericin) challenge."""
+        if kind not in ("gram_pos", "gram_neg"):
+            raise ValueError(f"Unknown immune challenge kind {kind!r}; expected 'gram_pos' or 'gram_neg'")
+        load = max(0.0, float(pathogen_load))
+        if kind == "gram_pos":
+            self._pathogen_gpos = _clamp(self._pathogen_gpos + load, 0.0, 10.0)
+        else:
+            self._pathogen_gneg = _clamp(self._pathogen_gneg + load, 0.0, 10.0)
+        return {
+            "pathogen_gpos": float(self._pathogen_gpos),
+            "pathogen_gneg": float(self._pathogen_gneg),
+            "toll_dif": float(self._toll_dif),
+            "imd_relish": float(self._imd_relish),
+            "nemuri_level": float(self._nemuri_level),
+            "upd3_cytokine": float(self._upd3_cytokine),
+        }
+
+    def set_adult_age_days(self, days: float, *, equilibrate_jh: bool = True) -> float:
+        """Set post-eclosion adult age in days (`0..120`) and optionally equilibrate Corpora Allata `JH`."""
+        self._adult_age_days = _clamp(float(days), 0.0, 120.0)
+        if equilibrate_jh:
+            self._jh_hormone = self._compute_jh_target()
+        return float(self._jh_hormone)
+
+    def set_social_experience(self, level: float, *, equilibrate_jh: bool = True) -> float:
+        """Set social-housing experience in `[0, 1]` and optionally equilibrate Corpora Allata `JH`."""
+        self._social_experience = _clamp(float(level), 0.0, 1.0)
+        if equilibrate_jh:
+            self._jh_hormone = self._compute_jh_target()
+        return float(self._jh_hormone)
+
+    def infuse_jh(self, amount: float, *, replace: bool = False) -> float:
+        """Exogenous Juvenile Hormone (e.g., methoprene) infusion in `[0.05, 1.0]`."""
+        val = float(amount)
+        self._jh_hormone = _clamp(val if replace else self._jh_hormone + val, 0.05, 1.0)
+        return float(self._jh_hormone)
+
+    def trigger_ecdysone_pulse(self, amount: float = 0.50) -> float:
+        """Trigger an acute adult `20E` (20-hydroxyecdysone) pulse boosting MB `DopEcR`/`EcR` LTM."""
+        self._ecdysone_20e = _clamp(self._ecdysone_20e + max(0.0, float(amount)), 0.05, 1.0)
+        return float(self._ecdysone_20e)
+
+    def infuse_ecdysone_20e(self, amount: float, *, replace: bool = False) -> float:
+        """Set or infuse adult `20E` titer in `[0.05, 1.0]`."""
+        val = float(amount)
+        self._ecdysone_20e = _clamp(val if replace else self._ecdysone_20e + val, 0.05, 1.0)
+        return float(self._ecdysone_20e)
+
+    def deliver_sex_peptide(self, amount: float = 1.0, *, replace: bool = False) -> float:
+        """Deliver male seminal Sex Peptide (`SP -> SPR -> SAG` post-mating switch) in female mode."""
+        if self.sex != "female":
+            raise ValueError("deliver_sex_peptide() is only valid in female mode (sex='female')")
+        prev_sp = self._sex_peptide_level
+        val = float(amount)
+        self._sex_peptide_level = _clamp(val if replace else self._sex_peptide_level + val, 0.0, 1.0)
+        if val > 0.0 and (not replace or prev_sp < 0.30 <= self._sex_peptide_level):
+            self._mating_count += 1.0
+        return float(self._sex_peptide_level)
+
+    def set_egg_load(self, egg_load: float) -> float:
+        """Set mature female oocyte load in `[0, 1]`."""
+        if self.sex != "female":
+            raise ValueError("set_egg_load() is only valid in female mode (sex='female')")
+        self._egg_load = _clamp(float(egg_load), 0.0, 1.0)
+        return float(self._egg_load)
+
+    def record_egg_laid(self) -> int:
+        """Record one completed female oviposition event (decrements `egg_load` & starts 400 ms cooldown)."""
+        if self.sex != "female":
+            return 0
+        self._eggs_laid += 1.0
+        self._egg_load = max(0.0, self._egg_load - 0.08)
+        self._oviposition_refractory_ms = 400.0
+        return int(round(self._eggs_laid))
+
+    def record_oviposition_event(self) -> int:
+        """Alias for `record_egg_laid()`."""
+        return self.record_egg_laid()
 
     def set_thirst(self, val: float) -> None:
         """Set internal osmotic thirst drive in `[0.0, 1.0]`."""
@@ -1533,6 +2185,27 @@ class VisceraEndocrineCircadianEngine:
             "siesta_drive": float(self._siesta_drive),
             "amp_m": float(self._amp_m),
             "amp_e": float(self._amp_e),
+            "cibarial_pump_hz": float(self._cib_pump_hz),
+            "cibarial_phase_rad": float(self._cib_phase_rad),
+            "sez_mn11_drive": float(self._sez_mn11_drive),
+            "sez_mn12_drive": float(self._sez_mn12_drive),
+            "sez_in1_drive": float(self._in1_persist_drive),
+            "hugin_satiety_shutoff": float(self._satiety_shutoff),
+            "sugar_hunger_drive": float(self.sugar_hunger_drive),
+            "protein_hunger_drive": float(self.protein_hunger_drive),
+            "macronutrient_preference_index": float(self.macronutrient_preference_index),
+            "ee_dh31": float(self._ee_dh31),
+            "ee_tk": float(self._ee_tk),
+            "ee_astc": float(self._ee_astc),
+            "nemuri_level": float(self._nemuri_level),
+            "upd3_cytokine": float(self._upd3_cytokine),
+            "jh_hormone": float(self._jh_hormone),
+            "jh_or47b_gain": float(self.jh_or47b_gain),
+            "ecdysone_20e": float(self._ecdysone_20e),
+            "hemolymph_k_mM": float(self._hemolymph_k_mM),
+            "chill_coma_state": float(self._chill_coma_state),
+            "hsp70_level": float(self._hsp70_level),
+            "ct_max_effective_c": float(self.ct_max_effective_c),
         }
 
     # -----------------------------------------------------------------------
@@ -1592,8 +2265,51 @@ class VisceraEndocrineCircadianEngine:
         self._light_ll_ema = 0.5
         self._siesta_drive = 0.0
         self._itp_clock_drive = 0.0
+        self._cib_vol_nL = 0.0
+        self._cib_phase_state = 0.0
+        self._cib_pump_hz = 0.0
+        self._cib_phase_rad = 0.0
+        self._mn11_rate_hz = 0.0
+        self._mn12_rate_hz = 0.0
+        self._fdg_rate_hz = 0.0
+        self._in1_rate_hz = 0.0
+        self._in1_persist_drive = 0.0
+        self._hugin_rate_hz = 0.0
+        self._satiety_shutoff = 0.0
+        self._cib_phase_timer_ms = 0.0
+        self._sez_mn11_drive = 0.0
+        self._sez_mn12_drive = 0.0
+        self._crop_protein_nL = 0.0
+        self._midgut_aa = 0.0
+        self._ee_dh31 = 0.0
+        self._ee_tk = 0.0
+        self._pathogen_gpos = 0.0
+        self._pathogen_gneg = 0.0
+        self._toll_dif = 0.0
+        self._imd_relish = 0.0
+        self._amp_drosomycin = 0.0
+        self._amp_diptericin = 0.0
+        self._nemuri_level = 0.0
+        self._upd3_cytokine = 0.0
+        self._adult_age_days = 5.0
+        self._social_experience = 0.50
+        self._ecdysone_20e = 0.12
+        self._hemolymph_k_mM = 15.0
+        self._cold_exposure_s = 0.0
+        self._chill_coma_state = 0.0
+        self._hsp70_level = 0.0
+        self._endocrine_speedup = 1.0
+        self._sex_peptide_level = 0.0
+        self._egg_load = 0.65 if self.sex == "female" else 0.0
+        self._eggs_laid = 0.0
+        self._oviposition_refractory_ms = 0.0
+        self._spr_sag_silencing = 0.0
+        self._mating_count = 0.0
 
         self.set_hunger(self._initial_hunger)
+        self._jh_hormone = self._compute_jh_target()
+        if self.sex == "female":
+            self._mating_drive = 1.0
         self.set_thirst(self._initial_thirst)
         self.set_circadian_hour(self._initial_zt_hour)
 
@@ -1625,8 +2341,10 @@ class VisceraEndocrineCircadianEngine:
 
         if peptides is not None and hasattr(peptides, "r_occ"):
             crz_occ_t = peptides.r_occ[10].to(device=z.device, dtype=z.dtype)
+            hugin_occ_t = peptides.r_occ[31].to(device=z.device, dtype=z.dtype)
         else:
             crz_occ_t = z
+            hugin_occ_t = z
 
         packed = torch.stack(
             (
@@ -1647,6 +2365,12 @@ class VisceraEndocrineCircadianEngine:
                 _mean(self.dh44_indices),
                 _mean(self.pcd_indices),
                 crz_occ_t,
+                _mean(self.mn11_empty_indices),
+                _mean(self.mn12_fill_indices),
+                _mean(self.fdg_indices),
+                _mean(self.in1_indices),
+                _mean(self.hugin_all_indices),
+                hugin_occ_t,
             )
         )
         return [float(x) for x in packed.detach().cpu().tolist()]
@@ -1660,6 +2384,7 @@ class VisceraEndocrineCircadianEngine:
         water_input: float = 0.0,
         caloric_density: float | None = None,
         amino_acid_input: float = 0.0,
+        protein_ingest: float = 0.0,
         salt_mM_input: float = 0.0,
         bitter_input: float = 0.0,
         food_hardness: float = 0.20,
@@ -1671,13 +2396,16 @@ class VisceraEndocrineCircadianEngine:
         light_level: float = 0.5,
         is_sleeping: bool = False,
         pes_active: bool = False,
+        sleep_pressure: float = 0.0,
+        conspecific_density: float | None = None,
+        courtship_rejection: float = 0.0,
         pharm_oa_bath: float | None = None,
         force_ingest: bool = False,
         peptides: Any = None,
         return_metrics: bool = True,
         sync_interval_ms: int = 1,
     ) -> dict[str, float]:
-        """Advance 3-compartment hemolymph/thermal/gas, hormones, dual M/E clock & heart by 1 ms."""
+        """Advance 3-compartment hemolymph/thermal/gas, SEZ CPG, EE/immune/JH/20E/thermal, clock & heart by 1 ms."""
         eng = self._engine if engine is None else engine
         p = self.params
         dt_ms = self.dt_ms
@@ -1689,8 +2417,9 @@ class VisceraEndocrineCircadianEngine:
         sugar_in = _clamp(float(sugar_input), 0.0, 1.0)
         water_in = _clamp(float(water_input), 0.0, 1.0)
         light_in = _clamp(float(light_level), 0.0, 1.0)
+        prot_in = _clamp(max(float(amino_acid_input), float(protein_ingest)), 0.0, 1.0)
 
-        # Single-transfer readout of live neural spikes, OA pools & Crz GPCR occupancy
+        # Single-transfer readout of live neural spikes, OA pools & peptide GPCR occupancies
         has_pep = peptides is not None and hasattr(peptides, "r_occ")
         step_idx = int(round(self._sim_time_ms / max(dt_ms, 1e-6)))
         if (
@@ -1721,6 +2450,12 @@ class VisceraEndocrineCircadianEngine:
             pcd_sp,
         ) = batch[:16]
         pep_crz_occ = float(batch[16]) if len(batch) >= 17 else 0.0
+        mn11_sp = float(batch[17]) if len(batch) >= 18 else cib_sp
+        mn12_sp = float(batch[18]) if len(batch) >= 19 else cib_sp
+        fdg_sp = float(batch[19]) if len(batch) >= 20 else 0.0
+        in1_sp = float(batch[20]) if len(batch) >= 21 else 0.0
+        hugin_sp = float(batch[21]) if len(batch) >= 22 else 0.0
+        pep_hugin_occ = float(batch[22]) if len(batch) >= 23 else 0.0
 
         # Resolve thoracic IFM flight vs leg power inputs (backward-compatible with scalar muscle_power_uW)
         if flight_power_uW is None and leg_power_uW is None:
@@ -1735,11 +2470,14 @@ class VisceraEndocrineCircadianEngine:
         q_flow = self._compute_hemolymph_flow_nL_s()
         self._hemolymph_flow_nL_s = q_flow
         q_mix = 0.5 + 1.5 * u_flight
+        endo_speed = max(1.0, float(self._endocrine_speedup))
+        dt_th_s = dt_s * endo_speed
+        dt_h_imm = dt_th_s / 3600.0
 
         # -------------------------------------------------------------------
         # 0. Exact Energy-Conserving 3-Compartment (H/T/A) Thermal Advection
         # -------------------------------------------------------------------
-        t_amb = _clamp(float(ambient_temp_c), 2.0, 46.0)
+        t_amb = _clamp(float(ambient_temp_c), -2.0, 48.0)
         t_h, t_t, t_a = self._temp_head_c, self._temp_thorax_c, self._temp_abdomen_c
         q_th_h, q_th_t, q_th_a = advect_3comp_thermal_flux(t_h, t_t, t_a, q_flow)
 
@@ -1765,17 +2503,163 @@ class VisceraEndocrineCircadianEngine:
         ) / c_t
         dt_a_c = (p_a_uw + q_th_a + _G_CUTICLE_TA_UW_K * (t_t - t_a) - g_air_a * (t_a - t_amb)) / c_a
 
-        self._temp_head_c = _clamp(t_h + dt_h_c * dt_s, 0.0, 50.0)
-        self._temp_thorax_c = _clamp(t_t + dt_t_c * dt_s, 0.0, 50.0)
-        self._temp_abdomen_c = _clamp(t_a + dt_a_c * dt_s, 0.0, 50.0)
+        new_th = _clamp(t_h + dt_h_c * dt_s, -2.0, 50.0)
+        new_tt = _clamp(t_t + dt_t_c * dt_s, -2.0, 50.0)
+        new_ta = _clamp(t_a + dt_a_c * dt_s, -2.0, 50.0)
+        # During accelerated thermal/endocrine assays (endocrine_speedup > 1), equilibrate resting body T cleanly
+        if endo_speed > 1.0 and p_flight == 0.0 and p_leg == 0.0:
+            alpha_th = 1.0 - math.exp(-max(0.0, dt_th_s - dt_s) / 4.5)
+            new_th = _clamp(new_th + alpha_th * (t_amb - new_th), -2.0, 50.0)
+            new_tt = _clamp(new_tt + alpha_th * (t_amb - new_tt), -2.0, 50.0)
+            new_ta = _clamp(new_ta + alpha_th * (t_amb - new_ta), -2.0, 50.0)
+        self._temp_head_c = new_th
+        self._temp_thorax_c = new_tt
+        self._temp_abdomen_c = new_ta
 
         if hasattr(eng, "set_body_temperature_c") and abs(self._temp_thorax_c - float(getattr(eng, "body_temp_c", 23.0))) > 0.03:
             eng.set_body_temperature_c(self._temp_thorax_c)
         q10_metab = 2.15 ** ((self._temp_thorax_c - 23.0) / 10.0)
 
+        # 0b. Chill-Coma [K+]_h Hyperkalemia, Duration-Dependent CCRT & Hsp70 Thermotolerance Priming
+        t_cold = min(self._temp_head_c, self._temp_thorax_c, self._temp_abdomen_c)
+        g_cold = 0.0 if t_cold > 14.0 else 1.0 / (1.0 + math.exp((t_cold - 6.5) / 0.75))
+        if (
+            g_cold > 0.0
+            or self._cold_exposure_s > 0.0
+            or self._hemolymph_k_mM != 15.0
+            or self._chill_coma_state > 0.0
+        ):
+            if g_cold > 0.10:
+                self._cold_exposure_s = min(14400.0, self._cold_exposure_s + g_cold * dt_th_s)
+            else:
+                self._cold_exposure_s *= math.exp(-dt_th_s / 1800.0)
+                if self._cold_exposure_s < 1e-6:
+                    self._cold_exposure_s = 0.0
+            tau_k_rec = (180.0 + 0.30 * self._cold_exposure_s) / max(0.15, q10_metab)
+            r_leak = (g_cold / 900.0) * (1.0 + 0.60 * max(0.0, 6.5 - t_cold) / 6.5)
+            r_clr = (1.0 - g_cold) / tau_k_rec
+            r_tot = r_leak + r_clr
+            k_eq = (46.0 * r_leak + 15.0 * r_clr) / max(r_tot, 1e-12)
+            self._hemolymph_k_mM = _clamp(
+                k_eq + (self._hemolymph_k_mM - k_eq) * math.exp(-r_tot * dt_th_s),
+                10.0,
+                58.0,
+            )
+            if abs(self._hemolymph_k_mM - 15.0) < 1e-6 and g_cold == 0.0:
+                self._hemolymph_k_mM = 15.0
+
+            dt_coma_s = dt_s * min(endo_speed, 50.0)
+            if self._temp_head_c <= 6.0 or self._hemolymph_k_mM >= 26.0:
+                q_c = math.exp(-dt_coma_s / 0.8)
+                self._chill_coma_state = _clamp(1.0 + (self._chill_coma_state - 1.0) * q_c, 0.0, 1.0)
+            elif self._temp_head_c > 8.0 and self._hemolymph_k_mM < 19.5:
+                q_c = math.exp(-dt_coma_s / 1.5)
+                self._chill_coma_state = _clamp(self._chill_coma_state * q_c, 0.0, 1.0)
+                if self._chill_coma_state < 1e-5:
+                    self._chill_coma_state = 0.0
+        if hasattr(eng, "chill_coma_paralysis"):
+            eng.chill_coma_paralysis = float(self._chill_coma_state)
+
+        # Sublethal heat-shock Hsp70 priming (36-37 C -> shifts acute CTmax +1.9..+2.4 C)
+        if self._temp_thorax_c >= 30.0 or self._hsp70_level > 0.0:
+            u_hsp = (
+                1.0 / (1.0 + math.exp(-(self._temp_thorax_c - 34.8) / 0.55))
+            ) * (
+                1.0 / (1.0 + math.exp(-(39.2 - self._temp_thorax_c) / 0.65))
+            )
+            r_hsp_on = u_hsp / 900.0
+            r_hsp_off = 1.0 / 14400.0
+            r_hsp_tot = r_hsp_on + r_hsp_off
+            hsp_eq = r_hsp_on / r_hsp_tot
+            self._hsp70_level = _clamp(
+                hsp_eq + (self._hsp70_level - hsp_eq) * math.exp(-r_hsp_tot * dt_th_s),
+                0.0,
+                1.0,
+            )
+            if self._hsp70_level < 1e-6 and u_hsp < 1e-4:
+                self._hsp70_level = 0.0
+
+        # 0c. Toll / IMD Innate Immune Axis, Nemuri Sickness Sleep & Upd3/JAK-STAT Immunometabolism
+        sp_in = _clamp(float(sleep_pressure), 0.0, 1.0)
+        if (
+            self._pathogen_gpos > 0.0
+            or self._pathogen_gneg > 0.0
+            or self._toll_dif > 0.0
+            or self._imd_relish > 0.0
+            or self._amp_drosomycin > 0.0
+            or self._amp_diptericin > 0.0
+            or self._nemuri_level > 0.0
+            or self._upd3_cytokine > 0.0
+            or sp_in > 0.62
+        ):
+            m_slp = 1.45 if is_sleeping else 1.00
+            k_clr_pos = m_slp * (0.04 + 0.85 * self._amp_drosomycin + 0.35 * self._nemuri_level)
+            k_clr_neg = m_slp * (0.04 + 0.95 * self._amp_diptericin + 0.35 * self._nemuri_level)
+            if self._pathogen_gpos > 0.0:
+                g_pos = 0.14 * (1.0 - self._pathogen_gpos / 10.0) - k_clr_pos
+                self._pathogen_gpos = _clamp(self._pathogen_gpos * math.exp(g_pos * dt_h_imm), 0.0, 10.0)
+                if self._pathogen_gpos < 1e-5:
+                    self._pathogen_gpos = 0.0
+            if self._pathogen_gneg > 0.0:
+                g_neg = 0.22 * (1.0 - self._pathogen_gneg / 10.0) - k_clr_neg
+                self._pathogen_gneg = _clamp(self._pathogen_gneg * math.exp(g_neg * dt_h_imm), 0.0, 10.0)
+                if self._pathogen_gneg < 1e-5:
+                    self._pathogen_gneg = 0.0
+
+            p_pos = self._pathogen_gpos
+            p_neg = self._pathogen_gneg
+            s_toll = (p_pos + 0.03 * p_neg) / (0.45 + p_pos + 0.03 * p_neg) if (p_pos + p_neg) > 0.0 else 0.0
+            s_imd = (p_neg + 0.03 * p_pos) / (0.40 + p_neg + 0.03 * p_pos) if (p_pos + p_neg) > 0.0 else 0.0
+            tau_dif = 2.5 if s_toll > self._toll_dif else 8.0
+            tau_rel = 1.2 if s_imd > self._imd_relish else 6.0
+            self._toll_dif = _clamp(s_toll + (self._toll_dif - s_toll) * math.exp(-dt_h_imm / tau_dif), 0.0, 1.0)
+            self._imd_relish = _clamp(s_imd + (self._imd_relish - s_imd) * math.exp(-dt_h_imm / tau_rel), 0.0, 1.0)
+
+            e_alloc = _clamp(0.25 + 0.75 * (self._energy_reserve + 0.35 * self._upd3_cytokine), 0.25, 1.0)
+            dif_15 = self._toll_dif ** 1.5
+            rel_15 = self._imd_relish ** 1.5
+            k_amp_15 = 0.28 ** 1.5
+            drs_tgt = e_alloc * (dif_15 / (k_amp_15 + dif_15)) if dif_15 > 0.0 else 0.0
+            dpt_tgt = e_alloc * (rel_15 / (k_amp_15 + rel_15)) if rel_15 > 0.0 else 0.0
+            tau_drs = 5.5 if drs_tgt > self._amp_drosomycin else 32.0
+            tau_dpt = 2.5 if dpt_tgt > self._amp_diptericin else 18.0
+            self._amp_drosomycin = _clamp(
+                drs_tgt + (self._amp_drosomycin - drs_tgt) * math.exp(-dt_h_imm / tau_drs), 0.0, 1.0
+            )
+            self._amp_diptericin = _clamp(
+                dpt_tgt + (self._amp_diptericin - dpt_tgt) * math.exp(-dt_h_imm / tau_dpt), 0.0, 1.0
+            )
+
+            nf_max = max(self._toll_dif, self._imd_relish)
+            nf_min = min(self._toll_dif, self._imd_relish)
+            nur_tgt = _clamp(
+                0.85 * nf_max + 0.25 * nf_min + 0.55 * (max(0.0, sp_in - 0.62) / 0.38),
+                0.0,
+                1.0,
+            )
+            tau_nur = 2.0 if nur_tgt > self._nemuri_level else (6.0 if is_sleeping else 10.0)
+            self._nemuri_level = _clamp(
+                nur_tgt + (self._nemuri_level - nur_tgt) * math.exp(-dt_h_imm / tau_nur), 0.0, 1.0
+            )
+
+            upd3_tgt = _clamp(
+                0.75 * nf_max + 0.35 * ((p_pos + p_neg) / (1.0 + p_pos + p_neg)),
+                0.0,
+                1.0,
+            )
+            tau_upd3 = 1.5 if upd3_tgt > self._upd3_cytokine else 10.0
+            self._upd3_cytokine = _clamp(
+                upd3_tgt + (self._upd3_cytokine - upd3_tgt) * math.exp(-dt_h_imm / tau_upd3), 0.0, 1.0
+            )
+
         # Update population firing-rate EMAs (Hz)
         self._mn9_rate_hz = q_r * self._mn9_rate_hz + one_minus_q_r * (mn9_sp * inv_dt_s)
         self._cib_rate_hz = q_r * self._cib_rate_hz + one_minus_q_r * (cib_sp * inv_dt_s)
+        self._mn11_rate_hz = q_r * self._mn11_rate_hz + one_minus_q_r * (mn11_sp * inv_dt_s)
+        self._mn12_rate_hz = q_r * self._mn12_rate_hz + one_minus_q_r * (mn12_sp * inv_dt_s)
+        self._fdg_rate_hz = q_r * self._fdg_rate_hz + one_minus_q_r * (fdg_sp * inv_dt_s)
+        self._in1_rate_hz = q_r * self._in1_rate_hz + one_minus_q_r * (in1_sp * inv_dt_s)
+        self._hugin_rate_hz = q_r * self._hugin_rate_hz + one_minus_q_r * (hugin_sp * inv_dt_s)
         self._ens_rate_hz = q_r * self._ens_rate_hz + one_minus_q_r * (ens_sp * inv_dt_s)
         self._ipc_rate_hz = q_r * self._ipc_rate_hz + one_minus_q_r * (ipc_sp * inv_dt_s)
         self._npf_rate_hz = q_r * self._npf_rate_hz + one_minus_q_r * (npf_sp * inv_dt_s)
@@ -1787,72 +2671,226 @@ class VisceraEndocrineCircadianEngine:
         self._loco_rate_hz = q_r * self._loco_rate_hz + one_minus_q_r * (motor_sp * inv_dt_s)
 
         # -------------------------------------------------------------------
-        # 1. Closed-Loop MN9 Reach + MN11/12 Cibarial Suction + Dh44 Caloric Sensing
+        # 1. SEZ ~6 Hz Anti-Phase Cibarial Half-Center CPG, IN1/Fdg & Piezo/Hugin Satiety Shutoff
         # -------------------------------------------------------------------
-        g_exc_slots = [0.0] * 24
-        g_inh_slots = [0.0] * 4
+        g_exc_slots = [0.0] * 35
+        g_inh_slots = [0.0] * 9
         any_exc = False
         any_inh = False
         crop_cap = float(p["crop_capacity_nL"])
         room_frac = _clamp((crop_cap - self._crop_volume_nL) / 150.0, 0.0, 1.0)
         crop_stretch_pre = self._compute_crop_stretch()
 
-        # Gustatory-cibarial motor reflex when palatable nutrient contacts labellum (vetoed by bitter or hard substrate!)
+        # Dual Piezo/ENS + Hugin (CAP2b_PK) + dILP crop-stretch satiety shutoff
+        hugin_norm = max(pep_hugin_occ, _clamp(self._hugin_rate_hz / 30.0, 0.0, 1.0))
+        satiety_shutoff = _clamp(
+            0.85 * crop_stretch_pre
+            + 0.40 * hugin_norm * (0.25 + 0.75 * crop_stretch_pre)
+            + 0.25 * max(0.0, self._insulin_dilp - 0.45) / 0.55,
+            0.0,
+            1.0,
+        )
+        self._satiety_shutoff = satiety_shutoff
+
+        # Gustatory-cibarial motor reflex when palatable nutrient contacts labellum (vetoed by bitter, hardness, Upd3 & satiety!)
         bitter_veto = _clamp(1.0 - 1.35 * max(0.0, float(bitter_input)), 0.0, 1.0)
         hard_veto = _clamp(1.0 - 0.85 * max(0.0, float(food_hardness) - 0.55) / 0.45, 0.15, 1.0)
+        anorexia_gate = 1.0 - 0.65 * self._upd3_cytokine
+        coma_gate = 1.0 - 0.95 * self._chill_coma_state
         palatable_drive = (
             max(
-                sugar_in * (1.0 - 0.7 * crop_stretch_pre),
-                water_in * (0.4 + 0.8 * self.thirst_drive),
-                float(amino_acid_input) * self.protein_hunger,
+                sugar_in * (1.0 - satiety_shutoff),
+                water_in * (0.4 + 0.8 * self.thirst_drive) * (1.0 - 0.85 * crop_stretch_pre),
+                prot_in * self.protein_hunger_drive * (1.0 - satiety_shutoff),
             )
             * bitter_veto
             * hard_veto
+            * anorexia_gate
+            * coma_gate
         )
+
+        # Stage 1: Fdg (GNG588) feeding command & MN9 rostrum protraction
         if (not is_sleeping) and palatable_drive > 0.05:
             g_exc_slots[0] = 1.55 * palatable_drive
-            g_exc_slots[1] = 1.75 * palatable_drive
+            if self.fdg_indices.numel() > 0:
+                g_exc_slots[28] = 1.45 * palatable_drive
             any_exc = True
+
+        # Stage 2: Persistent IN1 (GNG406/PRW046) pharyngeal sucrose-hunger integrator (Yapici et al. Cell 2016)
+        in1_suc_in = _clamp(
+            max(
+                sugar_in * bitter_veto * (1.0 - satiety_shutoff),
+                _clamp(self._in1_rate_hz / 45.0, 0.0, 1.0) * (1.0 - satiety_shutoff),
+            ),
+            0.0,
+            1.0,
+        ) * coma_gate
+        if (not is_sleeping) and sugar_in > 0.05 and satiety_shutoff < 0.85 and self.in1_indices.numel() > 0:
+            g_exc_slots[31] = 1.60 * sugar_in * bitter_veto * (1.0 - satiety_shutoff) * (0.45 + 0.55 * self._swallowing_gate)
+            any_exc = True
+        if in1_suc_in > self._in1_persist_drive:
+            tau_in1 = 0.25
+        else:
+            tau_in1 = max(0.80, 12.0 * (1.0 - 0.92 * max(crop_stretch_pre, satiety_shutoff)))
+        self._in1_persist_drive = _clamp(
+            in1_suc_in + (self._in1_persist_drive - in1_suc_in) * math.exp(-dt_s / tau_in1),
+            0.0,
+            1.0,
+        )
+        if self._in1_persist_drive < 1e-6 and in1_suc_in == 0.0:
+            self._in1_persist_drive = 0.0
+
+        # Stage 3: Rhythmic ~6.0 Hz anti-phase cibarial half-center CPG (MN12D fill <-> MN11D/V empty)
+        viscosity_factor = 1.0 + 1.4 * max(0.0, float(food_hardness) - 0.15)
+        t_fill_ms = 83.33333333333333 * viscosity_factor
+        t_empty_ms = 83.33333333333333
+        f_inst_hz = 1000.0 / (t_fill_ms + t_empty_ms)
+
+        cpg_drive = (
+            _clamp(
+                max(palatable_drive, 0.65 * self._in1_persist_drive * (1.0 - satiety_shutoff) * anorexia_gate * coma_gate),
+                0.0,
+                1.0,
+            )
+            if not is_sleeping
+            else 0.0
+        )
+        has_split_cib = self.mn11_empty_indices.numel() > 0 and self.mn12_fill_indices.numel() > 0
+        if cpg_drive > 0.06:
+            self._cib_phase_timer_ms += dt_ms
+            if self._cib_phase_state < 0.5:
+                # Phase 0 (diastole / fill): MN12D active, MN11D/V reciprocally inhibited via GNG001
+                frac = _clamp(self._cib_phase_timer_ms / t_fill_ms, 0.0, 1.0)
+                self._cib_phase_rad = math.pi * frac
+                self._cib_vol_nL = _clamp(1.35 * frac, 0.0, 1.35)
+                env = min(1.0, 0.35 + 1.35 * math.sin(math.pi * frac))
+                self._sez_mn12_drive = cpg_drive * env
+                self._sez_mn11_drive = 0.0
+                if has_split_cib:
+                    g_exc_slots[26] = 2.45 * self._sez_mn12_drive
+                    g_inh_slots[5] += 3.60 * cpg_drive
+                    if self.gng001_indices.numel() > 0:
+                        g_exc_slots[34] = 1.15 * cpg_drive
+                    if frac >= 0.72 and self.aphm_indices.numel() > 0:
+                        g_exc_slots[29] = 1.25 * cpg_drive
+                    any_exc = True
+                    any_inh = True
+                else:
+                    g_exc_slots[1] = 1.75 * cpg_drive
+                    any_exc = True
+                if self._cib_phase_timer_ms >= t_fill_ms:
+                    self._cib_phase_state = 1.0
+                    self._cib_phase_timer_ms = 0.0
+            else:
+                # Phase 1 (systole / empty): MN11D/V active via GNG334/019, MN12D reciprocally inhibited via GNG099
+                frac = _clamp(self._cib_phase_timer_ms / t_empty_ms, 0.0, 1.0)
+                self._cib_phase_rad = math.pi * (1.0 + frac)
+                self._cib_vol_nL = _clamp(1.35 * (1.0 - frac), 0.0, 1.35)
+                env = min(1.0, 0.35 + 1.35 * math.sin(math.pi * frac))
+                self._sez_mn11_drive = cpg_drive * env
+                self._sez_mn12_drive = 0.0
+                if has_split_cib:
+                    g_exc_slots[27] = 2.45 * self._sez_mn11_drive
+                    g_inh_slots[4] += 3.60 * cpg_drive
+                    if self.gng334_019_indices.numel() > 0:
+                        g_exc_slots[32] = 1.20 * cpg_drive
+                    if self.gng099_indices.numel() > 0:
+                        g_exc_slots[33] = 1.15 * cpg_drive
+                    any_exc = True
+                    any_inh = True
+                else:
+                    g_exc_slots[1] = 1.75 * cpg_drive
+                    any_exc = True
+                if self._cib_phase_timer_ms >= t_empty_ms:
+                    self._cib_phase_state = 0.0
+                    self._cib_phase_timer_ms = 0.0
+            q_hz = math.exp(-dt_s / 0.08)
+            self._cib_pump_hz = q_hz * self._cib_pump_hz + (1.0 - q_hz) * f_inst_hz
+        else:
+            self._sez_mn11_drive = 0.0
+            self._sez_mn12_drive = 0.0
+            q_off = math.exp(-dt_s / 0.15)
+            self._cib_vol_nL *= q_off
+            self._cib_pump_hz *= q_off
+            if self._cib_pump_hz < 1e-5:
+                self._cib_pump_hz = 0.0
+            if self._cib_vol_nL < 1e-6:
+                self._cib_vol_nL = 0.0
+            self._cib_phase_timer_ms = 0.0
+
+        # Stage 4: Hard Piezo/ENS + Hugin satiety inhibition onto MN9, MN11, MN12, and Fdg!
+        if satiety_shutoff > 1e-4:
+            g_inh_slots[4] += 2.60 * satiety_shutoff
+            g_inh_slots[5] += 2.60 * satiety_shutoff
+            g_inh_slots[6] += 1.60 * satiety_shutoff
+            any_inh = True
+            if crop_stretch_pre > 1e-4:
+                if self.hugin_all_indices.numel() > 0:
+                    g_exc_slots[30] = 0.90 * crop_stretch_pre
+                    any_exc = True
+                if self.gng099_indices.numel() > 0:
+                    g_exc_slots[33] = max(g_exc_slots[33], 1.25 * crop_stretch_pre)
+                    any_exc = True
+                if self.gng001_indices.numel() > 0:
+                    g_exc_slots[34] = max(g_exc_slots[34], 1.25 * crop_stretch_pre)
+                    any_exc = True
 
         # Strictly closed-loop volumetric suction: 0.0 nL/s when MN9 & MN11/12 are silent (`force_ingest=False`)!
         mn9_act = _clamp(self._mn9_rate_hz / float(p["mn9_pump_rate_ref_hz"]) + 0.8 * mn9_sp, 0.0, 1.5)
-        cib_act = _clamp(self._cib_rate_hz / 28.0 + 0.9 * cib_sp, 0.0, 1.5) if self.cibarial_mn_indices.numel() > 0 else mn9_act
+        if has_split_cib:
+            cib_rate_comb = max(self._cib_rate_hz, self._mn11_rate_hz + self._mn12_rate_hz)
+            cib_sp_comb = max(cib_sp, mn11_sp, mn12_sp)
+            cib_act = _clamp(cib_rate_comb / 28.0 + 0.9 * cib_sp_comb, 0.0, 1.5)
+        else:
+            cib_act = _clamp(self._cib_rate_hz / 28.0 + 0.9 * cib_sp, 0.0, 1.5) if self.cibarial_mn_indices.numel() > 0 else mn9_act
         if force_ingest:
             pump_gate = 1.5
         else:
-            pump_gate = _clamp(1.35 * min(max(mn9_act, 0.35 * cib_act), max(cib_act, 0.45 * mn9_act)) * 2.0, 0.0, 3.2)
+            pump_gate = (
+                _clamp(1.35 * min(max(mn9_act, 0.35 * cib_act), max(cib_act, 0.45 * mn9_act)) * 2.0, 0.0, 3.2)
+                * (1.0 - 0.92 * satiety_shutoff)
+                * coma_gate
+            )
         self._swallowing_gate = _clamp(pump_gate / 1.5, 0.0, 1.0)
 
         base_rate = float(p["ingest_base_nL_per_s"]) * pump_gate * room_frac * dt_s
         cal_dens = 1.0 if caloric_density is None else _clamp(float(caloric_density), 0.0, 2.0)
-        aa_in = _clamp(float(amino_acid_input), 0.0, 1.0)
         salt_norm = _clamp(float(salt_mM_input) / 100.0, 0.0, 1.5) if float(salt_mM_input) <= 180.0 else 0.0
 
         sugar_ingest_nL = sugar_in * base_rate
         calorie_ingest_nL = sugar_ingest_nL * cal_dens
         water_ingest_nL = water_in * base_rate
-        aa_ingest_nL = aa_in * base_rate
-        total_ingest_nL = sugar_ingest_nL + water_ingest_nL + 0.5 * aa_ingest_nL
+        prot_ingest_nL = prot_in * base_rate
+        total_ingest_nL = sugar_ingest_nL + water_ingest_nL + prot_ingest_nL
 
-        # Gut peristalsis absorbs crop contents into midgut hexose -> hemolymph trehalose
+        # Gut peristalsis (accelerated +25% by enteroendocrine DH31) absorbs crop contents into midgut
         fullness = _clamp(self._crop_volume_nL / crop_cap, 0.0, 1.0)
         k_peri = (
             float(p["peristalsis_rest_rate_s"])
             + (float(p["peristalsis_full_rate_s"]) - float(p["peristalsis_rest_rate_s"])) * fullness
-        ) * min(2.0, q10_metab)
+        ) * (1.0 + 0.25 * self._ee_dh31) * min(2.0, q10_metab)
         d_vol_empty_nL = k_peri * self._crop_volume_nL * dt_s
         sugar_conc = self._crop_sugar_nL / self._crop_volume_nL if self._crop_volume_nL > 1e-6 else 0.0
         cal_conc = self._crop_calorie_nL / self._crop_volume_nL if self._crop_volume_nL > 1e-6 else 0.0
+        prot_conc = self._crop_protein_nL / self._crop_volume_nL if self._crop_volume_nL > 1e-6 else 0.0
         d_sugar_absorb_nL = min(self._crop_sugar_nL, d_vol_empty_nL * sugar_conc)
         d_cal_absorb_nL = min(self._crop_calorie_nL, d_vol_empty_nL * cal_conc)
+        d_prot_absorb_nL = min(self._crop_protein_nL, d_vol_empty_nL * prot_conc)
 
         self._crop_volume_nL = _clamp(self._crop_volume_nL + total_ingest_nL - d_vol_empty_nL, 0.0, crop_cap)
         self._crop_sugar_nL = _clamp(self._crop_sugar_nL + sugar_ingest_nL - d_sugar_absorb_nL, 0.0, self._crop_volume_nL)
         self._crop_calorie_nL = _clamp(self._crop_calorie_nL + calorie_ingest_nL - d_cal_absorb_nL, 0.0, self._crop_volume_nL)
+        self._crop_protein_nL = _clamp(self._crop_protein_nL + prot_ingest_nL - d_prot_absorb_nL, 0.0, self._crop_volume_nL)
 
-        # Delayed Midgut D-Glucose -> 6 DH44 (Glut1/K_ATP) Brain Caloric Sensors -> PAM11 (alpha1) LTM Wave (Dus 2015; Musso 2015)
+        # Delayed Midgut D-Glucose -> 6 DH44 (Glut1/K_ATP) Brain Caloric Sensors -> PAM11 LTM Wave (Dus 2015)
         self._midgut_hexose = _clamp(
             self._midgut_hexose * math.exp(-dt_s / 6.0) + 0.065 * calorie_ingest_nL + 0.14 * d_cal_absorb_nL,
+            0.0,
+            2.5,
+        )
+        # Luminal midgut amino-acid pool (tau = 8.0 s) driving enteroendocrine DH31 & Tk
+        self._midgut_aa = _clamp(
+            self._midgut_aa * math.exp(-dt_s / 8.0) + 0.070 * prot_ingest_nL + 0.15 * d_prot_absorb_nL,
             0.0,
             2.5,
         )
@@ -1863,11 +2901,16 @@ class VisceraEndocrineCircadianEngine:
             g_exc_slots[3] = 1.65 * self._dh44_activity
             any_exc = True
 
-        # Macronutrient homeostasis: Protein (CNMa + PPM1201 -> FB4 yeast diet switch; Münch 2022) & Salt
-        self._protein_aa_reserve = _clamp(self._protein_aa_reserve + 0.0045 * aa_ingest_nL - 0.0005 * q10_metab * dt_s, 0.0, 1.0)
+        # Macronutrient homeostasis: Protein (CNMa + PPM1201 -> FB4) & Salt
+        prot_burn = 0.0005 * (1.0 + 0.40 * self._jh_hormone + 1.50 * self._upd3_cytokine) * q10_metab * dt_s
+        self._protein_aa_reserve = _clamp(
+            self._protein_aa_reserve + (0.0025 * prot_ingest_nL + 0.0050 * d_prot_absorb_nL) - prot_burn,
+            0.0,
+            1.0,
+        )
         self._salt_na_reserve = _clamp(self._salt_na_reserve + 0.0040 * salt_norm * base_rate - 0.0004 * q10_metab * dt_s, 0.0, 1.0)
-        if self.protein_hunger > 0.45:
-            p_exc = (self.protein_hunger - 0.45) / 0.55
+        if self.protein_hunger_drive > 0.45:
+            p_exc = (self.protein_hunger_drive - 0.45) / 0.55
             g_exc_slots[4] = 1.35 * p_exc
             g_exc_slots[5] = 0.75 * p_exc
             any_exc = True
@@ -1883,19 +2926,31 @@ class VisceraEndocrineCircadianEngine:
                 g_inh_slots[0] = g_isn_inh
                 any_inh = True
 
-        # Enteroendocrine & Fat-Body Nutrient Hormones: CCHa2, incretin NPF, and AstA (zero response to non-caloric water!)
+        # Enteroendocrine Gut Hormones: DH31, gut Tk (decoupled from brain Tk!), fasting AstC, CCHa2, incretin NPF, AstA
         hex_norm = self._midgut_hexose / (0.35 + self._midgut_hexose)
-        aa_flux = _clamp((aa_ingest_nL / max(dt_s, 1e-6)) / 120.0, 0.0, 1.0)
+        aa_norm = self._midgut_aa / (0.30 + self._midgut_aa)
+        q_ee = math.exp(-dt_s / 0.45)
+        dh31_tgt = _clamp(0.85 * aa_norm + 0.18 * max(0.0, self._protein_aa_reserve - 0.65), 0.0, 1.0)
+        tk_gut_tgt = _clamp(0.80 * aa_norm + 0.20 * max(0.0, self._protein_aa_reserve - 0.65) - 0.20 * hex_norm, 0.0, 1.0)
+        astc_tgt = _clamp(
+            0.65 * (1.0 - self._energy_reserve) + 0.35 * (1.0 - self._protein_aa_reserve) - 0.55 * hex_norm - 0.45 * aa_norm,
+            0.0,
+            1.0,
+        )
+        self._ee_dh31 = q_ee * self._ee_dh31 + (1.0 - q_ee) * dh31_tgt
+        self._ee_tk = q_ee * self._ee_tk + (1.0 - q_ee) * tk_gut_tgt
+        self._ee_astc = q_ee * self._ee_astc + (1.0 - q_ee) * astc_tgt
+
         ccha2_tgt = _clamp(
             0.45 * self._energy_reserve
             + 0.44 * hex_norm
-            + 0.30 * aa_flux
+            + 0.32 * aa_norm
             + 0.15 * max(0.0, self._protein_aa_reserve - 0.65),
             0.0,
             1.0,
         )
         incretin_tgt = _clamp(0.65 * hex_norm + 0.25 * self._dh44_activity, 0.0, 1.0)
-        asta_tgt = _clamp(0.50 * hex_norm + 0.35 * aa_flux + 0.25 * self._energy_reserve, 0.0, 1.0)
+        asta_tgt = _clamp(0.50 * hex_norm + 0.35 * aa_norm + 0.25 * self._energy_reserve, 0.0, 1.0)
         q_gut = math.exp(-dt_s / 0.32)
         self._ccha2_hormone = q_gut * self._ccha2_hormone + (1.0 - q_gut) * ccha2_tgt
         self._incretin_npf = q_gut * self._incretin_npf + (1.0 - q_gut) * incretin_tgt
@@ -1918,18 +2973,22 @@ class VisceraEndocrineCircadianEngine:
                 gl_a = 10.0
             else:
                 gl_a = gl_a_new
-        # Fat-body tps1 synthesis (conserves C_treh + 2*C_gluc)
-        tps1_conv = min(0.5 * max(0.0, gl_a - 0.5), 0.25 * (0.4 + 0.8 * self._ilp_abdomen) * max(0.0, gl_a - 0.5) * dt_s)
+        # Fat-body tps1 synthesis modulated by Upd3/ImpL2 peripheral insulin sensitivity
+        ilp_eff_abd = self._ilp_abdomen * self.insulin_sensitivity
+        tps1_conv = min(0.5 * max(0.0, gl_a - 0.5), 0.25 * (0.4 + 0.8 * ilp_eff_abd) * max(0.0, gl_a - 0.5) * dt_s)
         gl_a -= 2.0 * tps1_conv
         tr_a = min(70.0, tr_a + tps1_conv)
         if tr_a > 2.0 and tr_a < 40.0 and self._akh_abdomen > 0.05:
             tr_a = min(70.0, tr_a + 0.015 * self._akh_abdomen * (40.0 - tr_a) * dt_s)
 
-        # Regional metabolic burn (Head neural/BBB, Thorax IFM/leg, Abdomen basal)
+        # Regional metabolic burn (Head neural/BBB, Thorax IFM/leg, Abdomen basal + immune AMP synthesis)
         basal_s = float(p["energy_basal_burn_s"]) * metab_mult
         burn_h_mm = ((0.25 * basal_s + float(p["energy_neural_burn_gain"]) * mean_cns_sp * metab_mult) * _ENERGY_NORM_MM_NL * dt_s) / v_h
         burn_t_mm = ((0.45 * basal_s + (float(p["energy_motor_burn_gain"]) * motor_sp + 0.00014 * p_musc) * metab_mult) * _ENERGY_NORM_MM_NL * dt_s) / v_t
-        burn_a_mm = (0.30 * basal_s * _ENERGY_NORM_MM_NL * dt_s) / v_a
+        burn_immune_mm = (
+            0.0028 * (self._amp_drosomycin + self._amp_diptericin + 0.5 * self._upd3_cytokine) * _ENERGY_NORM_MM_NL * dt_s
+        ) / v_a
+        burn_a_mm = (0.30 * basal_s * _ENERGY_NORM_MM_NL * dt_s) / v_a + burn_immune_mm
 
         def _burn_tagma(tr_v: float, gl_v: float, b_v: float) -> tuple[float, float]:
             if b_v <= 0.0:
@@ -2085,30 +3144,98 @@ class VisceraEndocrineCircadianEngine:
                 any_exc = True
             self._hindgut_fill = 0.12
 
-        # Male pCd/NPF reproductive mating drive & Crz ejaculation burst -> dNPF reward + mating_refractory collapse (Tayler 2012; Thornquist 2020)
-        e_crz = max(pep_crz_occ, _clamp(self._crz_rate_hz / 35.0, 0.0, 1.0))
-        self._mating_refractory = _clamp(
-            self._mating_refractory * math.exp(-dt_s / 1800.0)
-            + 3.4 * max(0.0, e_crz - 0.18) * (1.0 - self._mating_refractory) * dt_s,
-            0.0,
+        # Adult JH (Corpora Allata) & 20E (20-hydroxyecdysone) endocrinology
+        self._adult_age_days = min(120.0, self._adult_age_days + dt_h_imm / 24.0)
+        if conspecific_density is not None:
+            soc_tgt = _clamp(float(conspecific_density), 0.0, 1.0)
+            tau_soc = 6.0 if soc_tgt > self._social_experience else 24.0
+            self._social_experience = _clamp(
+                soc_tgt + (self._social_experience - soc_tgt) * math.exp(-dt_h_imm / tau_soc),
+                0.0,
+                1.0,
+            )
+        jh_tgt = self._compute_jh_target()
+        self._jh_hormone = _clamp(
+            jh_tgt + (self._jh_hormone - jh_tgt) * math.exp(-dt_h_imm / 8.0),
+            0.05,
             1.0,
         )
-        m_rise = (0.0002 + 0.002 * pcd_sp) * (1.0 - self._mating_refractory)
-        m_drop = (3.2 * self._mating_refractory + 1.8 * max(0.0, e_crz - 0.20)) * self._mating_drive
-        self._mating_drive = _clamp(self._mating_drive + (m_rise - m_drop) * dt_s, 0.0, 1.0)
-        if self._mating_drive > 0.25 and self.pc1_indices.numel() > 0:
-            g_exc_slots[9] = 0.28 * (self._mating_drive - 0.25)
+        s_stress_20e = max(
+            _clamp(float(courtship_rejection), 0.0, 1.0),
+            max(0.0, self._temp_thorax_c - 32.0) / 7.0,
+            max(0.0, hunger - 0.75) / 0.25,
+            self._upd3_cytokine,
+        )
+        e20_tgt = _clamp(0.12 + 0.68 * s_stress_20e + 0.45 * self._mating_refractory, 0.05, 1.0)
+        if abs(e20_tgt - self._ecdysone_20e) > 1e-9:
+            tau_20e = 1.5 if e20_tgt > self._ecdysone_20e else 6.0
+            self._ecdysone_20e = _clamp(
+                e20_tgt + (self._ecdysone_20e - e20_tgt) * math.exp(-dt_h_imm / tau_20e),
+                0.05,
+                1.0,
+            )
+        if self.ca_dh31_indices.numel() > 0 and (abs(self._jh_hormone - 0.72165) > 0.05 or self._ee_dh31 > 0.05):
+            g_exc_slots[25] = 0.35 * max(self._jh_hormone, self._ee_dh31)
             any_exc = True
-        if self._mating_refractory > 0.15:
-            if self.dsk_indices.numel() > 0:
-                g_exc_slots[10] = 0.65 * self._mating_refractory
-                any_exc = True
-            if self.smpa_dan_indices.numel() > 0:
-                g_inh_slots[1] = 0.55 * self._mating_refractory
-                any_inh = True
 
-        # Piezo ENS stretch mechanoreceptor signal (onset > 450 nL)
+        # Sex-specific reproductive physiology (100% unchanged in male mode; SP->SPR->SAG + vitellogenesis in female mode)
+        e_crz = max(pep_crz_occ, _clamp(self._crz_rate_hz / 35.0, 0.0, 1.0))
+        if self.sex == "female":
+            self._mating_refractory = 0.0
+            if self._sex_peptide_level > 0.0:
+                self._sex_peptide_level *= math.exp(-dt_th_s / 604800.0)
+                if self._sex_peptide_level < 1e-6:
+                    self._sex_peptide_level = 0.0
+            sil_tgt = 1.0 - (1.0 / (1.0 + (self._sex_peptide_level / 0.25) ** 2))
+            self._spr_sag_silencing = _clamp(
+                sil_tgt + (self._spr_sag_silencing - sil_tgt) * math.exp(-dt_s / 0.15),
+                0.0,
+                1.0,
+            )
+            if self._oviposition_refractory_ms > 0.0:
+                self._oviposition_refractory_ms = max(0.0, self._oviposition_refractory_ms - dt_ms)
+            d_egg = (
+                0.0005
+                * (0.20 + 0.80 * self._sex_peptide_level)
+                * self._energy_reserve
+                * self._protein_aa_reserve
+                * (1.0 - self._egg_load)
+                * dt_s
+            )
+            self._egg_load = _clamp(self._egg_load + d_egg, 0.0, 1.0)
+            self._mating_drive = _clamp(1.0 - self._spr_sag_silencing, 0.0, 1.0)
+        else:
+            self._mating_refractory = _clamp(
+                self._mating_refractory * math.exp(-dt_s / 1800.0)
+                + 3.4 * max(0.0, e_crz - 0.18) * (1.0 - self._mating_refractory) * dt_s,
+                0.0,
+                1.0,
+            )
+            jh_crt_gain = self.jh_courtship_gain
+            m_rise = (
+                (0.0002 + 0.002 * pcd_sp) * jh_crt_gain + 0.015 * self._ee_dh31
+            ) * (1.0 - self._mating_refractory)
+            m_drop = (3.2 * self._mating_refractory + 1.8 * max(0.0, e_crz - 0.20)) * self._mating_drive
+            self._mating_drive = _clamp(self._mating_drive + (m_rise - m_drop) * dt_s, 0.0, 1.0)
+            if self.pc1_indices.numel() > 0:
+                pc1_drv = (
+                    (0.28 * max(0.0, self._mating_drive - 0.25)) * jh_crt_gain
+                    + 0.18 * self._ee_dh31 * (1.0 - self._mating_refractory)
+                )
+                if pc1_drv > 1e-6:
+                    g_exc_slots[9] = pc1_drv
+                    any_exc = True
+            if self._mating_refractory > 0.15:
+                if self.dsk_indices.numel() > 0:
+                    g_exc_slots[10] = 0.65 * self._mating_refractory
+                    any_exc = True
+                if self.smpa_dan_indices.numel() > 0:
+                    g_inh_slots[1] = 0.55 * self._mating_refractory
+                    any_inh = True
+
+        # Piezo ENS stretch mechanoreceptor signal (onset > 450 nL) & Hugin-RG excitation
         crop_stretch = self._compute_crop_stretch()
+        hugin_rg_d = self.hugin_rg_drive
         if crop_stretch > 1e-6:
             if self.ens_indices.numel() > 0:
                 g_exc_slots[11] = float(p["ens_stretch_g_exc_nS"]) * crop_stretch
@@ -2116,6 +3243,16 @@ class VisceraEndocrineCircadianEngine:
             if self.sez_satiety_indices.numel() > 0:
                 g_exc_slots[12] = float(p["sez_satiety_g_exc_nS"]) * crop_stretch
                 any_exc = True
+        if self.hugin_rg_indices.numel() > 0 and hugin_rg_d > 0.08:
+            g_exc_slots[24] = 0.55 * hugin_rg_d
+            any_exc = True
+
+        # Chill-coma neuromuscular paralysis onto locomotor DNs, leg MNs & MN9
+        if self._chill_coma_state > 0.05:
+            g_inh_slots[7] = 3.5 * self._chill_coma_state
+            g_inh_slots[8] = 3.5 * self._chill_coma_state
+            g_inh_slots[3] = max(g_inh_slots[3], 2.5 * self._chill_coma_state)
+            any_inh = True
 
         # -------------------------------------------------------------------
         # 2. 3-Compartment Advected Endocrine Hormones (ILP_3, AKH_3, Crz_3) + dNPF/sNPF
@@ -2189,15 +3326,18 @@ class VisceraEndocrineCircadianEngine:
                 g_inh_slots[2] = g_inh_mp1
                 any_inh = True
 
-        # Satiated state (high insulin_dilp + distended crop) inhibits MN9 (MN_PER) feeding
+        # Satiated state (high insulin_dilp + distended crop + Hugin) inhibits MN9 (MN_PER) feeding
         if self.mn9_indices.numel() > 0:
             satiety_mn9 = _clamp(
-                0.60 * crop_stretch + 0.40 * max(0.0, self._insulin_dilp - 0.45) / 0.55,
+                max(
+                    0.60 * crop_stretch + 0.40 * max(0.0, self._insulin_dilp - 0.45) / 0.55,
+                    0.95 * satiety_shutoff,
+                ),
                 0.0,
                 1.0,
             )
             if satiety_mn9 > 1e-6:
-                g_inh_slots[3] = float(p["mn9_satiety_g_inh_nS"]) * satiety_mn9
+                g_inh_slots[3] = max(g_inh_slots[3], max(float(p["mn9_satiety_g_inh_nS"]), 1.65 * satiety_shutoff) * satiety_mn9)
                 any_inh = True
 
         # -------------------------------------------------------------------
@@ -2331,7 +3471,8 @@ class VisceraEndocrineCircadianEngine:
         self._dn1p_sleep_drive = dn1p_sleep
         self._circadian_arousal_drive = arousal_d
 
-        # Single-transfer batched GPU update of 13 visceral/circadian peptides into NeuropeptideGPCRMatrix (A8 zero-sync!)
+        # Single-transfer batched GPU update of 16 visceral/circadian/EE peptides into NeuropeptideGPCRMatrix
+        # (Strictly excludes brain Tk id=7 so gut EEC Tk never triggers male aggression!)
         if peptides is not None and hasattr(peptides, "c_pep"):
             cp = peptides.c_pep
             vp = self._visc_pep_cpu
@@ -2342,12 +3483,15 @@ class VisceraEndocrineCircadianEngine:
             vp[4] = 0.55 * self._dnpf_level                                          # 1:  dNPF
             vp[5] = max(0.50 * self._snpf_level, 0.35 * self._itp_clock_drive)       # 0:  sNPF
             vp[6] = 0.80 * self._dh44_activity                                       # 8:  DH44
-            vp[7] = 0.65 * self.protein_hunger                                       # 20: CNMa
+            vp[7] = 0.65 * self.protein_hunger_drive                                 # 20: CNMa
             vp[8] = max(0.70 * self.thirst_drive, 0.55 * self._itp_clock_drive)      # 23: ITP
             vp[9] = 0.65 * self._pdf_level                                           # 2:  PDF
             vp[10] = 0.55 * self._asta_gut_hormone                                   # 3:  AstA
             vp[11] = 0.65 * max(0.35 * self._asta_gut_hormone, self._mating_refractory)  # 17: DSK
             vp[12] = 0.75 * self._ccha2_hormone                                      # 19: CCHa2
+            vp[13] = 0.45 * max(0.0, self._ee_astc - 0.42) / 0.58                    # 4:  AstC (fasting excess)
+            vp[14] = 0.65 * self._ee_dh31                                            # 9:  DH31 (protein EEC)
+            vp[15] = 0.60 * max(0.0, hugin_rg_d - 0.08) / 0.92                       # 31: CAP2b_PK (Hugin-RG)
             idx_dev = self._visc_pep_idx if self._visc_pep_idx.device == cp.device else self._visc_pep_idx.to(cp.device)
             vals_dev = vp.to(device=cp.device, dtype=cp.dtype, non_blocking=True)
             cp.index_copy_(0, idx_dev, torch.maximum(cp.index_select(0, idx_dev), vals_dev))
@@ -2381,19 +3525,21 @@ class VisceraEndocrineCircadianEngine:
             g_exc_slots[22] = float(p["clock_sleep_target_g_exc_nS"]) * dn1p_sleep
             any_exc = True
 
-        # Mild crepuscular morning/evening locomotor arousal bias on waking forward DNs
+        # Mild crepuscular morning/evening locomotor arousal bias on waking forward DNs (damped by Nemuri & chill coma)
         if (not is_sleeping) and self.dn_forward_indices.numel() > 0:
-            crepuscular_excess = max(0.0, arousal_d - 0.45)
+            crepuscular_excess = max(0.0, arousal_d - 0.45) * (1.0 - 0.75 * self._nemuri_level) * coma_gate
             if crepuscular_excess > 1e-6:
                 g_exc_slots[23] = float(p["clock_arousal_dn_g_exc_nS"]) * crepuscular_excess
                 any_exc = True
 
-        # Single-transfer batched conductance injection into `engine` (replaces up to 24 separate calls!)
+        # Single-transfer batched conductance injection into `engine` (zero-collision unique indices!)
         if any_exc and self._visc_exc_idx.numel() > 0:
             for si, sv in enumerate(g_exc_slots):
                 self._visc_g_exc_cpu[si] = sv
             self._visc_g_exc_dev.copy_(self._visc_g_exc_cpu, non_blocking=True)
             g_e_vec = self._visc_g_exc_dev.index_select(0, self._visc_exc_slot)
+            if self._visc_exc_k > 1:
+                g_e_vec = g_e_vec.view(self._visc_exc_idx.numel(), self._visc_exc_k).sum(dim=1)
             if hasattr(eng, "_ext_ge"):
                 eng._ext_ge.squeeze(1).index_add_(0, self._visc_exc_idx, g_e_vec)
                 eng._has_ext_input = True
@@ -2404,6 +3550,8 @@ class VisceraEndocrineCircadianEngine:
                 self._visc_g_inh_cpu[si] = sv
             self._visc_g_inh_dev.copy_(self._visc_g_inh_cpu, non_blocking=True)
             g_i_vec = self._visc_g_inh_dev.index_select(0, self._visc_inh_slot)
+            if self._visc_inh_k > 1:
+                g_i_vec = g_i_vec.view(self._visc_inh_idx.numel(), self._visc_inh_k).sum(dim=1)
             if hasattr(eng, "_ext_gi"):
                 eng._ext_gi.squeeze(1).index_add_(0, self._visc_inh_idx, g_i_vec)
                 eng._has_ext_input = True
@@ -2446,18 +3594,15 @@ class VisceraEndocrineCircadianEngine:
 
         retro_mult = 1.24 if self._heart_direction < 0.0 else 1.0
         hr_base = (float(p["hr_rest_hz"]) - (float(p["hr_sleep_drop_hz"]) if is_sleeping else 0.0)) * (q10_metab ** 0.55)
-        hr_target = _clamp(
-            (
-                hr_base
-                + float(p["hr_oa_gain_hz"]) * oa_drive
-                + float(p["hr_crz_gain_hz"]) * crz_drive
-                + float(p["hr_loco_gain_hz"]) * loco_drive
-                + float(p["hr_circadian_gain_hz"]) * arousal_d
-            )
-            * retro_mult,
-            float(p["hr_min_hz"]) * 0.65,
-            float(p["hr_max_hz"]) * 1.55,
-        )
+        hr_raw = (
+            hr_base
+            + float(p["hr_oa_gain_hz"]) * oa_drive
+            + float(p["hr_crz_gain_hz"]) * crz_drive
+            + float(p["hr_loco_gain_hz"]) * loco_drive
+            + float(p["hr_circadian_gain_hz"]) * arousal_d
+        ) * retro_mult * (1.0 - 0.72 * self._chill_coma_state)
+        hr_lo = 0.25 if self._chill_coma_state > 0.10 else float(p["hr_min_hz"]) * 0.65
+        hr_target = _clamp(hr_raw, hr_lo, float(p["hr_max_hz"]) * 1.55)
         self._heart_rate_hz = self._q_hr * self._heart_rate_hz + (1.0 - self._q_hr) * hr_target
         self._cardiac_phase_rad = (
             self._cardiac_phase_rad + 2.0 * math.pi * self._heart_rate_hz * dt_s
@@ -2468,23 +3613,96 @@ class VisceraEndocrineCircadianEngine:
         return self.summary_metrics() if return_metrics else {}
 
     # -----------------------------------------------------------------------
-    # Zero-Drift Pickle-Free Serialization
+    # Zero-Drift Pickle-Free Serialization (Exact 94-Scalar Core + Additive v1.4 Vectors)
     # -----------------------------------------------------------------------
     def state_dict(self) -> dict[str, Any]:
-        """Serialize complete visceral, endocrine, circadian & cardiac state (`0.0` drift, pickle-free)."""
+        """Serialize complete visceral, endocrine, circadian, SEZ CPG, immune/JH/thermal & female state (`0.0` drift)."""
         vec = torch.tensor(
             [float(getattr(self, k)) for k in _STATE_SCALAR_KEYS],
+            dtype=torch.float64,
+        )
+        sez_vec = torch.tensor(
+            [float(getattr(self, k)) for k in _SEZ_CPG_KEYS],
+            dtype=torch.float64,
+        )
+        imm_vec = torch.tensor(
+            [float(getattr(self, k)) for k in _IMMUNE_EE_JH_KEYS],
+            dtype=torch.float64,
+        )
+        fem_vec = torch.tensor(
+            [float(getattr(self, k)) for k in _FEMALE_REPRO_KEYS],
             dtype=torch.float64,
         )
         out: dict[str, Any] = {
             "num_neurons": int(self.num_neurons),
             "state_vec": vec,
+            "sez_cpg_vec": sez_vec,
+            "immune_ee_jh_vec": imm_vec,
+            "female_repro_vec": fem_vec,
         }
         if self._cached_neural_batch is not None:
-            out["cached_neural_batch"] = torch.tensor(self._cached_neural_batch, dtype=torch.float64)
+            # Self-delimiting bridge trailer preserves 0.0 drift even through v1.3 2-key checkpoint callers,
+            # while explicit sez_cpg_vec / immune_ee_jh_vec / female_repro_vec keys always take precedence.
+            bridged = (
+                list(self._cached_neural_batch)
+                + [_V14_BRIDGE_MAGIC]
+                + [float(getattr(self, k)) for k in _SEZ_CPG_KEYS]
+                + [float(getattr(self, k)) for k in _IMMUNE_EE_JH_KEYS]
+                + [float(getattr(self, k)) for k in _FEMALE_REPRO_KEYS]
+            )
+            out["cached_neural_batch"] = torch.tensor(bridged, dtype=torch.float64)
         for k in _STATE_SCALAR_KEYS:
             out[k.lstrip("_")] = float(getattr(self, k))
         return out
+
+    def _migrate_v13_to_v14_state_extensions(self) -> None:
+        """Initialize v1.4 SEZ CPG, EE/immune/JH/20E/thermal & female repro extensions coherently from v1.2/v1.3."""
+        self._cib_vol_nL = 0.0
+        self._cib_phase_state = 0.0
+        self._cib_pump_hz = 0.0
+        self._cib_phase_rad = 0.0
+        self._mn11_rate_hz = self._cib_rate_hz
+        self._mn12_rate_hz = self._cib_rate_hz
+        self._fdg_rate_hz = 0.0
+        self._in1_rate_hz = 0.0
+        self._in1_persist_drive = 0.0
+        self._hugin_rate_hz = 0.0
+        self._satiety_shutoff = _clamp(0.85 * self._compute_crop_stretch(), 0.0, 1.0)
+        self._cib_phase_timer_ms = 0.0
+        self._sez_mn11_drive = 0.0
+        self._sez_mn12_drive = 0.0
+        self._crop_protein_nL = 0.0
+        self._midgut_aa = 0.0
+        self._ee_dh31 = 0.0
+        self._ee_astc = _clamp(
+            0.65 * (1.0 - self._energy_reserve) + 0.35 * (1.0 - self._protein_aa_reserve),
+            0.0,
+            1.0,
+        )
+        self._ee_tk = 0.0
+        self._pathogen_gpos = 0.0
+        self._pathogen_gneg = 0.0
+        self._toll_dif = 0.0
+        self._imd_relish = 0.0
+        self._amp_drosomycin = 0.0
+        self._amp_diptericin = 0.0
+        self._nemuri_level = 0.0
+        self._upd3_cytokine = 0.0
+        self._adult_age_days = 5.0
+        self._social_experience = 0.50
+        self._jh_hormone = self._compute_jh_target()
+        self._ecdysone_20e = 0.12
+        self._hemolymph_k_mM = 15.0
+        self._cold_exposure_s = 0.0
+        self._chill_coma_state = 0.0
+        self._hsp70_level = 0.0
+        self._endocrine_speedup = 1.0
+        self._sex_peptide_level = 0.0
+        self._egg_load = 0.65 if self.sex == "female" else 0.0
+        self._eggs_laid = 0.0
+        self._oviposition_refractory_ms = 0.0
+        self._spr_sag_silencing = 0.0
+        self._mating_count = 0.0
 
     def _migrate_v12_state_extensions(self) -> None:
         """Initialize v1.3 3-compartment & dual-clock extensions coherently from loaded v1.2 fields."""
@@ -2530,19 +3748,21 @@ class VisceraEndocrineCircadianEngine:
 
     @torch.no_grad()
     def load_state_dict(self, state: dict[str, Any]) -> None:
-        """Restore complete visceral, endocrine, circadian & cardiac state with exact `0.0` drift."""
+        """Restore complete visceral, endocrine, circadian, SEZ CPG, immune/JH/thermal & female state (`0.0` drift)."""
         if "num_neurons" in state and int(state["num_neurons"]) != self.num_neurons:
             raise ValueError(
                 f"VisceraEndocrineCircadianEngine neuron count mismatch: "
                 f"state has {state['num_neurons']}, engine has {self.num_neurons}"
             )
+        is_legacy_v12 = False
         if "state_vec" in state:
             vec = state["state_vec"].detach().cpu().to(dtype=torch.float64).tolist()
             if len(vec) == len(_STATE_SCALAR_KEYS):
                 for k, val in zip(_STATE_SCALAR_KEYS, vec):
                     setattr(self, k, float(val))
             elif len(vec) == _V12_STATE_SCALAR_COUNT:
-                # Legacy v1.2.0 checkpoint (55 scalars): load prefix and auto-migrate v1.3 fields
+                # Legacy v1.2.0 checkpoint (55 scalars): load prefix and auto-migrate v1.3 + v1.4 fields
+                is_legacy_v12 = True
                 for k, val in zip(_STATE_SCALAR_KEYS[:_V12_STATE_SCALAR_COUNT], vec):
                     setattr(self, k, float(val))
                 self._migrate_v12_state_extensions()
@@ -2558,13 +3778,55 @@ class VisceraEndocrineCircadianEngine:
                 if pub_k in state:
                     setattr(self, k, float(state[pub_k]))
             if not has_v13:
+                is_legacy_v12 = True
                 self._migrate_v12_state_extensions()
+
+        # Always start v1.4 extensions from coherent defaults, then overlay explicit or bridged v1.4 vectors
+        self._migrate_v13_to_v14_state_extensions()
+
+        # Parse cached_neural_batch & check for optional self-delimiting v1.4 bridge trailer
+        bridged_v14: list[float] | None = None
+        ext_len = len(_SEZ_CPG_KEYS) + len(_IMMUNE_EE_JH_KEYS) + len(_FEMALE_REPRO_KEYS)
         if "cached_neural_batch" in state:
-            batch = [
+            raw_batch = [
                 float(x) for x in state["cached_neural_batch"].detach().cpu().to(dtype=torch.float64).tolist()
             ]
+            if len(raw_batch) >= ext_len + 1 and raw_batch[-(ext_len + 1)] == _V14_BRIDGE_MAGIC:
+                batch = raw_batch[: -(ext_len + 1)]
+                if not is_legacy_v12:
+                    bridged_v14 = raw_batch[-ext_len:]
+            else:
+                batch = raw_batch
             self._cached_neural_batch = batch
             self._cached_has_peptides = len(batch) >= 17
         else:
             self._cached_neural_batch = None
             self._cached_has_peptides = False
+
+        has_explicit_v14 = (
+            "sez_cpg_vec" in state or "immune_ee_jh_vec" in state or "female_repro_vec" in state
+        )
+        if has_explicit_v14:
+            if "sez_cpg_vec" in state:
+                sv = state["sez_cpg_vec"].detach().cpu().to(dtype=torch.float64).tolist()
+                for k, val in zip(_SEZ_CPG_KEYS, sv):
+                    setattr(self, k, float(val))
+            if "immune_ee_jh_vec" in state:
+                iv = state["immune_ee_jh_vec"].detach().cpu().to(dtype=torch.float64).tolist()
+                for k, val in zip(_IMMUNE_EE_JH_KEYS, iv):
+                    setattr(self, k, float(val))
+            if "female_repro_vec" in state:
+                fv = state["female_repro_vec"].detach().cpu().to(dtype=torch.float64).tolist()
+                for k, val in zip(_FEMALE_REPRO_KEYS, fv):
+                    setattr(self, k, float(val))
+        elif bridged_v14 is not None:
+            n_s = len(_SEZ_CPG_KEYS)
+            n_i = len(_IMMUNE_EE_JH_KEYS)
+            for k, val in zip(_SEZ_CPG_KEYS, bridged_v14[:n_s]):
+                setattr(self, k, float(val))
+            for k, val in zip(_IMMUNE_EE_JH_KEYS, bridged_v14[n_s : n_s + n_i]):
+                setattr(self, k, float(val))
+            for k, val in zip(_FEMALE_REPRO_KEYS, bridged_v14[n_s + n_i :]):
+                setattr(self, k, float(val))
+        self._sez_mn11_drive = 0.0
+        self._sez_mn12_drive = 0.0

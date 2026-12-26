@@ -416,14 +416,16 @@ class HopfStereoAristaPort:
         self._bq_pulse_coef = _design_bandpass_biquad(260.0, 1.5, fs)
 
         # Precompute 3D inclined funiculus hinge unit normals in head frame (+X fwd, +Y left, +Z up)
-        psi = math.radians(self.cfg.wind_ant_angle_deg)
-        alp = math.radians(self.cfg.funiculus_elev_deg)
+        self._psi0_rad = math.radians(self.cfg.wind_ant_angle_deg)
+        self._alp0_rad = math.radians(self.cfg.funiculus_elev_deg)
+        self._cos_alp0 = math.cos(self._alp0_rad)
+        self._sin_alp0 = math.sin(self._alp0_rad)
         self._hinge_n_l = np.array(
-            [math.cos(psi) * math.cos(alp), +math.sin(psi) * math.cos(alp), math.sin(alp)],
+            [math.cos(self._psi0_rad) * self._cos_alp0, +math.sin(self._psi0_rad) * self._cos_alp0, self._sin_alp0],
             dtype=np.float64,
         )
         self._hinge_n_r = np.array(
-            [math.cos(psi) * math.cos(alp), -math.sin(psi) * math.cos(alp), math.sin(alp)],
+            [math.cos(self._psi0_rad) * self._cos_alp0, -math.sin(self._psi0_rad) * self._cos_alp0, self._sin_alp0],
             dtype=np.float64,
         )
         # Neutral upright 1g gravity baseline projection onto funiculus hinge
@@ -490,11 +492,17 @@ class HopfStereoAristaPort:
         # 3D Graviception & wind funiculus deflection states [L, R]
         self._d_mech = np.zeros(2, dtype=np.float64)
         self._d_adapt = np.zeros(2, dtype=np.float64)
+        self._last_ant_angles_rad = np.zeros(2, dtype=np.float64)
         self._eff_trace = 0.0
         self._audio_queue = None
         self._audio_cursor_ms = 0
         self._pending_wind = None
         self._pending_gravity = None
+
+    @property
+    def last_ipi_gate_lr(self) -> tuple[float, float]:
+        """Return latest bilateral `(Left, Right)` 35 ms courtship song IPI gate values."""
+        return (float(self._ipi_gate_lr[0]), float(self._ipi_gate_lr[1]))
 
     def state_dict_numpy(self) -> dict[str, np.ndarray]:
         """Serialize all Hopf oscillator, biquad, IPI ODE, JO filter, and PCG64 RNG states (`allow_pickle=False`)."""
@@ -539,6 +547,7 @@ class HopfStereoAristaPort:
                 axis=0,
             ).astype(np.float64, copy=True),
             "eff_trace": np.array([float(self._eff_trace)], dtype=np.float64),
+            "last_ant_angles_rad": self._last_ant_angles_rad.copy(),
             "queue_meta": np.array(
                 [int(self._audio_cursor_ms), 1 if has_q else 0, 1 if has_w else 0, 1 if has_g else 0],
                 dtype=np.int64,
@@ -608,6 +617,10 @@ class HopfStereoAristaPort:
                 self._ipi_gate_lr = ip[8].copy() if ip.shape[0] >= 9 else self._ipi_res_lr.copy()
         if "eff_trace" in d:
             self._eff_trace = float(np.asarray(d["eff_trace"], dtype=np.float64).reshape(-1)[0])
+        if "last_ant_angles_rad" in d:
+            self._last_ant_angles_rad = np.asarray(d["last_ant_angles_rad"], dtype=np.float64).reshape(2).copy()
+        else:
+            self._last_ant_angles_rad = np.zeros(2, dtype=np.float64)
         if "queue_meta" in d:
             qm = np.asarray(d["queue_meta"], dtype=np.int64).reshape(-1)
             if qm.size >= 4:
@@ -919,6 +932,8 @@ class HopfStereoAristaPort:
         wind_vec: Sequence[float] | None = None,
         gravity_vec: Sequence[float] | None = None,
         body_pose: Mapping[str, Any] | None = None,
+        ant_angles_rad: Sequence[float] | None = None,
+        antenna_angles_rad: Sequence[float] | None = None,
         antennal_contact: Sequence[float] | float | None = None,
         body_temp_c: float | None = None,
         oa_gain: float | None = None,
@@ -1168,12 +1183,43 @@ class HopfStereoAristaPort:
         u_rel_head = r_head.T @ (w_world - v_head_mps)
         g_head = r_head.T @ g_world
 
+        # Active scape-pedicel bilateral antennal orientation (Suver et al. Curr. Biol. 2023):
+        # Rotate funiculus hinge unit normals around head Z axis by theta_L / theta_R in [-18, +18] deg
+        ant_src = ant_angles_rad if ant_angles_rad is not None else antenna_angles_rad
+        if ant_src is None and body_pose:
+            ant_src = body_pose.get("antenna_angles_rad", body_pose.get("ant_angles_rad"))
+        if ant_src is not None:
+            aa = np.asarray(ant_src, dtype=np.float64).reshape(-1)
+            th_max = math.radians(18.0)
+            th_l = float(np.clip(aa[0], -th_max, th_max)) if aa.size >= 1 and math.isfinite(float(aa[0])) else 0.0
+            th_r = float(np.clip(aa[1], -th_max, th_max)) if aa.size >= 2 and math.isfinite(float(aa[1])) else th_l
+        else:
+            th_l = 0.0
+            th_r = 0.0
+        self._last_ant_angles_rad[0] = th_l
+        self._last_ant_angles_rad[1] = th_r
+
+        if abs(th_l) <= 1e-12 and abs(th_r) <= 1e-12:
+            n_l = self._hinge_n_l
+            n_r = self._hinge_n_r
+        else:
+            psi_l = self._psi0_rad + th_l
+            psi_r = self._psi0_rad + th_r
+            n_l = np.array(
+                [math.cos(psi_l) * self._cos_alp0, +math.sin(psi_l) * self._cos_alp0, self._sin_alp0],
+                dtype=np.float64,
+            )
+            n_r = np.array(
+                [math.cos(psi_r) * self._cos_alp0, -math.sin(psi_r) * self._cos_alp0, self._sin_alp0],
+                dtype=np.float64,
+            )
+
         u_proj = np.array(
-            [float(np.dot(u_rel_head, self._hinge_n_l)), float(np.dot(u_rel_head, self._hinge_n_r))],
+            [float(np.dot(u_rel_head, n_l)), float(np.dot(u_rel_head, n_r))],
             dtype=np.float64,
         )
         g_proj = np.array(
-            [float(np.dot(g_head, self._hinge_n_l)), float(np.dot(g_head, self._hinge_n_r))],
+            [float(np.dot(g_head, n_l)), float(np.dot(g_head, n_r))],
             dtype=np.float64,
         )
 
@@ -1250,6 +1296,8 @@ class HopfStereoAristaPort:
             "g_exc_jo_b_sine_lr_nS": (0.5 * float(gb_spush[0] + gb_spull[0]), 0.5 * float(gb_spush[1] + gb_spull[1])),
             "g_exc_jo_b_pulse_lr_nS": (0.5 * float(gb_ppush[0] + gb_ppull[0]), 0.5 * float(gb_ppush[1] + gb_ppull[1])),
             "ipi_resonance_lr": (float(self._ipi_res_lr[0]), float(self._ipi_res_lr[1])),
+            "ipi_gate_lr": (float(self._ipi_gate_lr[0]), float(self._ipi_gate_lr[1])),
+            "ant_angles_rad": (th_l, th_r),
             "g_exc_jo_e_lr_nS": ge_e_mean,
             "g_exc_jo_c_lr_nS": ge_c_mean,
             "g_exc_jo_d_lr_nS": (float(gd_tot[0]), float(gd_tot[1])),

@@ -443,6 +443,9 @@ class WorldAndNaturalRLPort:
         self._odor_ring_neg = np.zeros((16, 53), dtype=np.float64)
         self._odor_ring_ptr: int = 0
         self.last_bilateral_odor_delay_ms: float = 0.0
+        self._last_ant_angles_rad = np.zeros(2, dtype=np.float64)
+        self.last_d_ant_eff_mm: float = float(self.cfg.antenna_spacing_mm)
+        self.last_eta_olf_lr = np.ones(2, dtype=np.float64)
 
         # Bilateral `(2, 53)` `[Left, Right]` receptor, Orco PKC-S289 sensitization & Weber-Fechner states
         self._r_star = np.stack([self._a0, self._a0], axis=0).copy()
@@ -504,6 +507,7 @@ class WorldAndNaturalRLPort:
             "odor_ring_pos": self._odor_ring_pos.copy(),
             "odor_ring_neg": self._odor_ring_neg.copy(),
             "odor_ring_ptr": np.array([int(self._odor_ring_ptr)], dtype=np.int64),
+            "last_ant_angles_rad": self._last_ant_angles_rad.copy(),
             "r_star": self._r_star.copy(),
             "orn_eps_ca": self._orn_eps_ca.copy(),
             "p_orco": self._p_orco.copy(),
@@ -566,6 +570,14 @@ class WorldAndNaturalRLPort:
             self._odor_ring_neg = np.asarray(d["odor_ring_neg"], dtype=np.float64).reshape(16, 53).copy()
         if "odor_ring_ptr" in d:
             self._odor_ring_ptr = int(np.asarray(d["odor_ring_ptr"], dtype=np.int64).reshape(-1)[0]) & 15
+        if "last_ant_angles_rad" in d:
+            self._last_ant_angles_rad = np.asarray(d["last_ant_angles_rad"], dtype=np.float64).reshape(2).copy()
+        else:
+            self._last_ant_angles_rad = np.zeros(2, dtype=np.float64)
+        self.last_d_ant_eff_mm = self._effective_antenna_spacing_mm(
+            float(self._last_ant_angles_rad[0]), float(self._last_ant_angles_rad[1])
+        )
+        self.last_eta_olf_lr = np.ones(2, dtype=np.float64)
         for attr, key in (
             ("_r_star", "r_star"),
             ("_orn_eps_ca", "orn_eps_ca"),
@@ -902,7 +914,64 @@ class WorldAndNaturalRLPort:
         frac = d - k0
         return (1.0 - frac) * ring[(ptr - k0) & 15] + frac * ring[(ptr - k1) & 15]
 
-    def _compute_bilateral_delay_ms(self, wind_vec: Sequence[float] | None) -> float:
+    @staticmethod
+    def _parse_ant_angles_rad(
+        ant_angles_rad: Sequence[float] | None = None,
+        antenna_angles_rad: Sequence[float] | None = None,
+    ) -> tuple[float, float]:
+        src = ant_angles_rad if ant_angles_rad is not None else antenna_angles_rad
+        if src is None:
+            return 0.0, 0.0
+        aa = np.asarray(src, dtype=np.float64).reshape(-1)
+        th_max = math.radians(18.0)
+        th_l = float(np.clip(aa[0], -th_max, th_max)) if aa.size >= 1 and math.isfinite(float(aa[0])) else 0.0
+        th_r = float(np.clip(aa[1], -th_max, th_max)) if aa.size >= 2 and math.isfinite(float(aa[1])) else th_l
+        return th_l, th_r
+
+    def _effective_antenna_spacing_mm(self, theta_l: float, theta_r: float) -> float:
+        """Compute effective bilateral inter-antennal spacing (mm; `0.199-0.367 mm` across `±18 deg`, exact `0.30 mm` at neutral)."""
+        d0 = max(0.0, float(self.cfg.antenna_spacing_mm))
+        if abs(theta_l) <= 1e-12 and abs(theta_r) <= 1e-12:
+            return d0
+        psi0 = math.radians(52.0)
+        # Scale scape-funiculus lever length (0.22 mm at 0.30 mm baseline) proportionally to configured spacing
+        l_ant = d0 * (0.22 / 0.30)
+        return max(0.05, d0 + l_ant * (math.sin(psi0 + theta_l) + math.sin(psi0 + theta_r) - 2.0 * math.sin(psi0)))
+
+    @staticmethod
+    def _compute_eta_olf_lr(
+        wind_vec: Sequence[float] | None,
+        theta_l: float,
+        theta_r: float,
+    ) -> np.ndarray:
+        """Compute boundary-layer directional odorant capture modulation `eta_olf_lr` (`1.000` at neutral or zero wind)."""
+        if wind_vec is None or (abs(theta_l) <= 1e-12 and abs(theta_r) <= 1e-12):
+            return np.ones(2, dtype=np.float64)
+        w = np.asarray(wind_vec, dtype=np.float64).reshape(-1)
+        if w.size < 2:
+            return np.ones(2, dtype=np.float64)
+        u = np.array([float(w[0]), float(w[1]), float(w[2]) if w.size >= 3 else 0.0], dtype=np.float64)
+        nrm = float(np.linalg.norm(u))
+        if not math.isfinite(nrm) or nrm <= 1e-6:
+            return np.ones(2, dtype=np.float64)
+        u_hat = u / nrm
+        psi0 = math.radians(52.0)
+        alp0 = math.radians(30.0)
+        ca, sa = math.cos(alp0), math.sin(alp0)
+        n_l0 = np.array([math.cos(psi0) * ca, +math.sin(psi0) * ca, sa], dtype=np.float64)
+        n_r0 = np.array([math.cos(psi0) * ca, -math.sin(psi0) * ca, sa], dtype=np.float64)
+        n_l = np.array([math.cos(psi0 + theta_l) * ca, +math.sin(psi0 + theta_l) * ca, sa], dtype=np.float64)
+        n_r = np.array([math.cos(psi0 + theta_r) * ca, -math.sin(psi0 + theta_r) * ca, sa], dtype=np.float64)
+        eta_l = 1.0 + 0.14 * (abs(float(np.dot(u_hat, n_l))) - abs(float(np.dot(u_hat, n_l0))))
+        eta_r = 1.0 + 0.14 * (abs(float(np.dot(u_hat, n_r))) - abs(float(np.dot(u_hat, n_r0))))
+        return np.array([max(0.5, eta_l), max(0.5, eta_r)], dtype=np.float64)
+
+    def _compute_bilateral_delay_ms(
+        self,
+        wind_vec: Sequence[float] | None,
+        *,
+        d_ant_mm: float | None = None,
+    ) -> float:
         """Compute cross-wind bilateral inter-antennal lag (ms; >0: Left leads Right, <0: Right leads Left)."""
         if wind_vec is None or not self.cfg.enable_bilateral_wind_delay:
             return 0.0
@@ -915,7 +984,7 @@ class WorldAndNaturalRLPort:
         u_sq = ux * ux + uy * uy + uz * uz
         if not math.isfinite(u_sq) or u_sq <= 0.0:
             return 0.0
-        d_ant_m = max(0.0, float(self.cfg.antenna_spacing_mm)) * 1e-3
+        d_ant_m = max(0.0, float(self.cfg.antenna_spacing_mm if d_ant_mm is None else d_ant_mm)) * 1e-3
         dt_ms = 1000.0 * (d_ant_m * (-uy)) / (u_sq + 0.02 * 0.02)
         return float(np.clip(dt_ms, -10.0, 10.0))
 
@@ -924,12 +993,21 @@ class WorldAndNaturalRLPort:
         odor: np.ndarray | Mapping[str, Any] | None,
         *,
         wind_vec: Sequence[float] | None = None,
+        ant_angles_rad: Sequence[float] | None = None,
+        antenna_angles_rad: Sequence[float] | None = None,
     ) -> tuple[np.ndarray, np.ndarray, float]:
-        """Parse mono/stereo/plume odor with Demir (2020) turbulence & 1-3 ms bilateral wind delay."""
+        """Parse mono/stereo/plume odor with Demir (2020) turbulence, active antennal spacing & wind delay."""
         s_pos = np.zeros((2, 53), dtype=np.float64)
         s_neg = np.zeros((2, 53), dtype=np.float64)
         dt_lr_ms = 0.0
         is_explicit_stereo = False
+        th_l, th_r = self._parse_ant_angles_rad(ant_angles_rad, antenna_angles_rad)
+        self._last_ant_angles_rad[0] = th_l
+        self._last_ant_angles_rad[1] = th_r
+        d_ant_eff = self._effective_antenna_spacing_mm(th_l, th_r)
+        self.last_d_ant_eff_mm = d_ant_eff
+        eta_olf = self._compute_eta_olf_lr(wind_vec, th_l, th_r)
+        self.last_eta_olf_lr = eta_olf
 
         if odor is not None:
             if isinstance(odor, Mapping) and ("left" in odor or "right" in odor or "L" in odor or "R" in odor):
@@ -983,7 +1061,7 @@ class WorldAndNaturalRLPort:
             ptr = self._odor_ring_ptr
             self._odor_ring_pos[ptr] = p1
             self._odor_ring_neg[ptr] = n1
-            dt_lr_ms = self._compute_bilateral_delay_ms(wind_vec)
+            dt_lr_ms = self._compute_bilateral_delay_ms(wind_vec, d_ant_mm=d_ant_eff)
             if abs(dt_lr_ms) > 1e-6:
                 if dt_lr_ms > 0.0:
                     # Left antenna is windward (0 lag), Right antenna lags by +dt_lr_ms
@@ -1012,6 +1090,10 @@ class WorldAndNaturalRLPort:
                 s_pos[1] *= g_r
                 s_neg[1] *= g_r
 
+        if abs(float(eta_olf[0]) - 1.0) > 1e-12 or abs(float(eta_olf[1]) - 1.0) > 1e-12:
+            s_pos *= eta_olf[:, None]
+            s_neg *= eta_olf[:, None]
+
         if self.cfg.ambient_world_noise:
             s_pos[:, GLOM_TO_IDX["V"]] += 0.012
             s_pos += self._rng.uniform(0.0, 0.004, size=(2, 53))
@@ -1024,9 +1106,13 @@ class WorldAndNaturalRLPort:
         odor: np.ndarray | Mapping[str, Any] | None,
         *,
         wind_vec: Sequence[float] | None = None,
+        ant_angles_rad: Sequence[float] | None = None,
+        antenna_angles_rad: Sequence[float] | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Parse mono, stereo, or plume `odor` into `(2, 53)` `[Left, Right]` agonist & inverse-agonist matrices."""
-        s_pos, s_neg, _ = self._parse_odor_with_physics(odor, wind_vec=wind_vec)
+        s_pos, s_neg, _ = self._parse_odor_with_physics(
+            odor, wind_vec=wind_vec, ant_angles_rad=ant_angles_rad, antenna_angles_rad=antenna_angles_rad
+        )
         return s_pos, s_neg
 
     def _step_olfaction_1ms(
@@ -1035,12 +1121,24 @@ class WorldAndNaturalRLPort:
         odor: np.ndarray | Mapping[str, Any] | None,
         *,
         wind_vec: Sequence[float] | None = None,
+        ant_angles_rad: Sequence[float] | None = None,
+        antenna_angles_rad: Sequence[float] | None = None,
+        jh_or47b_gain: float = 1.0,
         protein_hunger: float = 0.0,
         circadian_orn_gain: float = 1.0,
         sensory_gate: float = 1.0,
     ) -> dict[str, Any]:
         c = self.cfg
-        s_pos, s_neg, dt_lr_ms = self._parse_odor_with_physics(odor, wind_vec=wind_vec)
+        s_pos, s_neg, dt_lr_ms = self._parse_odor_with_physics(
+            odor, wind_vec=wind_vec, ant_angles_rad=ant_angles_rad, antenna_angles_rad=antenna_angles_rad
+        )
+
+        # Adult Juvenile Hormone (JH/Met) age-dependent Or47b (VA1v) & Or88a (VA1d) sensitization (Lin et al. 2016)
+        jh_g = float(jh_or47b_gain)
+        if abs(jh_g - 1.0) > 1e-9:
+            jh_g_eff = float(np.clip(jh_g, 0.25, 2.0))
+            s_pos[:, GLOM_TO_IDX["VA1v"]] *= jh_g_eff
+            s_pos[:, GLOM_TO_IDX["VA1d"]] *= 0.5 + 0.5 * jh_g_eff
 
         # Protein hunger selectively sensitizes yeast/fermentation amino-acid channels (Steck 2018; Münch 2022)
         if protein_hunger > 0.35:
@@ -1086,6 +1184,21 @@ class WorldAndNaturalRLPort:
 
         g_trans = np.clip(c.orn_g_exc_max_ns * drive_raw, 0.0, 15.0)  # (2, 53)
         g0_base = c.orn_g_exc_max_ns * a0_row
+        # Adult JH/Met ppk25 transduction-gain scaling on Or47b (VA1v) & Or88a (VA1d) (Lin et al. Nature 2016)
+        if abs(jh_g - 1.0) > 1e-9:
+            jh_g_eff = float(np.clip(jh_g, 0.25, 2.0))
+            va1v_i = GLOM_TO_IDX["VA1v"]
+            va1d_i = GLOM_TO_IDX["VA1d"]
+            g_trans[:, va1v_i] = np.clip(
+                g0_base[:, va1v_i] + jh_g_eff * (g_trans[:, va1v_i] - g0_base[:, va1v_i]),
+                0.0,
+                15.0,
+            )
+            g_trans[:, va1d_i] = np.clip(
+                g0_base[:, va1d_i] + (0.65 + 0.35 * jh_g_eff) * (g_trans[:, va1d_i] - g0_base[:, va1d_i]),
+                0.0,
+                15.0,
+            )
         # Autonomous peripheral PER/TIM circadian olfactory rhythm (Krishnan et al. Nature 1999: ZT 17 peak!)
         circ_g = max(0.5, min(1.6, float(circadian_orn_gain))) * max(0.15, min(1.0, float(sensory_gate)))
         g_trans = np.clip((0.35 + 0.65 * circ_g) * g0_base + circ_g * (g_trans - g0_base), 0.0, 15.0)
@@ -1140,6 +1253,8 @@ class WorldAndNaturalRLPort:
             "min_sensillum_v_tep": float(v_tep.min()),
             "orco_pkc_sensitization_max": float(self._p_orco.max()),
             "bilateral_odor_delay_ms": float(dt_lr_ms),
+            "d_ant_eff_mm": float(self.last_d_ant_eff_mm),
+            "eta_olf_lr": (float(self.last_eta_olf_lr[0]), float(self.last_eta_olf_lr[1])),
             "plume_envelope": float(self._plume_env),
             "top_glomerulus": CANONICAL_53_GLOMERULI[int(np.argmax(mean_r - self._a0))],
         }
@@ -1530,6 +1645,9 @@ class WorldAndNaturalRLPort:
         circadian_orn_gain: float = 1.0,
         sensory_gate: float = 1.0,
         wind_vec: Sequence[float] | None = None,
+        ant_angles_rad: Sequence[float] | None = None,
+        antenna_angles_rad: Sequence[float] | None = None,
+        jh_or47b_gain: float = 1.0,
         leg_contact_gates: Sequence[float] | np.ndarray | None = None,
         custom_currents_pA: Mapping[int | str, float] | None = None,
     ) -> dict[str, Any]:
@@ -1540,6 +1658,9 @@ class WorldAndNaturalRLPort:
             engine,
             odor=odor,
             wind_vec=wind_vec,
+            ant_angles_rad=ant_angles_rad,
+            antenna_angles_rad=antenna_angles_rad,
+            jh_or47b_gain=jh_or47b_gain,
             protein_hunger=protein_hunger,
             circadian_orn_gain=circadian_orn_gain,
             sensory_gate=sensory_gate,

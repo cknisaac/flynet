@@ -925,6 +925,9 @@ def _select_preset_indices(
         ("LC11", 40, True),
         ("LC6", 32, True),
         ("LC16", 32, True),
+        ("LC9", 24, True),
+        ("LC31a", 16, True),
+        ("LC31b", 8, True),
         ("LC15", 32, True),
         ("LC18", 36, True),
         ("LC12", 36, True),
@@ -968,6 +971,10 @@ def _select_preset_indices(
                 c_sub = cand[(bx * 6 + by) == cell_id]
                 keep[c_sub[np.argsort(-tot_syn[c_sub])[:2]]] = True
     _add_top(np.isin(tp, ["PS324", "PS072", "PS078", "PS331", "OLVC3", "OLVC7"]), 24)
+    # Defensive LC6G (PVLP008_*) glomerulus & looming/freeze 2-hop relays (Morimoto 2020; Zacarias 2018)
+    _add_top(np.array([t.startswith("PVLP008") for t in tp]), 28)
+    keep[np.isin(tp, ["PVLP150", "PVLP151", "AVLP396"])] = True
+    _add_top(tp == "AVLP176_d", 5)
 
     # 2. Dorsal Ocelli (all OCG + DNp28 + DNp20/22)
     keep[np.array([t.startswith("OCG") for t in tp])] = True
@@ -998,6 +1005,7 @@ def _select_preset_indices(
     _add_top(t_comb.str.contains("pCd|SCL002m|SMP726m|SMP721m", case=False).values, 28)
     # Social & song motor-patterning circuits (dPR1, TN1, aIPg)
     keep[t_comb.str.contains("dPR1", case=False).values | (tp == "IN08B001")] = True
+    keep[np.isin(tp, ["DNpe034", "oviIN"])] = True
     _add_top(np.array([t.startswith("TN1") for t in tp]), 24)
     _add_top(np.array([t.startswith("aIPg") for t in tp]), 28)
 
@@ -1036,8 +1044,20 @@ def _select_preset_indices(
 
     # All core neuroendocrine, clock, osmosensory & protein-hunger hubs (+~145 authentic cells!)
     keep[np.isin(sc, ["cb_endocrine", "vnc_endocrine"])] = True
-    keep[np.isin(tp, ["ISN", "PPM1201", "PPM1202", "PPM1203", "DSKMP3", "DSKMP1", "MN9", "MN11D", "MN11V", "MN12D", "MN12V", "s-LNv", "l-LNv", "5thsLNv_LNd6"])] = True
+    keep[np.isin(tp, ["ISN", "PPM1201", "PPM1202", "PPM1203", "DSKMP3", "DSKMP1", "MN9", "MN11D", "MN11V", "MN12D", "MN12V", "MN6", "MN7", "MN8", "s-LNv", "l-LNv", "5thsLNv_LNd6"])] = True
     keep[np.array([t.startswith(("DN1p", "DN1a", "LNd")) for t in tp])] = True
+    # Complete SEZ feeding command, IN1 sucrose integrator, PER triad, cibarial CPG & 20-cell Hugin cluster
+    keep[
+        np.isin(
+            tp,
+            [
+                "GNG588", "GNG406", "GNG108", "GNG120", "DNge080",
+                "SMP741", "DNg26", "GNG656", "Hugin-RG",
+                "GNG334", "GNG019", "GNG099", "GNG001", "GNG040",
+                "PRW046", "PRW049", "GNG174",
+            ],
+        )
+    ] = True
 
     # 7. Mushroom Body + Recurrent MBON -> FBN -> DAN Prediction-Error Convergence Loops
     is_kc = np.array([t.startswith("KC") for t in tp])
@@ -1081,6 +1101,8 @@ def _select_preset_indices(
     _add_top(np.array([t.startswith(("hDelta", "vDelta")) and not t.startswith(("hDeltaB", "hDeltaC", "hDeltaJ")) for t in tp]), 36)
     _add_top(np.array([t.startswith(("PFNp", "PFNm")) for t in tp]), 40)
     _add_top(np.array([t.startswith("FB") and len(t) >= 3 and t[2].isdigit() for t in tp]), 64)
+    # Slow-wave sleep core: Helicon (ExR1) & primary dFB -> ExR1 sleep-gating partners (Donlea 2018; Raccuglia 2019)
+    keep[np.isin(tp, ["ExR1", "FB8B", "FB7B", "FB7J", "FB7K"])] = True
     # Stratified TuBu01..10 (>=10 per subtype) & ER2/ER3*/ER5 parallel AOTU->EB rings
     for tb_i in range(1, 11):
         _add_top(tp == f"TuBu{tb_i:02d}", 10)
@@ -1091,7 +1113,7 @@ def _select_preset_indices(
         ("ER3m", 10),
         ("ER3p", 10),
         ("ER3w", 16),
-        ("ER5", 12),
+        ("ER5", 21),
     ):
         _add_top(np.array([t.startswith(er_p) for t in tp]), er_cap)
     lal_mask = (sc == "cb_intrinsic") & np.array([t.startswith("LAL") for t in tp])
@@ -1099,21 +1121,30 @@ def _select_preset_indices(
 
     # 9. Functional Descending Neurons + Head MNs
     key_dn_types = (
-        "DNp01", "DNp09", "DNa01", "DNa02", "DNa03", "DNb01", "DNb02", "DNb08", "MDN",
-        "DNp36", "DNg97", "DNg100", "DNg62", "DNge078", "DNg11", "DNg13", "DNg14", "DNg93",
-        "pIP10", "DNp02", "DNp03", "DNp06", "DNp07", "DNp10", "DNp42", "DNp43",
-        "DNge048", "DNge061", "DNge073", "DNge148", "DNpe016", "BDN2", "oDN1", "aDN1", "aDN2",
+        "DNp01", "DNp09", "DNa01", "DNa02", "DNa03", "DNb01", "DNb02", "DNb03", "DNb08", "MDN",
+        "DNp36", "DNg97", "DNg100", "DNg60", "DNg62", "DNge046", "DNge078", "DNg11", "DNg13", "DNg14",
+        "DNg93", "DNg108", "DNg74_a", "DNg74_b", "DNg26",
+        "pIP10", "DNp02", "DNp03", "DNp04", "DNp06", "DNp07", "DNp10", "DNp11", "DNp15",
+        "DNp42", "DNp43", "DNge048", "DNge061", "DNge073", "DNge080", "DNge148", "DNpe016", "DNpe034",
+        "BDN2", "oDN1", "aDN1", "aDN2",
     )
     is_dn = sc == "descending_neuron"
     keep[is_dn & (np.isin(tp, key_dn_types) | np.isin(fw, key_dn_types))] = True
     keep[is_dn & np.array([t.startswith("DNg02") for t in tp])] = True
     _add_top(is_dn & np.array([t.startswith("DNg12") for t in tp]), 12)
     _add_top(is_dn & (~keep), 110, score=out_syn_all)
+    # Brain Walk-OFF halting (Foxglove) & top GABAergic DN-DN lateral mutual-inhibition hubs (Sapkal 2024; Braun 2024)
+    keep[
+        np.isin(tp, ["GNG458", "CB0890", "GNG150", "GNG127", "GNG013", "GNG114", "GNG031", "GNG003"])
+        | (fw == "CB0890")
+    ] = True
     dn_kept_vec = (keep & is_dn).astype(np.float32)
     src_brain_vec = (keep & (is_mbon | is_vpn | lal_mask)).astype(np.float32)
     bridge_score = (W5_fwd @ src_brain_vec) * (W5_bwd @ dn_kept_vec)
     _add_top((sc == "cb_intrinsic") & (~keep) & (bridge_score > 0), 160, score=bridge_score)
     _add_top(sc == "cb_motor", 28)
+    # Complete 44-cell Neck MN (subclass == 'nm', incl. CvN & GNG*) and 13-cell Antennal MN (subclass == 'am') pools
+    keep[(sub == "nm") | (sub == "am")] = True
 
     # 10. All 14-Pool Leg MNs + Wing Power/Steering MNs + Haltere/Neck/Spiracle MNs + VNC EN00B OA Efferents
     keep[mn_leg_id >= 0] = True
@@ -1147,6 +1178,16 @@ def _select_preset_indices(
     an_mask = (sc == "ascending_neuron") & (~keep)
     an_score = (W5_bwd @ (is_dan | lal_mask | is_dn).astype(np.float32)) + 0.1 * tot_syn
     _add_top(an_mask, 160, score=an_score)
+    # Focal ascending behavioral-state broadcast hubs (Brake, flight, locomotion, reafference, grooming, escape)
+    keep[
+        np.isin(
+            tp,
+            [
+                "AN19A018", "AN19B019", "AN08B026", "AN06B009", "AN17A076", "AN19B001",
+                "AN07B004", "AN19B017", "AN05B101", "AN05B103",
+            ],
+        )
+    ] = True
 
     gpcr_src = np.array([
         t.startswith(("OA-VUMa", "OA-AL2", "OA-ASM", "CSD", "ExR2", "ExR3", "PPM12", "SMP181"))
@@ -1414,6 +1455,7 @@ def _compile_single_preset(
     sn_chan_id = raw["sn_chan_id"][keep_g]
 
     sc = df["superclass"].fillna("").values.astype("U32")
+    sub = df["subclass"].fillna("").values.astype("U32")
     tp = df["type"].fillna("").values.astype("U48")
     fw = df["flywireType"].fillna("").values.astype("U48")
     mt = df["mancType"].fillna("").values.astype("U48")
@@ -1604,10 +1646,46 @@ def _compile_single_preset(
     reg("DN_turn_L", is_dn & (side == "L") & np.isin(tp, ["DNa02", "DNa01", "DNb01", "DNb02", "DNg97"]))
     reg("DN_turn_R", is_dn & (side == "R") & np.isin(tp, ["DNa02", "DNa01", "DNb01", "DNb02", "DNg97"]))
     reg("DN_escape", is_dn & np.isin(tp, ["DNp01", "DNp02", "DNp03", "DNp06"]))
-    reg("DN_halt", is_dn & np.isin(tp, ["DNp09", "DNg93", "MDN"]))
+    reg(
+        "DN_halt",
+        (is_dn & np.isin(tp, ["DNg93", "DNg60", "MDN", "DNp42", "DNpe016"]))
+        | (tp == "GNG458")
+        | (fw == "CB0890"),
+    )
+    reg("DN_freeze", is_dn & (tp == "DNp09"))
     reg("DN_groom", is_dn & (np.isin(tp, ["DNg62", "DNge078", "DNg11", "aDN1", "aDN2"]) | np.array([t.startswith("DNg12") for t in tp])))
     reg("DN_wing_L", is_dn & (side == "L") & (np.array([t.startswith("DNg02") for t in tp]) | np.isin(tp, ["pIP10", "DNp07", "DNp10"])))
     reg("DN_wing_R", is_dn & (side == "R") & (np.array([t.startswith("DNg02") for t in tp]) | np.isin(tp, ["pIP10", "DNp07", "DNp10"])))
+    # Sleep, chromatic/defensive choice, DN-DN/AN broadcast, SEZ feeding CPG, gaze/antenna & dimorphic ensembles
+    reg("ExR1", tp == "ExR1")
+    reg("ER5", tp == "ER5")
+    reg("dFB_ExR1_pre", np.isin(tp, ["FB8B", "FB7B", "FB7J", "FB7K"]) | np.array([t.startswith("FB6A") for t in tp]))
+    reg("LC6G", np.array([t.startswith("PVLP008") for t in tp]))
+    reg("LC9", tp == "LC9")
+    reg("LC31", np.isin(tp, ["LC31a", "LC31b"]))
+    reg("DNp02_04_11", is_dn & np.isin(tp, ["DNp02", "DNp04", "DNp11", "DNp06"]))
+    reg("DN_Foxglove", (tp == "GNG458") | (tp == "CB0890") | (fw == "CB0890"))
+    reg("DN_Bluebell", is_dn & (tp == "DNg60"))
+    reg("AN_Brake", tp == "AN19A018")
+    reg("DNge046", is_dn & (tp == "DNge046"))
+    reg("AN_flight", tp == "AN19B019")
+    reg("AN_loco", tp == "AN08B026")
+    reg("AN_reaff", tp == "AN06B009")
+    reg("AN_groom", tp == "AN17A076")
+    reg("SEZ_Fdg", tp == "GNG588")
+    reg("SEZ_IN1", tp == "GNG406")
+    reg("Hugin_all", np.isin(tp, ["Hugin-RG", "SMP741", "DNg26", "GNG656"]))
+    reg("SEZ_cibarial_cpg", np.isin(tp, ["GNG334", "GNG019", "GNG099", "GNG001"]))
+    reg("MN11", np.isin(tp, ["MN11D", "MN11V"]))
+    reg("MN12", np.isin(tp, ["MN12D", "MN12V"]))
+    reg("Neck_MN_all", sub == "nm")
+    reg("Neck_MN", sub == "nm")
+    reg("DN_gaze", is_dn & np.isin(tp, ["DNp15", "DNb03", "DNp20", "DNp22", "DNp28"]))
+    reg("aMN", sub == "am")
+    reg("oviDN", is_dn & (tp == "DNpe034"))
+    reg("oviIN", tp == "oviIN")
+    reg("pC1_dimorphic", np.isin(tp, ["pC1x_a", "pC1x_b", "pC1x_c", "pC1x_d", "pC1_13a"]))
+    reg("aIPg_shared", np.array([t.startswith("aIPg") and not t.startswith("aIPg_m") for t in tp]))
     reg("MN_PER", tp == "MN9")
     reg("MN_6leg", mn_leg_id >= 0)
     reg("SN_10ch", sn_leg_id >= 0)
@@ -1653,7 +1731,31 @@ def _compile_single_preset(
         ["LH" in str(c) or str(t).startswith(("LHAD", "LHAV", "LHPD", "LHPV", "LHMB", "LHCENT")) for t, c in zip(tp, cls_arr)],
         dtype=bool,
     )
-    is_hub_lh = is_cx_hub | is_mb_hub | is_dn | (sc == "vnc_motor") | is_lptc_hub | is_clock_hub | is_endo_hub | is_ocg_vec | is_lh_hub
+    # Focal AN, sleep, feeding/halting & LC6G hubs (rescued cleanly without bloating full_malecns w_tri_nnz)
+    is_focal_hub = (
+        np.isin(
+            tp,
+            [
+                "AN19B019", "AN08B026", "AN06B009", "AN17A076", "AN19A018", "AN19B001",
+                "ExR1", "GNG588", "GNG458", "CB0890", "DNg60", "DNge046",
+            ],
+        )
+        | (fw == "CB0890")
+        | np.array([t.startswith("PVLP008") for t in tp], dtype=bool)
+    )
+    is_hub_lh = (
+        is_cx_hub
+        | is_mb_hub
+        | is_dn
+        | (sc == "vnc_motor")
+        | (sc == "cb_motor")
+        | is_lptc_hub
+        | is_clock_hub
+        | is_endo_hub
+        | is_ocg_vec
+        | is_lh_hub
+        | is_focal_hub
+    )
 
     tier0_m = (
         (sc[pre_a] == "ol_sensory")
@@ -1744,12 +1846,21 @@ def _compile_single_preset(
     if np.any(m39_v):
         i39 = np.where(m39_v)[0]
         co_glu_v = np.where(nc_v[i39] == 9, 0.35, 1.0).astype(np.float32)
+        is_dm8_n = np.array([t.startswith("Dm8") for t in tp], dtype=bool)
+        is_tm5_n = np.array([t.startswith("Tm5") for t in tp], dtype=bool)
+        is_dfb_n = np.array([t.startswith(("FB6", "FB7", "FB8")) for t in tp], dtype=bool)
+        is_exr1_n = np.array([t.startswith("ExR1") for t in tp], dtype=bool)
         is_dm9_r78_v = (tp[pre_v[i39]] == "Dm9") & (sc[post_v[i39]] == "ol_sensory")
-        fe_v = np.where(is_dm9_r78_v, 1.0, bio["f_eglu"][post_v[i39]]).astype(np.float32)
+        # Karuppudurai et al. (Neuron 2014): Dm8 -> Tm5 chromatic transmission is excitatory kainate (Clumsy/DKaiR1D)
+        is_dm8_tm5_v = is_dm8_n[pre_v[i39]] & is_tm5_n[post_v[i39]]
+        fe_v = np.where(is_dm9_r78_v | is_dm8_tm5_v, 1.0, bio["f_eglu"][post_v[i39]]).astype(np.float32)
+        # Donlea et al. (Neuron 2018): dFB (FB6/FB7/FB8) -> ExR1 sleep-gating output is strictly inhibitory GluCla
+        is_dfb_exr1_v = is_dfb_n[pre_v[i39]] & is_exr1_n[post_v[i39]]
         is_strict_inh_v = (
             np.isin(tp[pre_v[i39]], ["L1", "Mi9", "Lai", "Delta7"])
             | (cls_arr[pre_v[i39]] == "ALLN")
             | is_mbon[pre_v[i39]]
+            | is_dfb_exr1_v
         )
         fe_v = np.where(is_strict_inh_v, 0.0, fe_v)
         we_v[i39] = co_glu_v * fe_v * wt_v_eff[i39]
@@ -2450,7 +2561,9 @@ def _compile_single_preset(
         if len(nz) > max_targets:
             nz = nz[np.argpartition(tgt_syn[nz], -max_targets)[-max_targets:]]
         nz = np.sort(nz).astype(np.int32)
-        w_norm = (tgt_syn[nz] / (float(np.max(tgt_syn[nz])) + 1e-6)).astype(np.float32)
+        # Robust 99th-percentile scaling prevents single hyper-innervated hubs (e.g. ExR1) from compressing GPCR weights
+        scale_ref = float(np.percentile(tgt_syn[nz], 99.0)) if len(nz) >= 20 else float(np.max(tgt_syn[nz]))
+        w_norm = np.clip(tgt_syn[nz] / (max(scale_ref, 1.0) + 1e-6), 0.0, 1.0).astype(np.float32)
         return src_idx, nz, w_norm
 
     m_oa_vuma1 = np.array([t.startswith("OA-VUMa1") or f.startswith("OA-VUMa1") for t, f in zip(tp, fw)])

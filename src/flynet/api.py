@@ -22,14 +22,21 @@ import torch
 
 from .core import (
     GliaMetabolismSleepEngine,
+    IndividualityConfig,
     MaleCNSEngine,
     MultiBranchDendriticTree,
     MushroomBody5Zone,
     NeuropeptideGPCRMatrix,
     PanCNSPlasticity,
+    SpatialNeuromodConfig,
+    SpatialNeuromodulatorGrid,
     SubMsHHEphapticSolver,
     VisceraEndocrineCircadianEngine,
+    apply_developmental_variability,
+    individuality_state_dict_numpy,
+    parse_individuality_state_dict_numpy,
 )
+from .data.loader import load_preset_tables
 from .inputs import (
     CompoundEyeVisionPort,
     DorsalOcelliPort,
@@ -49,6 +56,7 @@ from .types import (
     NeuralTelemetry,
     PresetName,
     SensoryInput,
+    SexType,
     VisionArenaMode,
 )
 
@@ -57,7 +65,7 @@ PRESET_CATALOG: dict[str, dict[str, Any]] = {
         "neurons": 164_587,
         "graded_neurons": 92_399,
         "spiking_neurons": 72_534,
-        "synaptic_edges_csr": 7_715_645,
+        "synaptic_edges_csr": 7_733_297,
         "optic_lobe": "Native MaleCNS v1.0 4,109 R1-R8 -> 93,493 EM optic-lobe cells (graded + dual LPTC + spiking)",
         "recommended_hardware": "CUDA GPU (>= 4 GB VRAM) or desktop workstation CPU",
     },
@@ -65,15 +73,15 @@ PRESET_CATALOG: dict[str, dict[str, Any]] = {
         "neurons": 71_094,
         "graded_neurons": 350,
         "spiking_neurons": 71_090,
-        "synaptic_edges_csr": 4_663_613,
+        "synaptic_edges_csr": 4_681_419,
         "optic_lobe": "Fast causal 30k-microvillus + color/DRA/Reichardt retina -> 9,129 EM VPNs + full brain & VNC",
         "recommended_hardware": "CUDA GPU or modern multi-core CPU",
     },
     "lite_6k": {
-        "neurons": 8_839,
+        "neurons": 9_075,
         "graded_neurons": 350,
-        "spiking_neurons": 8_835,
-        "synaptic_edges_csr": 312_936,
+        "spiking_neurons": 9_071,
+        "synaptic_edges_csr": 329_760,
         "optic_lobe": "Fast causal retina -> complete EM MaleCNS subcircuit (VPN + LC/MeTu/TuBu + MB/LH/FBN + CX/FC2 + 5-organ GRN + DNs + VNC CPG + 14-pool MNs)",
         "recommended_hardware": "Any laptop CPU (~200+ sim-Hz) or GPU",
     },
@@ -386,6 +394,11 @@ class FlyNet:
         quantal_tbar_mode: str | None = None,
         dendrite_topology: str | None = None,
         pharmacology: PharmacologyConfig | Mapping[str, float] | None = None,
+        sex: SexType | None = None,
+        individual_seed: int | None = None,
+        individuality_config: IndividualityConfig | Mapping[str, Any] | None = None,
+        enable_spatial_neuromod: bool | None = None,
+        spatial_neuromod_config: SpatialNeuromodConfig | Mapping[str, Any] | None = None,
         seed: int | None = None,
         data_dir: Path | str | None = None,
     ) -> None:
@@ -419,6 +432,11 @@ class FlyNet:
             ("quantal_tbar_mode", quantal_tbar_mode),
             ("dendrite_topology", dendrite_topology),
             ("pharmacology", pharmacology),
+            ("sex", sex),
+            ("individual_seed", individual_seed),
+            ("individuality_config", individuality_config),
+            ("enable_spatial_neuromod", enable_spatial_neuromod),
+            ("spatial_neuromod_config", spatial_neuromod_config),
             ("seed", seed),
             ("data_dir", data_dir),
         ):
@@ -426,12 +444,20 @@ class FlyNet:
                 overrides[key] = val
         self.config: FlyConfig = replace(base, **overrides) if overrides else base
 
+        sex_norm = str(self.config.sex).strip().lower()
+        if sex_norm not in ("male", "female"):
+            raise ValueError(f"sex must be 'male' or 'female', got {self.config.sex!r}")
+        if sex_norm != self.config.sex:
+            self.config = replace(self.config, sex=sex_norm)  # type: ignore[arg-type]
+
         # 1. Core Intact MaleCNS v1.0 Biophysical Engine
         self.engine = MaleCNSEngine(
             config=self.config,
             enable_quantal_noise=self.config.enable_quantal_noise,
             enable_spontaneous_minis=self.config.enable_spontaneous_minis,
             quantal_tbar_mode=self.config.quantal_tbar_mode,
+            individual_seed=self.config.individual_seed,
+            individuality_config=self.config.individuality_config,
         )
 
         # 2. 5-Zone Mushroom Body Plasticity + Pan-CNS (CX/AL/VNC) Plasticity
@@ -464,15 +490,35 @@ class FlyNet:
             else None
         )
         self.viscera: VisceraEndocrineCircadianEngine | None = (
-            VisceraEndocrineCircadianEngine(self.engine, dt_ms=self.config.dt_ms)
+            VisceraEndocrineCircadianEngine(self.engine, dt_ms=self.config.dt_ms, sex=self.config.sex)
             if self.config.enable_viscera_endocrine
             else None
         )
         self.peptides: NeuropeptideGPCRMatrix | None = (
-            NeuropeptideGPCRMatrix(self.engine, dt_ms=self.config.dt_ms)
+            NeuropeptideGPCRMatrix(self.engine, dt_ms=self.config.dt_ms, sex=self.config.sex)
             if self.config.enable_neuropeptides
             else None
         )
+
+        # 3b. Optional 3D Voxelized Volume-Transmission Neuromodulator PDE Grid (DA/OA/5-HT/NO/Peptides)
+        if self.config.enable_spatial_neuromod:
+            snm_raw = self.config.spatial_neuromod_config
+            if snm_raw is None or isinstance(snm_raw, SpatialNeuromodConfig):
+                snm_cfg: SpatialNeuromodConfig | None = snm_raw
+            elif isinstance(snm_raw, Mapping):
+                snm_cfg = SpatialNeuromodConfig(**dict(snm_raw))
+            else:
+                raise TypeError(
+                    f"Expected SpatialNeuromodConfig, mapping, or None for spatial_neuromod_config, got {type(snm_raw)!r}"
+                )
+            self.spatial_neuromod: SpatialNeuromodulatorGrid | None = SpatialNeuromodulatorGrid(
+                engine=self.engine,
+                config=snm_cfg,
+                device=self.engine.device,
+                peptides=self.peptides,
+            )
+        else:
+            self.spatial_neuromod = None
 
         # 4. Optional Sub-Millisecond (25 µs) Para Na+ Hodgkin-Huxley & Ephaptic Solver
         self.hh_solver: SubMsHHEphapticSolver | None = (
@@ -491,6 +537,7 @@ class FlyNet:
             fov_deg=self.config.fov_deg,
             device=str(self.engine.device),
             seed=self.config.seed,
+            sex=self.config.sex,
         )
         self.ocelli_port = DorsalOcelliPort()
         self.audition_port = HopfStereoAristaPort(
@@ -560,6 +607,14 @@ class FlyNet:
     def num_neurons(self) -> int:
         return self.engine.num_neurons
 
+    @property
+    def sex(self) -> SexType:
+        return self.config.sex
+
+    @property
+    def individual_seed(self) -> int | None:
+        return self.engine.individual_seed
+
     def register_output_channel(
         self,
         name: str,
@@ -618,6 +673,51 @@ class FlyNet:
             engine=self.engine,
         )
 
+    def immune_challenge(
+        self,
+        pathogen_load: float = 0.8,
+        *,
+        kind: str = "gram_pos",
+    ) -> dict[str, float]:
+        """Inject a Gram-positive (Toll) or Gram-negative (IMD) bacterial challenge into hemolymph."""
+        if self.viscera is None:
+            return {}
+        return self.viscera.immune_challenge(float(pathogen_load), kind=kind)
+
+    def deliver_sex_peptide(self, dose: float = 1.0) -> dict[str, float]:
+        """Deliver male seminal Sex Peptide (`SP -> SPR -> SAG` post-mating switch) in female mode."""
+        if self.config.sex != "female":
+            raise ValueError("deliver_sex_peptide() is only valid in female mode (sex='female')")
+        if self.viscera is None:
+            return {
+                "sex_peptide_level": 0.0,
+                "egg_load": 0.0,
+                "spr_sag_silencing": 0.0,
+                "sag_activity": 1.0,
+                "mating_count": 0.0,
+            }
+        sp_lvl = self.viscera.deliver_sex_peptide(amount=float(dose))
+        return {
+            "sex_peptide_level": float(sp_lvl),
+            "egg_load": float(self.viscera.egg_load),
+            "spr_sag_silencing": float(self.viscera.spr_sag_silencing),
+            "sag_activity": float(self.viscera.sag_activity),
+            "mating_count": float(self.viscera.mating_count),
+        }
+
+    def set_adult_age_days(
+        self,
+        days: float,
+        *,
+        social_experience: float | None = None,
+    ) -> None:
+        """Set adult post-eclosion age in days (and optionally social housing experience) for Corpora Allata JH."""
+        if self.viscera is None:
+            return
+        self.viscera.set_adult_age_days(float(days))
+        if social_experience is not None:
+            self.viscera.set_social_experience(float(social_experience))
+
     def _step_core_1ms(
         self,
         *,
@@ -628,29 +728,36 @@ class FlyNet:
         water_input: float = 0.0,
         caloric_density: float | None = None,
         amino_acid_input: float = 0.0,
+        protein_ingest: float = 0.0,
         salt_mM_input: float = 0.0,
         bitter_input: float = 0.0,
         food_hardness: float = 0.20,
         male_pheromone: float = 0.0,
         female_pheromone: float = 0.0,
         cva_pheromone: float = 0.0,
+        crowding_drive: float = 0.0,
+        song_ipi_drive: float = 0.0,
         muscle_power_uW: float = 0.0,
         flight_power_uW: float | None = None,
         leg_power_uW: float | None = None,
         ambient_temp_c: float = 23.0,
         humidity_rel: float = 0.55,
         light_level: float = 0.5,
+        visual_wake_drive: float | None = None,
         v_fwd: float = 0.0,
         v_lat: float = 0.0,
+        locomotor_speed_mm_s: float | None = None,
         visual_contrast: float | None = None,
         visual_landmark_rad: float | None = None,
         sky_pol_degree: float | None = None,
         sky_pol_angle_rad: float | None = None,
+        sky_grad_degree: float = 0.0,
+        sky_grad_angle_rad: float = 0.0,
         wind_fwd: float = 0.0,
         wind_lat: float = 0.0,
         step_pharmacology: bool = True,
     ) -> torch.Tensor:
-        """Advance Pharmacology + 3D Dendrites + Viscera/Circadian + 32 Peptides + Glia/Sleep/SHY + CNS + Plasticity by 1 ms."""
+        """Advance Pharmacology + 3D Dendrites + Viscera/Circadian + 32 Peptides + Glia/Sleep/SHY + CNS + Spatial Neuromod + Plasticity by 1 ms."""
         if step_pharmacology:
             self.pharmacology.step_1ms(self.engine)
 
@@ -666,12 +773,14 @@ class FlyNet:
         )
         pes_active = bool(self.glia is not None and self.glia.sleep_stage == 2)
         if self.viscera is not None:
+            sp_for_visc = float(self.glia._cached_sp_val) if self.glia is not None else 0.0
             self.viscera.step_1ms(
                 self.engine,
                 sugar_input=sugar_input,
                 water_input=water_input,
                 caloric_density=caloric_density,
                 amino_acid_input=amino_acid_input,
+                protein_ingest=protein_ingest,
                 salt_mM_input=salt_mM_input,
                 bitter_input=bitter_input,
                 food_hardness=food_hardness,
@@ -683,16 +792,29 @@ class FlyNet:
                 light_level=light_level,
                 is_sleeping=eff_sleeping,
                 pes_active=pes_active,
+                sleep_pressure=sp_for_visc,
+                conspecific_density=(float(crowding_drive) if float(crowding_drive) > 0.0 else None),
                 peptides=self.peptides,
                 return_metrics=False,
                 sync_interval_ms=10,
             )
+            self.engine.set_chill_coma_paralysis(self.viscera.chill_coma_paralysis)
         else:
             self.engine.set_body_temperature_c(ambient_temp_c)
 
         if self.peptides is not None:
             m_drv = self.viscera.mating_drive if self.viscera is not None else 0.5
             m_ref = self.viscera.mating_refractory if self.viscera is not None else 0.0
+            sp_lvl = self.viscera.sex_peptide_level if self.viscera is not None else 0.0
+            egg_ld = (
+                self.viscera.egg_load
+                if self.viscera is not None
+                else (0.65 if self.config.sex == "female" else 0.0)
+            )
+            nem_pep = self.viscera.nemuri_level if self.viscera is not None else 0.0
+            ovi_cd = self.viscera.oviposition_refractory_ms if self.viscera is not None else 0.0
+            sub_sweet = float(max(0.0, min(1.0, (sugar_input + 0.5 * water_input) * max(0.0, 1.0 - food_hardness))))
+            sub_avers = float(max(bitter_input, 1.0 if salt_mM_input > 200.0 else 0.0))
             self.peptides.step_1ms(
                 self.engine,
                 male_pheromone=male_pheromone,
@@ -700,6 +822,15 @@ class FlyNet:
                 cva_pheromone=cva_pheromone,
                 mating_drive=m_drv,
                 mating_refractory=m_ref,
+                song_ipi_drive=song_ipi_drive,
+                sex_peptide_level=sp_lvl,
+                egg_load=egg_ld,
+                substrate_soft_sweet=sub_sweet,
+                substrate_aversive=sub_avers,
+                crowding_drive=crowding_drive,
+                nemuri_level=nem_pep,
+                ovi_cooldown_ms=ovi_cd,
+                viscera=self.viscera,
                 return_metrics=False,
             )
 
@@ -710,6 +841,15 @@ class FlyNet:
             po2_3 = self.viscera.tracheal_po2_3_kPa if self.viscera is not None else None
             temp_3 = self.viscera.temp_3_c if self.viscera is not None else None
             treh_3 = self.viscera.trehalose_3_mM if self.viscera is not None else None
+            nem_lvl = self.viscera.nemuri_level if self.viscera is not None else 0.0
+            hsp70_lvl = self.viscera.hsp70_level if self.viscera is not None else 0.0
+            coma_lvl = self.viscera.chill_coma_state if self.viscera is not None else 0.0
+            hk_exc = self.viscera.hemo_k_excess if self.viscera is not None else 0.0
+            e20_lvl = self.viscera.ecdysone_20e if self.viscera is not None else 0.12
+            if visual_wake_drive is not None:
+                vis_wake = max(0.0, min(1.0, float(visual_wake_drive))) if not eff_sleeping else 0.0
+            else:
+                vis_wake = max(0.0, min(1.0, (light_level - 0.5) * 2.0)) if (not eff_sleeping and light_level > 0.5) else 0.0
             fl_p = float(muscle_power_uW if flight_power_uW is None else flight_power_uW)
             lg_p = float(0.0 if leg_power_uW is None else leg_power_uW)
             vnc_pwr = (0.35 * lg_p, fl_p + 0.35 * lg_p, 0.30 * lg_p)
@@ -724,6 +864,12 @@ class FlyNet:
                 temp_3_c=temp_3,
                 trehalose_3_mM=treh_3,
                 vnc_muscle_power_uW=vnc_pwr,
+                nemuri_level=nem_lvl,
+                hsp70_level=hsp70_lvl,
+                chill_coma_state=coma_lvl,
+                hemo_k_excess=hk_exc,
+                ecdysone_20e=e20_lvl,
+                visual_wake_drive=vis_wake,
                 return_metrics=False,
             )
             eff_sleeping = bool(is_sleeping or self.glia.autonomous_sleeping)
@@ -738,10 +884,27 @@ class FlyNet:
             if len(self._idx_dpm) > 0:
                 self.engine.add_external_conductance(self._idx_dpm, g_exc_nS=float(3.5 * ripple_w))
 
+        spd_mm_s = (
+            float(locomotor_speed_mm_s)
+            if locomotor_speed_mm_s is not None
+            else float(math.hypot(v_fwd, v_lat) * 12.0)
+        )
+        self.engine.set_locomotor_speed_mm_s(spd_mm_s)
+
         if self.hh_solver is not None:
             spikes = self.hh_solver.step_1ms_with_substeps(self.engine, mb_plasticity=None)
         else:
             spikes = self.engine.step_1ms(mb_plasticity=None)
+
+        if self.spatial_neuromod is not None:
+            self.spatial_neuromod.step_1ms(
+                self.engine,
+                glia=self.glia,
+                peptides=self.peptides,
+                is_sleeping=eff_sleeping,
+                sleep_stage=slp_stage,
+                return_metrics=False,
+            )
 
         if self.mb is not None:
             k_upd = max(1, int(self.mb.edge_update_interval_ms))
@@ -771,6 +934,7 @@ class FlyNet:
 
             zt_mb = self.viscera.circadian_hour if self.viscera is not None else None
             clk_amp = self.viscera.circadian_clock_amplitude if self.viscera is not None else 0.0
+            e20_mb = self.viscera.ecdysone_20e if self.viscera is not None else 0.12
             self.mb.step_1ms(
                 self.engine,
                 atp_ltm_gate=float(atp_g),
@@ -779,6 +943,7 @@ class FlyNet:
                 zt_hour=zt_mb,
                 clock_amp=clk_amp,
                 pdf_occ=float(pdf_v),
+                ecdysone_20e=float(e20_mb),
             )
 
         if self.pan_plasticity is not None:
@@ -791,6 +956,8 @@ class FlyNet:
                 visual_landmark_rad=visual_landmark_rad,
                 sky_pol_degree=sky_pol_degree,
                 sky_pol_angle_rad=sky_pol_angle_rad,
+                sky_grad_degree=sky_grad_degree,
+                sky_grad_angle_rad=sky_grad_angle_rad,
                 wind_fwd=wind_fwd,
                 wind_lat=wind_lat,
                 return_metrics=False,
@@ -836,6 +1003,8 @@ class FlyNet:
         female_pheromone_7_11_hd: float | None = None,
         male_pheromone_7_t: float | None = None,
         cva_pheromone: float | None = None,
+        protein_ingest: float | None = None,
+        crowding_drive: float | None = None,
         heat_nociception: float | None = None,
         food_hardness: float | None = None,
         body_dust: np.ndarray | Sequence[float] | float | None = None,
@@ -869,6 +1038,8 @@ class FlyNet:
             ("female_pheromone_7_11_hd", female_pheromone_7_11_hd),
             ("male_pheromone_7_t", male_pheromone_7_t),
             ("cva_pheromone", cva_pheromone),
+            ("protein_ingest", protein_ingest),
+            ("crowding_drive", crowding_drive),
             ("heat_nociception", heat_nociception),
             ("food_hardness", food_hardness),
             ("body_dust", body_dust),
@@ -934,19 +1105,46 @@ class FlyNet:
 
             sens_gate = self.glia.sensory_sleep_gate if self.glia is not None else 1.0
             sac_ec = last_pose.get("saccade_omega_ec_rad_s", None)
+            head_angles = last_pose.get("head_angles_rad", None)
+            r_head_w = last_pose.get("head_world_rotmat", None)
+            ant_angles = last_pose.get("antennal_angles_rad", last_pose.get("ant_angles_rad", None))
+            sky_grad_deg = 0.0
+            sky_grad_ang = 0.0
             if s.vision is not None or s.sky_pol_degree > 0.0:
+                # Only apply 3D world-frame retinal ray rotation when an embodied 3D plant provides
+                # a physically damped `head_world_rotmat`; headless `dn_direct`/`vnc_motor` modes
+                # export un-damped neck readout angles for external egocentric renderers (e.g. FlyArena3D).
+                use_gaze_rot = r_head_w is not None
                 self.vision_port.step_1ms(
                     self.engine,
                     vision=s.vision,
                     sky_pol_angle_rad=s.sky_pol_angle_rad,
                     sky_pol_degree=s.sky_pol_degree,
                     saccade_omega_ec_rad_s=sac_ec,
+                    head_angles_rad=head_angles if use_gaze_rot else None,
+                    body_pose=last_pose if use_gaze_rot else None,
+                    R_head_world=r_head_w,
                     sensory_gate=sens_gate,
                     p1_arousal=self.peptides.p1_courtship_state if self.peptides is not None else None,
                     return_metrics=False,
                 )
+                if self.pan_plasticity is not None:
+                    sg_vals = (
+                        torch.stack((self.vision_port._sky_grad_deg_t, self.vision_port._sky_grad_ang_t))
+                        .detach()
+                        .cpu()
+                        .tolist()
+                    )
+                    sky_grad_deg = float(sg_vals[0])
+                    sky_grad_ang = float(sg_vals[1])
             if s.vision is not None or s.ocelli is not None:
-                self.ocelli_port.step_1ms(self.engine, ocelli=s.ocelli, vision=s.vision, body_pose=last_pose)
+                self.ocelli_port.step_1ms(
+                    self.engine,
+                    ocelli=s.ocelli,
+                    vision=s.vision,
+                    body_pose=last_pose,
+                    R_head_world=r_head_w,
+                )
 
             # Live closed-loop cuticular dust -> sensory bristles (head/eye, antennae JO-F, wing margin)
             body_dust_live = getattr(self.body_port, "body_dust_5", None)
@@ -970,10 +1168,12 @@ class FlyNet:
                 self.engine,
                 body_pose=last_pose,
                 antennal_contact=(ant_dust_v, ant_dust_v) if ant_dust_v > 0.0 else None,
+                ant_angles_rad=ant_angles,
                 serotonin_level=sht_lvl,
                 wing_flight_drive=fl_drv,
                 sensory_gate=sens_gate,
             )
+            song_ipi_drv = float(np.max(self.audition_port.last_ipi_gate_lr))
 
             eff_sugar = float(s.sugar) * (self.viscera.reward_motivation_gain if self.viscera is not None else 1.0)
             eff_water = float(s.water) * (self.viscera.water_motivation_gain if self.viscera is not None else 1.0)
@@ -982,6 +1182,7 @@ class FlyNet:
             osm_v = float(getattr(self.viscera, "osmolality_mOsm", 310.0)) if self.viscera is not None else 310.0
             swallow_g = float(getattr(self.viscera, "swallowing_gate", 0.0)) if self.viscera is not None else 0.0
             circ_orn = float(getattr(self.viscera, "circadian_orn_gain", 1.0)) if self.viscera is not None else 1.0
+            jh_or47b_g = float(getattr(self.viscera, "jh_or47b_gain", 1.0)) if self.viscera is not None else 1.0
 
             # Closed-loop 3D labellar & tarsal physical contact gating (open_loop default preserves 100% v1.2 behavior!)
             lab_mode = getattr(self.body_port, "labellum_contact_mode", "open_loop")
@@ -1027,8 +1228,10 @@ class FlyNet:
                 osmolality_mOsm=osm_v,
                 swallowing_gate=swallow_g,
                 circadian_orn_gain=circ_orn,
+                jh_or47b_gain=jh_or47b_g,
                 sensory_gate=sens_gate,
                 wind_vec=s.wind_vec,
+                ant_angles_rad=ant_angles,
                 leg_contact_gates=leg_gates,
                 custom_currents_pA=s.custom_currents_pA,
             )
@@ -1041,7 +1244,10 @@ class FlyNet:
             cva_drv = max(float(s.cva_pheromone), odor_cva_in, min(1.5, da1_norm))
 
             w_fwd, w_lat = _wind_to_head_frame(s.wind_vec, last_pose)
-            light_lvl = float(np.mean(self.ocelli_port.last_lum_lcr)) if s.vision is not None or s.ocelli is not None else 0.35
+            has_vis_lum = s.vision is not None or s.ocelli is not None
+            light_lvl = float(np.mean(self.ocelli_port.last_lum_lcr)) if has_vis_lum else 0.35
+            vis_wake_in = float(max(0.0, min(1.0, (light_lvl - 0.35) / 0.65))) if has_vis_lum else 0.0
+            speed_mm_s = math.hypot(self._last_v_fwd, self._last_v_lat) * (12.5 if is_mujoco else 12.0)
             spikes = self._step_core_1ms(
                 is_sleeping=False,
                 arousal_shock=arousal_shock,
@@ -1050,23 +1256,30 @@ class FlyNet:
                 water_input=float(s.water),
                 caloric_density=s.caloric_density,
                 amino_acid_input=float(s.amino_acid),
+                protein_ingest=float(s.protein_ingest),
                 salt_mM_input=float(s.salt_mM),
                 bitter_input=float(s.bitter),
                 food_hardness=eff_food_hard,
                 male_pheromone=float(s.male_pheromone_7_t),
                 female_pheromone=float(s.female_pheromone_7_11_hd),
                 cva_pheromone=cva_drv,
+                crowding_drive=float(s.crowding_drive),
+                song_ipi_drive=song_ipi_drv,
                 muscle_power_uW=float(last_pose.get("muscle_power_uW", 0.0)),
                 flight_power_uW=float(last_pose["flight_power_uW"]) if "flight_power_uW" in last_pose else None,
                 leg_power_uW=float(last_pose["leg_power_uW"]) if "leg_power_uW" in last_pose else None,
                 ambient_temp_c=eff_temp_c,
                 humidity_rel=float(s.humidity_rel),
                 light_level=light_lvl,
+                visual_wake_drive=vis_wake_in,
                 v_fwd=self._last_v_fwd,
                 v_lat=self._last_v_lat,
+                locomotor_speed_mm_s=speed_mm_s,
                 visual_contrast=vis_contrast,
                 sky_pol_degree=pol_deg,
                 sky_pol_angle_rad=pol_ang,
+                sky_grad_degree=sky_grad_deg,
+                sky_grad_angle_rad=sky_grad_ang,
                 wind_fwd=w_fwd,
                 wind_lat=w_lat,
                 step_pharmacology=False,
@@ -1237,6 +1450,16 @@ class FlyNet:
             pfna_wind_hd = 0.0
         soc_mode = self.peptides.social_mode if self.peptides is not None else "idle"
         opto_heat = float(self.opto.optical_heating_delta_c)
+        er5_hz = float(self.glia.er5_slow_wave_hz) if self.glia is not None else 0.0
+        er5_pwr = float(self.glia.er5_slow_wave_power) if self.glia is not None else 0.0
+        cib_hz = float(self.viscera.cibarial_pump_hz) if self.viscera is not None else 0.0
+        nem_lvl = float(self.viscera.nemuri_level) if self.viscera is not None else 0.0
+        jh_val = float(self.viscera.jh_hormone) if self.viscera is not None else 0.5
+        e20_val = float(self.viscera.ecdysone_20e) if self.viscera is not None else 0.12
+        hsp70_val = float(self.viscera.hsp70_level) if self.viscera is not None else 0.0
+        coma_val = float(self.viscera.chill_coma_paralysis) if self.viscera is not None else 0.0
+        fem_rec = float(self.peptides.female_receptivity_state) if self.peptides is not None else 0.0
+        ovi_drv = float(self.peptides.oviposition_drive) if self.peptides is not None else 0.0
 
         return NeuralTelemetry(
             sim_time_ms=float(self.engine.sim_time_ms),
@@ -1267,6 +1490,18 @@ class FlyNet:
             pfna_wind_heading_rad=float(pfna_wind_hd),
             social_mode=str(soc_mode),
             optical_heating_delta_c=opto_heat,
+            sex=str(self.config.sex),
+            individual_seed=self.engine.individual_seed,
+            er5_slow_wave_hz=er5_hz,
+            er5_slow_wave_power=er5_pwr,
+            cibarial_pump_hz=cib_hz,
+            nemuri_level=nem_lvl,
+            jh_hormone=jh_val,
+            ecdysone_20e=e20_val,
+            hsp70_level=hsp70_val,
+            chill_coma_paralysis=coma_val,
+            female_receptivity_state=fem_rec,
+            oviposition_drive=ovi_drv,
         )
 
     def reset(
@@ -1290,6 +1525,8 @@ class FlyNet:
             self.viscera.reset_state()
         if self.peptides is not None:
             self.peptides.reset_state()
+        if self.spatial_neuromod is not None:
+            self.spatial_neuromod.reset_state()
         if self.hh_solver is not None:
             self.hh_solver.reset_state()
         self.vision_port.reset()
@@ -1309,8 +1546,9 @@ class FlyNet:
         eng_sd = self.engine.state_dict()
         arrays: dict[str, np.ndarray] = {
             "meta__schema_version": np.array([2], dtype=np.int32),
-            "meta__flynet_version": np.array(["1.3.0"]),
+            "meta__flynet_version": np.array(["1.4.0"]),
             "meta__preset": np.array([str(eng_sd["preset"])]),
+            "meta__sex": np.array([str(self.config.sex)]),
             "meta__num_neurons": np.array([int(eng_sd["num_neurons"])], dtype=np.int64),
             "meta__sim_time_ms": np.array([float(eng_sd["sim_time_ms"])], dtype=np.float64),
             "meta__body_temp_c": np.array([float(eng_sd.get("body_temp_c", 23.0))], dtype=np.float64),
@@ -1322,6 +1560,7 @@ class FlyNet:
             "eng_rng__state": eng_sd["rng_state"].detach().cpu().numpy(),
             "eng_w_tri_km_vals": eng_sd["w_tri_km_vals"].detach().cpu().numpy(),
         }
+        arrays.update(individuality_state_dict_numpy(self.engine.individual_seed, self.engine.individuality_config))
         if self._last_body_pose:
             arrays.update(_pack_body_pose(self._last_body_pose))
 
@@ -1374,9 +1613,9 @@ class FlyNet:
         if self.viscera is not None:
             v_sd = self.viscera.state_dict()
             arrays["visc_m__num_neurons"] = np.array([int(v_sd["num_neurons"])], dtype=np.int64)
-            arrays["visc_t__state_vec"] = v_sd["state_vec"].detach().cpu().numpy()
-            if "cached_neural_batch" in v_sd:
-                arrays["visc_t__cached_neural_batch"] = v_sd["cached_neural_batch"].detach().cpu().numpy()
+            for k, t_val in v_sd.items():
+                if isinstance(t_val, torch.Tensor):
+                    arrays[f"visc_t__{k}"] = t_val.detach().cpu().numpy()
 
         if self.peptides is not None:
             p_sd = self.peptides.state_dict()
@@ -1401,6 +1640,10 @@ class FlyNet:
             for k, t_val in hh_sd["tensors"].items():
                 arrays[f"hh_t__{k}"] = t_val.detach().cpu().numpy()
 
+        if self.spatial_neuromod is not None:
+            for k, arr in self.spatial_neuromod.state_dict_numpy().items():
+                arrays[f"snm__{k}"] = np.asarray(arr)
+
         for k, arr in self.pharmacology.state_dict_numpy().items():
             arrays[f"pharm__{k}"] = np.asarray(arr)
 
@@ -1423,6 +1666,82 @@ class FlyNet:
                 np.savez(fh, **arrays)
         return target
 
+    def _refresh_individualized_derived_caches(self) -> None:
+        """Refresh derived leak/weight caches on engine, glia & peptides after cross-seed structural sync."""
+        eng = self.engine
+        dev = eng.device
+        t = eng.tables_np
+        n = int(eng.num_neurons)
+
+        # 1. Refresh Walk-OFF -> DN lateral inhibition weights & target dendritic leak on engine
+        if hasattr(eng, "_dn_lat_tgt_global") and eng._dn_lat_tgt_global.numel() > 0:
+            wo_parts = [
+                eng.resolve_indices(q)
+                for q in ("DN_Foxglove", "DN_Bluebell", "GNG458", "DNg60", "DNge046", "DNg108", "GNG013")
+            ]
+            wo_nonempty = [arr for arr in wo_parts if len(arr) > 0]
+            dn_np = np.asarray(t.get("idx_DN", np.zeros(0, dtype=np.int64)), dtype=np.int64)
+            if wo_nonempty and len(dn_np) > 0:
+                wo_mask = np.zeros(n, dtype=bool)
+                wo_mask[np.unique(np.concatenate(wo_nonempty))] = True
+                indptr = np.asarray(t["w_tri_indptr"], dtype=np.int64)
+                indices = np.asarray(t["w_tri_indices"], dtype=np.int64)
+                data = np.asarray(t["w_tri_data"], dtype=np.float32)
+                pre_l: list[np.ndarray] = []
+                post_l: list[np.ndarray] = []
+                w_l: list[np.ndarray] = []
+                for blk in (1, 2):
+                    off = blk * n
+                    for post_i in dn_np:
+                        if wo_mask[post_i]:
+                            continue
+                        s = int(indptr[off + post_i])
+                        e = int(indptr[off + post_i + 1])
+                        if e <= s:
+                            continue
+                        row_pre = indices[s:e] % n
+                        hit = wo_mask[row_pre]
+                        if np.any(hit):
+                            pre_l.append(row_pre[hit].astype(np.int64))
+                            post_l.append(np.full(int(np.sum(hit)), int(post_i), dtype=np.int64))
+                            w_l.append(data[s:e][hit].astype(np.float32))
+                if pre_l:
+                    all_pre = np.concatenate(pre_l)
+                    all_post = np.concatenate(post_l)
+                    all_w = np.concatenate(w_l)
+                    uniq_post, post_loc = np.unique(all_post, return_inverse=True)
+                    eng._dn_lat_pre = torch.from_numpy(all_pre).to(device=dev, dtype=torch.long)
+                    eng._dn_lat_post_loc = torch.from_numpy(post_loc.astype(np.int64)).to(device=dev, dtype=torch.long)
+                    eng._dn_lat_tgt_global = torch.from_numpy(uniq_post.astype(np.int64)).to(device=dev, dtype=torch.long)
+                    eng._dn_lat_w = torch.from_numpy(all_w).to(device=dev, dtype=torch.float32)
+                    eng._dn_lat_gld_tgt = eng.g_ld.squeeze(1).index_select(0, eng._dn_lat_tgt_global).clone()
+
+        # 2. Refresh GliaMetabolismSleepEngine derived conductance caches
+        if self.glia is not None:
+            g = self.glia
+            gp = g.params
+            g._g_katp_max.copy_(g._g_ls * float(gp["katp_g_rel_max"]))
+            g._g_k_leak.copy_(g._g_ls * float(gp["k_leak_fraction"]))
+            if g.sleep_circuit_indices.numel() > 0:
+                g_tot_slp = g._g_tot.index_select(0, g.sleep_circuit_indices)
+                g._sleep_g_sandman_max.copy_(g_tot_slp * float(gp["sandman_g_rel_max"]) * g._slp_is_dfb_mask)
+                g._sleep_i_pacemaker.copy_(g_tot_slp * float(gp["dfb_pacemaker_mV"]) * g._slp_is_dfb_mask)
+            if g.er5_indices.numel() > 0:
+                g._er5_g_tot.copy_(g._g_tot.index_select(0, g.er5_indices))
+            if g.arousal_dn_indices.numel() > 0:
+                g._dn_g_damp_max.copy_(g._g_ls.index_select(0, g.arousal_dn_indices) * float(gp["arousal_damp_g_rel"]))
+
+        # 3. Refresh NeuropeptideGPCRMatrix target passive conductance scales
+        if self.peptides is not None and self.peptides._tgt_unique_idx.numel() > 0:
+            pep = self.peptides
+            g_ld_tgt = eng.g_ld.squeeze(1).index_select(0, pep._tgt_unique_idx)
+            g_ls_tgt = eng.g_ls.squeeze(1).index_select(0, pep._tgt_unique_idx)
+            c_s_tgt = (eng.dt_ms / torch.clamp(eng.inv_cs.squeeze(1), min=1e-9)).index_select(0, pep._tgt_unique_idx)
+            pep._scale_dg_exc_nS.copy_(g_ld_tgt * float(1.0 - eng.q_ach))
+            pep._scale_dg_inh_nS.copy_(g_ld_tgt * float(1.0 - eng.q_gaba))
+            pep._scale_g_girk_nS.copy_(g_ls_tgt)
+            pep._tgt_inv_cs_dt.copy_(pep.dt_ms / torch.clamp(c_s_tgt, min=1e-6))
+
     def load(self, path: str | Path) -> None:
         """Restore complete whole-organism state from `.npz` with exact `0.0` drift (supports v2 & legacy v1)."""
         target = Path(path)
@@ -1436,12 +1755,37 @@ class FlyNet:
                     f"Checkpoint preset {saved_preset!r} does not match active FlyNet preset {self.preset!r}"
                 )
 
+            saved_sex = str(z["meta__sex"][0]).strip().lower() if "meta__sex" in files else "male"
+            if saved_sex != self.config.sex:
+                raise ValueError(
+                    f"Checkpoint sex {saved_sex!r} does not match active FlyNet sex {self.config.sex!r}"
+                )
+
             def _get_meta(v2_key: str, v1_key: str, default: Any = None) -> Any:
                 if v2_key in files:
                     return z[v2_key][0]
                 if v1_key in files:
                     return z[v1_key][0]
                 return default
+
+            # 0. Developmental Individuality structural regeneration (must run BEFORE dynamic state restore)
+            saved_ind_seed, saved_ind_cfg = parse_individuality_state_dict_numpy(z)
+            if (saved_ind_seed != self.engine.individual_seed) or (
+                saved_ind_seed is not None and saved_ind_cfg != self.engine.individuality_config
+            ):
+                clean_tables, _ = load_preset_tables(self.preset, data_dir=self.config.data_dir)
+                rep = apply_developmental_variability(
+                    self,
+                    saved_ind_seed,
+                    saved_ind_cfg,
+                    baseline_tables=clean_tables,
+                )
+                self.engine.individual_seed = saved_ind_seed
+                self.engine.individuality_config = saved_ind_cfg
+                self.engine.individuality_report = rep
+                self.config.individual_seed = saved_ind_seed
+                self.config.individuality_config = saved_ind_cfg
+                self._refresh_individualized_derived_caches()
 
             # 1. Core MaleCNSEngine (force=True temperature + exact staged eng_ext__* + homeo_step_mod)
             eng_tensors: dict[str, torch.Tensor] = {}
@@ -1534,10 +1878,10 @@ class FlyNet:
             if self.viscera is not None and visc_num_k in files:
                 visc_sd: dict[str, Any] = {
                     "num_neurons": int(_get_meta("visc_m__num_neurons", "visc_meta__num_neurons")),
-                    "state_vec": torch.from_numpy(z["visc_t__state_vec"]),
                 }
-                if "visc_t__cached_neural_batch" in files:
-                    visc_sd["cached_neural_batch"] = torch.from_numpy(z["visc_t__cached_neural_batch"])
+                for key in z.files:
+                    if key.startswith("visc_t__"):
+                        visc_sd[key[len("visc_t__") :]] = torch.from_numpy(z[key])
                 self.viscera.load_state_dict(visc_sd)
 
             # 7. 32-Neuropeptide GPCR Matrix & Unified Social State (direct restore, zero early recompute on v2!)
@@ -1555,6 +1899,14 @@ class FlyNet:
                     if key.startswith("pep_t__"):
                         pep_sd[key[len("pep_t__") :]] = torch.from_numpy(z[key])
                 self.peptides.load_state_dict(pep_sd)
+
+            # 7b. Optional 3D Spatial Neuromodulator Diffusion Grid
+            snm_d = _extract_prefixed_numpy(z, "snm__")
+            if self.spatial_neuromod is not None:
+                if snm_d:
+                    self.spatial_neuromod.load_state_dict_numpy(snm_d)
+                else:
+                    self.spatial_neuromod.reset_state()
 
             # 8. Virtual Pharmacology Manager + sync to engine
             pharm_d = _extract_prefixed_numpy(z, "pharm__")

@@ -239,12 +239,93 @@ fly.load("trained_agent.npz")
 
 ---
 
-## 8. Performance & Debugging Tips
+## 8. Native 3D Ethology Worlds, Dimorphism, Individuality, 3D Spatial Neuromodulation & Physiology (`v1.4.0`)
+
+`FlyNet v1.4.0` ships built-in closed-loop 3D worlds and physiological controls so you can run multi-sensory navigation, social dyads, population heterogeneity, and wet-lab endocrine/immune experiments with zero external graphics dependencies.
+
+### Closed-Loop 3D Ethology Arena (`FlyArena3D`)
+Combine 4-channel RGB+UV panoramic rendering, 3-ocelli dorsal sky cones, turbulent odor plumes, thermal zones, and looming predators in a single step call (`arena.step_fly(...)`):
+
+```python
+from flynet import FlyNet, Arena3DConfig, FlyArena3D
+from flynet.worlds import FoodPatch, ThermalZone, VisualLandmark
+
+fly = FlyNet(preset="lite_6k", body="dn_direct", vision_arena="panoramic_240")
+arena = FlyArena3D(
+    Arena3DConfig(radius_mm=40.0, wind_vec_mps=(0.15, 0.0, 0.0), dt_ms=5.0),
+    landmarks=[VisualLandmark(kind="vertical_bar", pos_mm=(18.0, 0.0, 0.0), radius_mm=3.0)],
+    food_patches=[FoodPatch(pos_mm=(15.0, 5.0, 0.0), odor={"apple_cider_vinegar": 0.9}, sucrose=0.8)],
+    thermal_zones=[ThermalZone(pos_mm=(-12.0, -8.0, 0.0), radius_mm=10.0, delta_temp_c=14.0)],
+)
+
+pose = None
+for _ in range(40):
+    pose, res, info = arena.step_fly(fly, pose, step_ms=5)
+```
+
+### Two-Fly Social Dyads (`TwoFlyDyad`) & Complete Sexual Dimorphism (`sex="female"`)
+Instantiate male and/or female flies and couple them inside a shared `FlyArena3D` with 3D body+wing silhouettes, `1/r³` stereo wing song bioacoustics, downwind `cVA`, and contact `7,11-HD`/`7-T` pheromones:
+
+```python
+from flynet import FlyNet, DyadConfig, FlyArena3D, TwoFlyDyad
+
+male = FlyNet(preset="lite_6k", body="dn_direct", sex="male", individual_seed=11)
+female = FlyNet(preset="lite_6k", body="dn_direct", sex="female", individual_seed=29)
+dyad = TwoFlyDyad(male, female, arena=FlyArena3D(), config=DyadConfig(init_distance_mm=3.0))
+
+step = dyad.step(step_ms=5)
+print(
+    f"dist={step.distance_mm:.2f} mm  song={step.acoustic_db_at_b:.1f} dB  "
+    f"receptivity={step.female_receptivity:.3f}  copulated={step.copulation_accepted}"
+)
+```
+
+See [`examples/06_two_fly_courtship_dyad.py`](../examples/06_two_fly_courtship_dyad.py) for a complete runnable comparison of Male–Female courtship vs Male–Male aggression dyads.
+
+### Developmental Individuality (`individual_seed`) & 3D Spatial Neuromodulation (`enable_spatial_neuromod=True`)
+Create cohorts of distinct biological individuals (with stochastic `KC` calyx wiring, persistent turn handedness, and `DCN` visual scatter) and/or enable the `3,424`-voxel packed Brain+VNC anisotropic diffusion-uptake grid:
+
+```python
+from flynet import FlyNet, IndividualityConfig
+
+fly = FlyNet(
+    preset="lite_6k",
+    body="dn_direct",
+    sex="female",
+    individual_seed=101,
+    individuality_config=IndividualityConfig(synaptic_weight_cv=0.15, steering_lr_asym_std=0.09),
+    enable_spatial_neuromod=True,
+)
+res = fly.step(odor={"apple_cider_vinegar": 0.8}, sugar=0.9)
+da_mb = fly.spatial_neuromod.region_mean_uM("MB_L", "DA")
+print(f"seed={res.telemetry.individual_seed}  MB_L [DA]={da_mb:.4f} uM")
+fly.save("individual_101.npz")  # 108 B ind__* metadata restores exact structural wiring on cross-seed load()
+```
+
+### Physiological & Endocrine Interventions
+Drive innate immunity (`Toll`/`IMD` + `Nemuri` sickness sleep), female post-mating `SP → SPR → SAG → DNp13` switching, and adult `Corpora Allata` `JH` aging/social experience directly through the `FlyNet` SDK:
+
+```python
+# 1. Innate immunity & Nemuri sickness sleep ("gram_pos" -> Toll/Dif, "gram_neg" -> IMD/Relish)
+fly.immune_challenge(pathogen_load=0.8, kind="gram_pos")
+
+# 2. Adult post-eclosion age & social housing experience -> Juvenile Hormone (JH) & Or47b gain
+fly.set_adult_age_days(7.0, social_experience=0.8)
+
+# 3. Seminal Sex Peptide delivery (valid when sex="female" -> post-mating rejection & oviposition)
+sp_info = fly.deliver_sex_peptide(dose=1.0)
+print(f"SP={sp_info['sex_peptide_level']:.2f}  SAG={sp_info['sag_activity']:.2f}")
+```
+
+---
+
+## 9. Performance & Debugging Tips
 
 - **Start small, scale up**: Prototype your adapter logic with `preset="lite_6k", body="dn_direct"` (instant startup, fast CPU stepping), then switch to `preset="fast_75k"` or `preset="full_malecns"` and `body="mujoco_treadmill"` on GPU without changing a single line of adapter code.
 - **Match `step_ms` to your frame rate**: `step_ms=5` runs at `200 Hz` control cadence (`5 × 1 ms` biological substeps); `step_ms=10` (`100 Hz`) or `step_ms=16` (`~60 Hz`) aligns naturally with standard 60 FPS game loops while maintaining `1 ms` internal spiking accuracy.
-- **Monitor neural health with `res.telemetry`**:
+- **Monitor neural & physiological health with `res.telemetry`**:
   - `kc_active_fraction` should sit around `0.03–0.15` during active sensory input (sparse coding).
   - `pam_reward_da` and `ppl1_aversive_da` confirm your natural reinforcement signals are actually reaching the Mushroom Body.
   - `orb2_ltm_mean` rising after `fly.rest(...)` confirms long-term memory consolidation took place.
-  - `cx_bump_strength` and `cx_heading_rad` confirm the `EPG` heading compass is tracking visual/wind orientation.
+  - `cx_bump_strength` and `cx_heading_rad` confirm the `EPG` heading compass is tracking visual/polarization/wind/skylight orientation.
+  - `er5_slow_wave_hz`, `cibarial_pump_hz`, `nemuri_level`, `jh_hormone`, `hsp70_level`, `chill_coma_paralysis`, `female_receptivity_state`, and `oviposition_drive` expose live `v1.4.0` whole-organism states.

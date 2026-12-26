@@ -27,6 +27,13 @@ def _apply_win32_torchscript_nvfuser_guard() -> None:
 _apply_win32_torchscript_nvfuser_guard()
 
 from .api import PRESET_CATALOG, FlyNet, list_presets
+from .core import (
+    IndividualityConfig,
+    IndividualityReport,
+    SpatialNeuromodConfig,
+    SpatialNeuromodulatorGrid,
+    apply_developmental_variability,
+)
 from .gym_wrapper import FlyGymAdapter
 from .inputs import (
     BIOLOGICAL_ODOR_PROFILES,
@@ -47,22 +54,38 @@ from .types import (
     NeuralTelemetry,
     PresetName,
     SensoryInput,
+    SexType,
     VisionArenaMode,
 )
+from .worlds import (
+    Arena3DConfig,
+    DyadConfig,
+    DyadStepResult,
+    FlyArena3D,
+    FlyPose3D,
+    TwoFlyDyad,
+)
 
-__version__ = "1.3.0"
+__version__ = "1.4.0"
 
 __all__ = [
     "__version__",
+    "Arena3DConfig",
     "BIOLOGICAL_ODOR_PROFILES",
     "BodyMode",
     "CANONICAL_51_GLOMERULI",
     "DRUG_LIBRARY",
     "DRUG_NAMES",
+    "DyadConfig",
+    "DyadStepResult",
+    "FlyArena3D",
     "FlyConfig",
     "FlyGymAdapter",
     "FlyNet",
+    "FlyPose3D",
     "FlyStepResult",
+    "IndividualityConfig",
+    "IndividualityReport",
     "MotorOutput",
     "NeuralTelemetry",
     "OPSIN_LIBRARY",
@@ -72,7 +95,12 @@ __all__ = [
     "PharmacologyManager",
     "PresetName",
     "SensoryInput",
+    "SexType",
+    "SpatialNeuromodConfig",
+    "SpatialNeuromodulatorGrid",
+    "TwoFlyDyad",
     "VirtualOptogeneticsRig",
     "VisionArenaMode",
+    "apply_developmental_variability",
     "list_presets",
 ]

@@ -529,6 +529,7 @@ class NeuropeptideGPCRMatrix:
         dt_ms: float = 1.0,
         update_interval_ms: int = 5,
         *,
+        sex: str = "male",
         params: dict[str, float] | None = None,
         use_banc_homology: bool = True,
         use_frudsx_annotations: bool = True,
@@ -537,7 +538,10 @@ class NeuropeptideGPCRMatrix:
             raise ValueError(f"dt_ms must be positive, got {dt_ms}")
         if int(update_interval_ms) < 1:
             raise ValueError(f"update_interval_ms must be >= 1, got {update_interval_ms}")
+        if sex not in ("male", "female"):
+            raise ValueError(f"sex must be 'male' or 'female', got {sex!r}")
 
+        self.sex: str = str(sex)
         self.engine = engine
         self.device = engine.device
         self.num_neurons = int(engine.num_neurons)
@@ -639,6 +643,15 @@ class NeuropeptideGPCRMatrix:
         idx_dn_wing = np.unique(np.concatenate([_grp("DN_wing_L"), _grp("DN_wing_R")]))
         idx_gf_ttm = np.unique(np.concatenate([_grp("DNp01_GF"), _grp("TTMn"), _grp("PSI")]))
         idx_mn_per = _grp("MN_PER")
+        idx_mn_cib = np.unique(
+            np.concatenate(
+                [
+                    t["idx_MN_CIB"].astype(np.int64) if "idx_MN_CIB" in t and len(t["idx_MN_CIB"]) > 0 else np.zeros(0, dtype=np.int64),
+                    np.array([i for i, ct in enumerate(cts) if ct.startswith(("MN11", "MN12"))], dtype=np.int64),
+                ]
+            )
+        )
+        idx_fdg = np.array([i for i, ct in enumerate(cts) if ct == "GNG588" or fws[i] == "GNG588"], dtype=np.int64)
         idx_mn_6leg = _grp("MN_6leg")
 
         mn_leg = t["mn_leg_id"]
@@ -823,6 +836,61 @@ class NeuropeptideGPCRMatrix:
         self._dnp09_idx_t = torch.from_numpy(idx_dnp09).to(device=self.device, dtype=torch.long)
         self._tk_src_idx_t = torch.from_numpy(self.src_indices["Tk"]).to(device=self.device, dtype=torch.long)
 
+        # Female-mode fru/dsx sexually dimorphic & homologous circuit subsets (untouched in male mode)
+        idx_pc1x = np.array([i for i, ct in enumerate(cts) if ct.startswith("pC1x")], dtype=np.int64)
+        idx_pc1d = np.array([i for i, ct in enumerate(cts) if ct == "pC1_13a"], dtype=np.int64)
+        idx_pc1_dimorphic = np.unique(np.concatenate([idx_pc1x, idx_pc1d])).astype(np.int64)
+        idx_aipg_shared = np.array(
+            [i for i, ct in enumerate(cts) if ct.startswith("aIPg") and not ct.startswith("aIPg_m")],
+            dtype=np.int64,
+        )
+        idx_aipg_male = np.array([i for i, ct in enumerate(cts) if ct.startswith("aIPg_m")], dtype=np.int64)
+        idx_ovidn = np.array([i for i, ct in enumerate(cts) if ct == "DNpe034"], dtype=np.int64)
+        idx_oviin = np.array(
+            [i for i in range(n) if cts[i] == "oviIN" or fws[i] == "oviIN"],
+            dtype=np.int64,
+        )
+        idx_dnp13 = np.array([i for i, ct in enumerate(cts) if ct == "DNp13"], dtype=np.int64)
+        idx_pc2l = np.array(
+            [i for i in range(n) if cts[i] == "AVLP567" or "pc2l" in syns[i].lower()],
+            dtype=np.int64,
+        )
+        idx_vpoen = np.array([i for i, ct in enumerate(cts) if ct == "vpoEN"], dtype=np.int64)
+        if len(idx_vpoen) == 0:
+            idx_vpoen = idx_pc2l
+        idx_aspg = np.array(
+            [
+                i
+                for i in range(n)
+                if cts[i] in ("AVLP700m", "AVLP727m", "AVLP704m", "AVLP750m", "aSP-g3Am")
+                or "asp-g" in syns[i].lower()
+            ],
+            dtype=np.int64,
+        )
+        if len(idx_aspg) == 0:
+            idx_aspg = idx_pc1x
+        idx_mnad = np.array([i for i, ct in enumerate(cts) if ct.startswith("MNad")], dtype=np.int64)
+        idx_in08_dpr1 = np.array([i for i, ct in enumerate(cts) if ct == "IN08B001"], dtype=np.int64)
+        idx_male_song = np.unique(
+            np.concatenate([idx_court_song, idx_in08_dpr1, idx_aipg_male])
+        ).astype(np.int64)
+
+        self._pc1x_idx_t = torch.from_numpy(idx_pc1x).to(device=self.device, dtype=torch.long)
+        self._pc1d_idx_t = torch.from_numpy(idx_pc1d).to(device=self.device, dtype=torch.long)
+        self._pc1_dimorphic_idx_t = torch.from_numpy(idx_pc1_dimorphic).to(device=self.device, dtype=torch.long)
+        self._aipg_shared_idx_t = torch.from_numpy(idx_aipg_shared).to(device=self.device, dtype=torch.long)
+        self._aipg_male_idx_t = torch.from_numpy(idx_aipg_male).to(device=self.device, dtype=torch.long)
+        self._ovidn_idx_t = torch.from_numpy(idx_ovidn).to(device=self.device, dtype=torch.long)
+        self._oviin_idx_t = torch.from_numpy(idx_oviin).to(device=self.device, dtype=torch.long)
+        self._dnp13_idx_t = torch.from_numpy(idx_dnp13).to(device=self.device, dtype=torch.long)
+        self._pc2l_idx_t = torch.from_numpy(idx_pc2l).to(device=self.device, dtype=torch.long)
+        self._vpoen_idx_t = torch.from_numpy(idx_vpoen).to(device=self.device, dtype=torch.long)
+        self._aspg_idx_t = torch.from_numpy(idx_aspg).to(device=self.device, dtype=torch.long)
+        self._mnad_idx_t = torch.from_numpy(idx_mnad).to(device=self.device, dtype=torch.long)
+        self._male_song_idx_t = torch.from_numpy(idx_male_song).to(device=self.device, dtype=torch.long)
+        self._fem_dn_halt_idx_t = torch.from_numpy(idx_dn_halt).to(device=self.device, dtype=torch.long)
+        self._fem_dn_fwd_idx_t = torch.from_numpy(idx_dn_fwd).to(device=self.device, dtype=torch.long)
+
         target_recipes: dict[str, list[tuple[np.ndarray, float]]] = {
             "sNPF": [
                 (idx_orn_snpf, +0.90),     # Presynaptic ORN hunger sensitization (sparing aversive DA2/V!)
@@ -985,6 +1053,8 @@ class NeuropeptideGPCRMatrix:
             ],
             "CAP2b_PK": [
                 (idx_mn_per, -0.95),       # SEZ Hugin suppresses feeding!
+                (idx_mn_cib, -0.95),       # Suppresses cibarial MN11/MN12 pumping!
+                (idx_fdg, -0.80),          # Inhibits Fdg feeding command!
                 (idx_grn_sweet, -0.85),    # Suppresses gustatory intake
                 (idx_sez, -0.65),          # Gates SEZ feeding premotor zone
                 (idx_dn_fwd, +0.90),       # Promotes escape/foraging locomotion!
@@ -1221,6 +1291,61 @@ class NeuropeptideGPCRMatrix:
         self._soc_cg_eng: Any = None
         self._soc_cg_disabled: bool = dev.type != "cuda"
 
+        # Female-mode fru/dsx dimorphic state & batched conductance staging (zero overhead in male mode)
+        # [0: female_receptivity_state, 1: female_aggression_state, 2: vpo_open_drive,
+        #  3: rejection_drive, 4: ovi_in_activity, 5: oviposition_drive,
+        #  6: headbutt_shove_drive, 7: song_35_ema, 8: aSPg_cva_ema]
+        self._female_state: np.ndarray = np.zeros(9, dtype=np.float64)
+        def _pack_fem_unique(
+            groups: tuple[torch.Tensor, ...],
+        ) -> tuple[torch.Tensor, torch.Tensor, int]:
+            n_slots = len(groups)
+            neuron_slots: dict[int, list[int]] = {}
+            for slot_i, g_t in enumerate(groups):
+                if g_t.numel() > 0:
+                    for nid in g_t.detach().cpu().tolist():
+                        neuron_slots.setdefault(int(nid), []).append(slot_i)
+            if not neuron_slots:
+                empty = torch.zeros(0, dtype=torch.long, device=dev)
+                return empty, empty, 1
+            uniq_ids = sorted(neuron_slots.keys())
+            max_k = max(len(neuron_slots[nid]) for nid in uniq_ids)
+            slot_table: list[int] = []
+            for nid in uniq_ids:
+                s_list = neuron_slots[nid]
+                slot_table.extend(s_list)
+                if len(s_list) < max_k:
+                    slot_table.extend([n_slots] * (max_k - len(s_list)))
+            return (
+                torch.tensor(uniq_ids, dtype=torch.long, device=dev),
+                torch.tensor(slot_table, dtype=torch.long, device=dev),
+                max_k,
+            )
+
+        self._fem_exc_idx, self._fem_exc_slot, self._fem_exc_k = _pack_fem_unique((
+            self._aspg_idx_t,        # 0: 1.45 * aSPg_cva_ema
+            self._pc1x_idx_t,        # 1: 1.85 * female_receptivity_state
+            self._vpoen_idx_t,       # 2: 1.60 * song_35_ema
+            self._fem_dn_halt_idx_t, # 3: 0.95 * (0.40 * R_pC1a + 0.60 * vpo_open_drive)
+            self._dnp13_idx_t,       # 4: 2.60 * rejection_drive
+            self._pc2l_idx_t,        # 5: 1.10 * song_35_ema
+            self._mnad_idx_t,        # 6: 1.20 * rejection_drive + 1.40 * oviposition_drive
+            self._aipg_shared_idx_t, # 7: 1.65 * headbutt_shove_drive + 0.85 * e_comp
+            self._pc1d_idx_t,        # 8: 1.40 * (e_comp + 0.40 * female_aggression_state)
+            self._ovidn_idx_t,       # 9: 2.80 * oviposition_drive
+            self._oviin_idx_t,       # 10: 1.90 * ovi_in_activity
+            self._fem_dn_fwd_idx_t,  # 11: 0.55 * rejection_drive + 0.55 * headbutt_shove_drive
+        ))
+        self._fem_inh_idx, self._fem_inh_slot, self._fem_inh_k = _pack_fem_unique((
+            self._male_song_idx_t,   # 0: 3.50 nS tonic silencing of pIP10/dPR1/vPR6/TN1/aIPg_m*
+            self._fem_dn_fwd_idx_t,  # 1: 1.45 * (0.40 * R_pC1a + 0.60 * vpo_open_drive) walking brake
+            self._ovidn_idx_t,       # 2: 2.20 * ovi_in_activity GABAergic oviIN -| oviDN veto
+        ))
+        self._fem_g_exc_cpu = torch.zeros(13, dtype=torch.float32)
+        self._fem_g_inh_cpu = torch.zeros(4, dtype=torch.float32)
+        self._fem_g_exc_dev = torch.zeros(13, dtype=torch.float32, device=dev)
+        self._fem_g_inh_dev = torch.zeros(4, dtype=torch.float32, device=dev)
+
         # Scratch & compact target GPCR buffers
         self._src_hill_buf = torch.zeros(m_src, dtype=torch.float32, device=dev)
         self._raw_exc_buf = torch.zeros(m_tgt, dtype=torch.float32, device=dev)
@@ -1304,8 +1429,68 @@ class NeuropeptideGPCRMatrix:
         return float(self._agg_lunge_t.item())
 
     @property
+    def female_receptivity_state(self) -> float:
+        """Persistent virgin `pC1a` (`pC1x_a-d`) sexual receptivity state in `[0, 1]` (`0.0` in male mode)."""
+        return float(self._female_state[0])
+
+    @property
+    def female_aggression_state(self) -> float:
+        """Persistent female-female `pC1d/e <-> aIPg` aggression state (`tau = 90 s`) in `[0, 1]`."""
+        return float(self._female_state[1])
+
+    @property
+    def vpo_open_drive(self) -> float:
+        """Female `vpoDN` vaginal-plate opening & copulation acceptance drive in `[0, 1]`."""
+        return float(self._female_state[2])
+
+    @property
+    def rejection_drive(self) -> float:
+        """Post-mating `pC2l -> DNp13` (`pMN1`) ovipositor-extrusion rejection drive in `[0, 1]`."""
+        return float(self._female_state[3])
+
+    @property
+    def ovi_in_activity(self) -> float:
+        """GABAergic `oviIN` inhibitory gate onto `oviDN` (`DNpe034`) in `[0, 1]`."""
+        return float(self._female_state[4])
+
+    @property
+    def oviposition_drive(self) -> float:
+        """Mated-female `oviDN` (`DNpe034`) egg-laying motor drive in `[0, 1]`."""
+        return float(self._female_state[5])
+
+    @property
+    def headbutt_shove_drive(self) -> float:
+        """Female-female `pC1d/e <-> aIPg` head-butting / shoving drive in `[0, 1]`."""
+        return float(self._female_state[6])
+
+    @property
+    def song_35_ema(self) -> float:
+        """Smoothed `35 ms` IPI male courtship pulse-song drive onto female `pC1a`/`vpoDN`/`pC2l`."""
+        return float(self._female_state[7])
+
+    @property
+    def aSPg_cva_ema(self) -> float:
+        """Female `Or67d/DA1 -> aSP-g` excitatory `cVA` pheromone relay in `[0, 1.5]`."""
+        return float(self._female_state[8])
+
+    @property
     def social_mode(self) -> str:
-        """Discrete male social state readout."""
+        """Discrete sex-aware social behavioral state readout."""
+        if self.sex == "female":
+            ovi_d = float(self._female_state[5])
+            vpo_d = float(self._female_state[2])
+            rej_d = float(self._female_state[3])
+            shv_d = float(self._female_state[6])
+            agg_f = float(self._female_state[1])
+            if ovi_d > 0.50:
+                return "oviposition"
+            if vpo_d > 0.50:
+                return "receptive_vpo"
+            if rej_d > 0.45:
+                return "rejection"
+            if shv_d > 0.35 or agg_f > 0.35:
+                return "female_aggression"
+            return "idle"
         if self._last_mating_refractory > 0.50:
             return "refractory"
         packed = torch.stack((
@@ -1544,6 +1729,7 @@ class NeuropeptideGPCRMatrix:
         self._agg_threat_t.zero_()
         self._agg_lunge_t.zero_()
         self._last_mating_refractory = 0.0
+        self._female_state.fill(0.0)
         self._cached_dg_exc.zero_()
         self._cached_dg_inh.zero_()
         self._cached_g_girk.zero_()
@@ -1757,6 +1943,237 @@ class NeuropeptideGPCRMatrix:
             self._agg_lunge_t.copy_(s_lu)
         return ok
 
+    def _step_female_social_1ms(
+        self,
+        eng: MaleCNSEngine,
+        *,
+        male_pheromone: float,
+        female_pheromone: float,
+        cva_pheromone: float,
+        song_ipi_drive: float,
+        sex_peptide_level: float,
+        egg_load: float,
+        substrate_soft_sweet: float,
+        substrate_aversive: float,
+        crowding_drive: float,
+        nemuri_level: float,
+        ovi_cooldown_ms: float,
+        viscera: Any,
+    ) -> None:
+        """Female-mode fru/dsx dimorphic social step: inverted cVA->aSP-g, vpoDN, SP->DNp13, oviIN-|oviDN & pC1d/e<->aIPg."""
+        dt_ms = self.dt_ms
+        dt_s = dt_ms * 1e-3
+
+        # 1. Presynaptic DCV Ca2+ integration (all 32 neuropeptides remain live in female mode)
+        self.ca_src_hz.mul_(self._q_ca_src)
+        n_sp = self._n_src_spike
+        if n_sp > 0:
+            self.ca_src_hz[:n_sp].addcmul_(
+                eng.last_spikes.index_select(0, self._src_spike_idx),
+                self._alpha_ca_src_spike,
+            )
+        if self._n_src_graded > 0:
+            self.ca_src_hz[n_sp:].addcmul_(
+                eng.graded_release.index_select(0, self._src_graded_idx),
+                self._alpha_ca_src_graded,
+            )
+
+        # Keep all male-specific social states strictly 0.0 in female mode
+        self.p1_courtship_state.zero_()
+        self.p1_aggression_state.zero_()
+        self.song_cpg_state.zero_()
+        self.agg_lunge_state.zero_()
+        self._agg_threat_t.zero_()
+        self._agg_lunge_t.zero_()
+
+        # Compact single-transfer readout of DA1 cVA, dimorphic aIPg firing, and DSK occupancy
+        z0 = self._zero_1[0]
+        if self._orn_da1_idx_t.numel() > 0:
+            da1_rate_t = eng.last_spikes.index_select(0, self._orn_da1_idx_t).mean() * (1000.0 / dt_ms)
+            da1_norm_t = ((da1_rate_t - 22.0) / 45.0).clamp(0.0, 1.5)
+            self.cva_ema.mul_(self._q_pc1_rate).add_(da1_norm_t, alpha=1.0 - self._q_pc1_rate)
+        if self._aipg_shared_idx_t.numel() > 0:
+            aipg_sp_t = eng.last_spikes.index_select(0, self._aipg_shared_idx_t).mean() * (1000.0 / dt_ms)
+            self._pc1_rate_hz.mul_(self._q_pc1_rate).add_(aipg_sp_t, alpha=1.0 - self._q_pc1_rate)
+        else:
+            self._pc1_rate_hz.mul_(self._q_pc1_rate)
+        r_dsk_t = self.r_occ[PEPTIDE_NAME_TO_ID["DSK"]]
+        cva_ema_v, aipg_hz_v, r_dsk = (
+            torch.stack((self.cva_ema[0], self._pc1_rate_hz[0], r_dsk_t)).detach().cpu().tolist()
+        )
+
+        def _cl(x: float, lo: float, hi: float) -> float:
+            return lo if x < lo else (hi if x > hi else x)
+
+        def _sig(x: float) -> float:
+            if x >= 40.0:
+                return 1.0
+            if x <= -40.0:
+                return 0.0
+            return 1.0 / (1.0 + math.exp(-x))
+
+        s_7t = _cl(float(male_pheromone), 0.0, 1.5)
+        s_711 = _cl(float(female_pheromone), 0.0, 1.5)
+        s_cva = _cl(max(float(cva_ema_v), float(cva_pheromone)), 0.0, 1.5)
+        song_in = _cl(float(song_ipi_drive), 0.0, 1.5)
+        crowd_in = _cl(float(crowding_drive), 0.0, 1.5)
+        nem_brake = 1.0 - 0.65 * _cl(float(nemuri_level), 0.0, 1.0)
+
+        if viscera is not None and getattr(viscera, "sex", "male") == "female":
+            sp_val = _cl(
+                float(viscera.sex_peptide_level) if sex_peptide_level == 0.0 else float(sex_peptide_level),
+                0.0,
+                1.0,
+            )
+            egg_val = _cl(float(viscera.egg_load), 0.0, 1.0)
+            cool_ms = float(viscera.oviposition_refractory_ms)
+            sag = float(viscera.sag_activity) if abs(sp_val - float(viscera.sex_peptide_level)) < 1e-6 else (
+                1.0 / (1.0 + (sp_val / 0.25) ** 2)
+            )
+        else:
+            sp_val = _cl(float(sex_peptide_level), 0.0, 1.0)
+            egg_val = _cl(float(egg_load), 0.0, 1.0)
+            cool_ms = max(0.0, float(ovi_cooldown_ms))
+            sag = 1.0 / (1.0 + (sp_val / 0.25) ** 2)
+
+        mated_gate = _cl((sp_val - 0.25) / 0.35, 0.0, 1.0)
+
+        st = self._female_state
+        r_pc1a = float(st[0])
+        a_fem = float(st[1])
+        vpo_d = float(st[2])
+        rej_d = float(st[3])
+        ovi_in = float(st[4])
+        ovi_d = float(st[5])
+        shove_d = float(st[6])
+        song_ema = float(st[7])
+        aspg_ema = float(st[8])
+
+        # 1) Inverted cVA (Or67d/DA1 -> aSP-g excites virgin pC1a; Kohl et al. Cell 2013) & 35 ms IPI song EMA
+        aspg_ema = aspg_ema + (dt_ms / 120.0) * (s_cva - aspg_ema)
+        tau_song = 180.0 if song_in > song_ema else 600.0
+        song_ema = song_ema + (dt_ms / tau_song) * (song_in - song_ema)
+
+        # 2) Virgin pC1a receptivity (tau_decay = 45 s) -> vpoDN opening + receptive walking brake
+        e_rec = (
+            sag
+            * (0.55 * aspg_ema + 0.70 * song_ema + 0.45 * aspg_ema * song_ema)
+            * (1.0 - 0.65 * r_dsk)
+            * nem_brake
+        )
+        dr_pc1a = (
+            -(r_pc1a / 45.0)
+            + 1.15 * e_rec * (1.0 - r_pc1a)
+            - (1.80 * (1.0 - sag) + 0.85 * a_fem + 0.60 * r_dsk) * r_pc1a
+        ) * dt_s
+        r_pc1a = _cl(r_pc1a + dr_pc1a, 0.0, 1.0)
+
+        g_song = _sig((song_ema - 0.22) / 0.06)
+        vpo_tgt = _cl(
+            r_pc1a * g_song * (0.75 + 0.55 * song_ema + 0.30 * aspg_ema) * sag * (1.0 - 0.85 * a_fem),
+            0.0,
+            1.0,
+        )
+        vpo_d = _cl(vpo_d + (dt_ms / 120.0) * (vpo_tgt - vpo_d), 0.0, 1.0)
+
+        # 3) Post-mating sexual rejection (pC2l -> DNp13 / pMN1, Wang et al. Curr Biol 2020)
+        rej_tgt = _cl(
+            mated_gate * (0.85 * song_ema + 0.75 * s_cva + 0.55 * s_7t) * (1.0 - 0.70 * ovi_d) * nem_brake,
+            0.0,
+            1.0,
+        )
+        rej_d = _cl(rej_d + (dt_ms / 160.0) * (rej_tgt - rej_d), 0.0, 1.0)
+
+        # 4) Female-female competition / crowding (pC1d/e <-> aIPg head-butting/shoving, tau = 90 s)
+        s_comp = max(s_711, crowd_in)
+        e_comp = (
+            (s_comp / (1.0 + 2.5 * s_cva + 2.5 * song_ema))
+            * (0.55 + 0.45 * mated_gate + 0.30 * crowd_in)
+            * nem_brake
+        )
+        r_aipg_norm = _cl((float(aipg_hz_v) - 12.0) / 35.0, 0.0, 1.0)
+        da_fem = (
+            -(a_fem / 90.0)
+            + (0.95 * e_comp + 0.55 * r_aipg_norm + 0.25 * a_fem * _sig((a_fem - 0.25) / 0.06)) * (1.0 - a_fem)
+            - (0.65 * r_pc1a + 0.55 * r_dsk + 0.40 * ovi_d) * a_fem
+        ) * dt_s
+        a_fem = _cl(a_fem + da_fem, 0.0, 1.0)
+        shove_tgt = _cl((a_fem - 0.15) / 0.65, 0.0, 1.0) * (1.0 - 0.75 * ovi_d)
+        shove_d = _cl(shove_d + (dt_ms / 140.0) * (shove_tgt - shove_d), 0.0, 1.0)
+
+        # 5) Oviposition site selection (oviIN -| oviDN / DNpe034, Wang et al. Nature/Cell 2020)
+        v_av = _cl((float(substrate_aversive) - 0.15) / 0.15, 0.0, 1.0)
+        ovi_in_tgt = _cl(0.85 * sag + 0.50 * r_pc1a + 1.05 * v_av, 0.0, 1.0)
+        ovi_in = _cl(ovi_in + (dt_ms / 100.0) * (ovi_in_tgt - ovi_in), 0.0, 1.0)
+
+        mated_ready = _cl((sp_val - 0.20) / 0.20, 0.0, 1.0) * _cl((egg_val - 0.20) / 0.25, 0.0, 1.0)
+        e_sub = _cl(float(substrate_soft_sweet), 0.0, 1.0)
+        cool_gate = 1.0 if cool_ms <= 0.0 else 0.0
+        ovi_tgt = (
+            mated_ready
+            * _cl(1.0 - 1.15 * ovi_in, 0.0, 1.0)
+            * e_sub
+            * cool_gate
+            * (1.0 - 0.75 * a_fem)
+            * nem_brake
+        )
+        ovi_d = _cl(ovi_d + (dt_ms / 180.0) * (ovi_tgt - ovi_d), 0.0, 1.0)
+
+        if viscera is not None and getattr(viscera, "sex", "male") == "female":
+            if ovi_d >= 0.55 and cool_ms <= 0.0 and egg_val >= 0.20:
+                viscera.record_egg_laid()
+
+        st[0] = r_pc1a
+        st[1] = a_fem
+        st[2] = vpo_d
+        st[3] = rej_d
+        st[4] = ovi_in
+        st[5] = ovi_d
+        st[6] = shove_d
+        st[7] = song_ema
+        st[8] = aspg_ema
+
+        # Single-transfer batched female dimorphic conductance injection
+        fe = self._fem_g_exc_cpu
+        fe[0] = 1.45 * aspg_ema
+        fe[1] = 1.85 * r_pc1a
+        fe[2] = 1.60 * song_ema
+        fe[3] = 0.95 * (0.40 * r_pc1a + 0.60 * vpo_d)
+        fe[4] = 2.60 * rej_d
+        fe[5] = 1.10 * song_ema
+        fe[6] = 1.20 * rej_d + 1.40 * ovi_d
+        fe[7] = 1.65 * shove_d + 0.85 * e_comp
+        fe[8] = 1.40 * (e_comp + 0.40 * a_fem)
+        fe[9] = 2.80 * ovi_d
+        fe[10] = 1.90 * ovi_in
+        fe[11] = 0.55 * rej_d + 0.55 * shove_d
+
+        fi = self._fem_g_inh_cpu
+        fi[0] = 3.50  # Hard-silence male-specific pIP10, dPR1, vPR6, TN1 & aIPg_m*
+        fi[1] = 1.45 * (0.40 * r_pc1a + 0.60 * vpo_d)
+        fi[2] = 2.20 * ovi_in
+
+        if self._fem_exc_idx.numel() > 0:
+            self._fem_g_exc_dev.copy_(fe, non_blocking=True)
+            g_e_vec = self._fem_g_exc_dev.index_select(0, self._fem_exc_slot)
+            if self._fem_exc_k > 1:
+                g_e_vec = g_e_vec.view(self._fem_exc_idx.numel(), self._fem_exc_k).sum(dim=1)
+            if hasattr(eng, "_ext_ge"):
+                eng._ext_ge.squeeze(1).index_add_(0, self._fem_exc_idx, g_e_vec)
+                eng._has_ext_input = True
+            else:
+                eng.add_external_conductance(self._fem_exc_idx, g_exc_nS=g_e_vec)
+        if self._fem_inh_idx.numel() > 0:
+            self._fem_g_inh_dev.copy_(fi, non_blocking=True)
+            g_i_vec = self._fem_g_inh_dev.index_select(0, self._fem_inh_slot)
+            if self._fem_inh_k > 1:
+                g_i_vec = g_i_vec.view(self._fem_inh_idx.numel(), self._fem_inh_k).sum(dim=1)
+            if hasattr(eng, "_ext_gi"):
+                eng._ext_gi.squeeze(1).index_add_(0, self._fem_inh_idx, g_i_vec)
+                eng._has_ext_input = True
+            else:
+                eng.add_external_conductance(self._fem_inh_idx, g_inh_nS=g_i_vec)
+
     @torch.no_grad()
     def step_1ms(
         self,
@@ -1767,12 +2184,21 @@ class NeuropeptideGPCRMatrix:
         cva_pheromone: float = 0.0,
         mating_drive: float = 0.5,
         mating_refractory: float = 0.0,
+        song_ipi_drive: float = 0.0,
+        sex_peptide_level: float = 0.0,
+        egg_load: float = 0.8,
+        substrate_soft_sweet: float = 0.0,
+        substrate_aversive: float = 0.0,
+        crowding_drive: float = 0.0,
+        nemuri_level: float = 0.0,
+        ovi_cooldown_ms: float = 0.0,
+        viscera: Any = None,
         return_metrics: bool = True,
     ) -> dict[str, float]:
-        """Advance DCV `[Ca2+]_i` tracking, 32-peptide GPCR pools & unified male social state by 1 ms.
+        """Advance DCV `[Ca2+]_i` tracking, 32-peptide GPCR pools & sex-specific `fru`/`dsx` social state by 1 ms.
 
-        - Zero GPU->CPU `.item()` pipeline stalls inside the `1 ms` loop (A8).
-        - Uses Win32-safe `CUDAGraph` replay on CUDA for sub-millisecond social & DCV integration.
+        - In `sex="male"` mode: executes the exact bit-identical Win32-safe CUDAGraph GPU male social stepper.
+        - In `sex="female"` mode: executes the female dimorphic `cVA->aSP-g`, `vpoDN`, `SP->DNp13`, `oviIN-|oviDN` & `pC1d/e<->aIPg` overlay.
         """
         eng = self.engine if engine is None else engine
         dt_ms = self.dt_ms
@@ -1780,32 +2206,49 @@ class NeuropeptideGPCRMatrix:
         m_ref = max(0.0, min(1.0, float(mating_refractory)))
         self._last_mating_refractory = m_ref
 
-        sc = self._soc_in_cpu
-        sc[0] = max(0.0, min(1.5, float(male_pheromone)))
-        sc[1] = max(0.0, min(1.5, float(female_pheromone)))
-        sc[2] = max(0.0, min(1.5, float(cva_pheromone)))
-        sc[3] = max(0.0, min(1.0, float(mating_drive)))
-        sc[4] = m_ref
-        sc[5] = 1.0
-        self._soc_in_gpu.copy_(sc, non_blocking=True)
-
-        use_cg = False
-        if (not self._soc_cg_disabled) and self.device.type == "cuda" and hasattr(eng, "_ext_ge"):
-            if self._soc_cg is None or self._soc_cg_eng is not eng:
-                use_cg = self._capture_social_cuda_graph(eng)
-                if use_cg:
-                    self._soc_in_gpu.copy_(sc, non_blocking=True)
-            else:
-                use_cg = True
-
-        if use_cg:
-            self._soc_cg.replay()
-            if self._soc_exc_idx.numel() > 0 or self._soc_inh_idx.numel() > 0:
-                eng._has_ext_input = True
+        if self.sex == "female":
+            self._step_female_social_1ms(
+                eng,
+                male_pheromone=male_pheromone,
+                female_pheromone=female_pheromone,
+                cva_pheromone=cva_pheromone,
+                song_ipi_drive=song_ipi_drive,
+                sex_peptide_level=sex_peptide_level,
+                egg_load=egg_load,
+                substrate_soft_sweet=substrate_soft_sweet,
+                substrate_aversive=substrate_aversive,
+                crowding_drive=crowding_drive,
+                nemuri_level=nemuri_level,
+                ovi_cooldown_ms=ovi_cooldown_ms,
+                viscera=viscera,
+            )
         else:
-            self._run_social_step_gpu(eng)
-            if self._soc_exc_idx.numel() > 0 or self._soc_inh_idx.numel() > 0:
-                eng._has_ext_input = True
+            sc = self._soc_in_cpu
+            sc[0] = max(0.0, min(1.5, float(male_pheromone)))
+            sc[1] = max(0.0, min(1.5, float(female_pheromone)))
+            sc[2] = max(0.0, min(1.5, float(cva_pheromone)))
+            sc[3] = max(0.0, min(1.0, float(mating_drive)))
+            sc[4] = m_ref
+            sc[5] = 1.0
+            self._soc_in_gpu.copy_(sc, non_blocking=True)
+
+            use_cg = False
+            if (not self._soc_cg_disabled) and self.device.type == "cuda" and hasattr(eng, "_ext_ge"):
+                if self._soc_cg is None or self._soc_cg_eng is not eng:
+                    use_cg = self._capture_social_cuda_graph(eng)
+                    if use_cg:
+                        self._soc_in_gpu.copy_(sc, non_blocking=True)
+                else:
+                    use_cg = True
+
+            if use_cg:
+                self._soc_cg.replay()
+                if self._soc_exc_idx.numel() > 0 or self._soc_inh_idx.numel() > 0:
+                    eng._has_ext_input = True
+            else:
+                self._run_social_step_gpu(eng)
+                if self._soc_exc_idx.numel() > 0 or self._soc_inh_idx.numel() > 0:
+                    eng._has_ext_input = True
 
         self._step_counter += 1
         self._sim_time_ms += dt_ms
@@ -1893,6 +2336,7 @@ class NeuropeptideGPCRMatrix:
                 ],
                 dtype=torch.float32,
             ),
+            "female_state": torch.from_numpy(self._female_state.copy()).to(dtype=torch.float64),
         }
 
     @torch.no_grad()
@@ -1954,6 +2398,14 @@ class NeuropeptideGPCRMatrix:
             self._agg_threat_t.zero_()
             self._agg_lunge_t.zero_()
             self._last_mating_refractory = 0.0
+
+        if "female_state" in state:
+            f_arr = state["female_state"].detach().cpu().to(dtype=torch.float64).numpy().reshape(-1)
+            self._female_state.fill(0.0)
+            n_copy = min(len(f_arr), len(self._female_state))
+            self._female_state[:n_copy] = f_arr[:n_copy]
+        else:
+            self._female_state.fill(0.0)
 
         self._step_counter = int(state["step_counter"])
         self._sim_time_ms = float(state["sim_time_ms"])

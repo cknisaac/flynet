@@ -8,18 +8,20 @@ Hook **any input** (camera frames, 2D/3D game screens, stereo audio, turbulent o
 
 ---
 
-## Why FlyNet? (`v1.3.0`)
+## Why FlyNet? (`v1.4.0`)
 
-Most embodied AI agents start as blank-slate neural networks trained from scratch with millions of gradient updates. **FlyNet starts with a real animal**: the complete single-specimen Janelia `MaleCNS v1.0` electron-microscopy connectome — optic lobes, central brain, intact neck connective (zero female-on-male neck stitching), and ventral nerve cord — paired with a biophysically scaled `0.820 mg` adult male 6-legged body and validated against quantitative *in vivo* wet-lab physiology in **[`docs/VALIDATION.md`](docs/VALIDATION.md)** (`B1`–`B10`).
+Most embodied AI agents start as blank-slate neural networks trained from scratch with millions of gradient updates. **FlyNet starts with a real animal**: the complete single-specimen Janelia `MaleCNS v1.0` electron-microscopy connectome — optic lobes, central brain, intact neck connective (zero female-on-male neck stitching), and ventral nerve cord — paired with a biophysically scaled `0.820 mg` adult 6-legged body (with complete male and female sexual dimorphism) and validated against **`20 / 20` quantitative *in vivo* wet-lab benchmarks (`B1`–`B20`, `84` quantitative sub-metrics)** in **[`docs/VALIDATION.md`](docs/VALIDATION.md)**.
 
-Out of the box, your digital fly (`FlyNet v1.3.0`) includes:
+Out of the box, your digital fly (`FlyNet v1.4.0`) includes:
 
-- **Connectome `SCHEMA v4` Ultrastructure, Quantal Release & 5-Kinetics Receptors**: `P5+` weak-edge rescue (`51,085` `KC → MBON` plastic edges, `64,183` `KC → DAN` edges, `7.72M` `w_tri` edges), exact per-cell/per-neurotransmitter E/I conductance conservation (`~10×` lower E/I error, `log-MAE = 0.028`), optional `O(N)` polyadic Binomial quantal release & spontaneous miniature events, a 5-kinetics receptor split (fast `2.0 ms` / slow `8.5 ms` `Ca2+`-permeable `nAChR`, decoupled `1.6 ms` photoreceptor `Ort` companion CSR vs `7.5 ms` `Rdl` GABA_A, and `12 ms` `GluClα`), and an expanded `ShakB` gap-junction atlas (`1,296` VNC leg MN pairs, `DLMn` desynchronizing Hürkey 2023 pairs, `VS/HS/DCH/VCH/V1`, `T4/T5`, and `CX` rings).
-- **8-Branch 2-Level Hierarchical SWC Dendrites (`2,998/2,998` Real MaleCNS Skeletons) & `Para` Isoforms**: Closed-form `4P+4D` (default) / `2P+6D` Hines–Schur elimination with physical on-path proximal GABA shunting (including 3-zone serial `T4/T5`), monotonic `25 µs` backpropagating action potentials (bAPs), branch-local `Ca2+` microdomains (`Dmca1D`+CDI, `dSK`, `Slowpoke` `BK`, and `pC1`/`EPG`/`MN` plateaus), 5 `Para` (`DmNav`) splice isoforms (`PARA_GF_FAST`, `PARA_SPARSE_KC`, `PARA_CANONICAL`, `PARA_TONIC_EXONL`, `PARA_BURST_CX`), and full `25 µs` Hodgkin–Huxley + 8-branch tree parity (`1.11 GB` peak CUDA VRAM on `full_malecns`).
-- **Biophysical Sensory Realism**: Exact anisotropic compound-eye corneal PSF (`5.2°` equatorial / `3.9°` acute zone), adult male dorsal-frontal love spot (`3.2°`, `1.41×` photon catch), Kirschfeld `R1–R6` neural superposition, expanded `LC6/16/15/18/12/10a–e` feature channels and segregated `MeTu1–4 → TuBu01–10 → ER*` anterior visual streams, `35 ms` courtship song inter-pulse interval (IPI) bandpass filtering on Hopf stereo aristae, Demir turbulent odor plumes with `1–3 ms` cross-wind bilateral antennal delay across 53 `DoOR 2.0` glomeruli, and Stull wet-bulb evaporative cooling (`VP1m/VP2/VP3/VP4/VP5`).
-- **Higher-Order Associative Learning & Multi-Cue Navigation**: 5-zone Mushroom Body second-order conditioning (`CS2 → CS1`), Felsenberg parallel extinction without erasure + spontaneous recovery, `1–5 s` trace conditioning, multimodal `KCγ-d`/`KCα/β-p` ABA context renewal, `Orb2` prion LTM + `Radish` ARM consolidation, Lateral Horn (`LHON`) innate-vs-learned valence convergence, `ER4m`/`ER2`/`ER1` multi-cue Central Complex compass fusion, `PFNa → hDeltaC → FC2` allocentric airflow vectors, and persistent `~3°/s` darkness compass drift.
-- **Whole-Organism Physiology & Unsteady Hovering Flight**: 3-compartment Head/Thorax/Abdomen hemolymph, thermal, and tracheal gas advection; 4 glial subtypes (`ALG`/`EG`/`CG`/`PG-SPG` + Zhang 2018 circadian `Mdr65` blood–brain barrier); coupled dual Morning/Evening (`M/E`) circadian oscillators (`LD 16:8`, `LD 8:16`, `DD ~23.8 h`, `LL`); unified `cVA + 7,11-HD + 7-T` male social state & `pIP10`/`dPR1` pulse/sine song alternation; `20 kHz` harmonic-balance Machin–Pringle `dSA` + Beatus & Cohen passive 2nd-order torsional resilin wing pitch + Dickinson LEV/Kramer/wake-capture/ground-effect aerodynamics (`~201 Hz`, `~8.5 µN`, upright thorax); closed-loop 3D labellum & Kendall peel-off `LTM` pulvilli; and split `IN09A`/`IN19A` VNC premotor circuits.
-- **Wet-Lab Perturbation, Quantitative Validation & Zero-Drift Checkpointing**: Biophysical 3-state opsin photocycle (`C → O → D → C`) + Inagaki dorsal cuticle optics + optical head-capsule heating, **Virtual Pharmacology API** (`fly.apply_drug` / `fly.washout` for `TTX`, `picrotoxin`, `Cd2+`, `3-IY`, `mecamylamine`, `octopamine`, `5-HT`), exact `0.0`-drift pickle-free `.npz` checkpointing (`schema_version = 2`, `compressed=True` option, legacy `v1.2` auto-migration), and Win32-safe GPU acceleration (`CUDAGraph`, single-transfer batched ORNs, COO gap junctions, `48×` faster vectorized dendrite initialization).
+- **Connectome `SCHEMA v4` Ultrastructure, Quantal Release & 5-Kinetics Receptors**: `P5+` weak-edge rescue (`51,085` `KC → MBON` plastic edges, `64,183` `KC → DAN` edges, `7.73M` `w_tri` edges + `64,813` photoreceptor `Ort` edges), exact per-cell/per-neurotransmitter E/I conductance conservation (`~10×` lower E/I error, `log-MAE = 0.028`), optional `O(N)` polyadic Binomial quantal release & spontaneous miniature events, a 5-kinetics receptor split (fast `2.0 ms` / slow `8.5 ms` `Ca2+`-permeable `nAChR`, decoupled `1.6 ms` `Ort` vs `7.5 ms` `Rdl` `GABA_A`, and `12 ms` `GluClα`), and an expanded `ShakB` gap-junction atlas (`1,296` VNC leg MN pairs, `DLMn` desynchronizing Hürkey 2023 pairs, `VS/HS/DCH/VCH/V1`, `T4/T5`, and `CX` rings).
+- **3D Spatial Neuromodulation (`SpatialNeuromodulatorGrid`)**: `3,424`-voxel packed Brain+VNC anisotropic reaction-diffusion & transporter uptake solver (`DA`/`5-HT`/`OA`/`NO` + `TA` bioamine co-modulation & optional 32-neuropeptide 3D field, gated live by ensheathing-glia `EG` inter-neuropil barriers; `~0.15 ms/step` CUDA, `~3.6 MB` VRAM, `enable_spatial_neuromod=True`).
+- **Developmental Individuality (`individual_seed`)**: Deterministic stochastic `KC` calyx claw wiring, persistent CX/LAL/DN locomotor turn handedness, `DCN` (`LC14`) visual-fixation scatter, homeostatically co-varying ion-channel/synaptic CV, and exact `108 B` pickle-free cross-seed `.npz` checkpointing.
+- **Complete Sexual Dimorphism (`sex="male" | "female"`)**: Female `fru`/`dsx` circuit overlay featuring `aSP-g` inverted `cVA` valence, `35 ms` courtship song → `vpoDN` vaginal-plate opening, seminal `SP → SPR → SAG → DNp13` post-mating rejection switch, `oviIN ⊣ oviDN` oviposition gating, `pC1d/e ↔ aIPg` female headbutt/shove aggression, and uniform female optics without the male dorsal-frontal love spot.
+- **Closed-Loop 3D Ethology Arena & Two-Fly Social Dyad (`FlyArena3D`, `TwoFlyDyad`)**: Vectorized `<1.2 ms` 4-channel RGB+UV panoramic raycaster + 3-ocelli dorsal cones, 3D turbulent odor plumes, Bennet-Clark `1/r³` near-field stereo wing song bioacoustics, looming predators, and live Male–Female courtship vs Male–Male territorial aggression dyads ([`examples/06_two_fly_courtship_dyad.py`](examples/06_two_fly_courtship_dyad.py)).
+- **8-Branch SWC Dendrites, `Para` Isoforms & Biophysical Sensory Realism**: `2,998/2,998` real MaleCNS SWC skeletons (`4P+4D` / `2P+6D` closed-form Hines–Schur elimination, on-path shunting, branch-local `Ca2+` plateaus, 5 `Para` splice isoforms, `25 µs` HH parity in `1.11 GB` peak VRAM); anisotropic compound-eye PSF (`5.2°`/`3.9°` + male `3.2°` love spot), `Dm9` von Kries color constancy + dorsal UV/Green 4th CX skylight cue, Hopf `35 ms` IPI stereo audition, `53`-glomerulus `DoOR 2.0` turbulent plumes, and Stull wet-bulb hygrosensation.
+- **Higher-Order Whole-Organism Physiology, Circuits & Biomechanics**: `~6 Hz` `SEZ` cibarial pumping CPG; `DN–DN` lateral coordination (`Foxglove`/`Bluebell → BDN2`) & `AN` behavioral-state broadcasts; context-dependent `GF`/`LC6`/`DNp09` defensive choice; 5-zone MB + LH convergence & 4-cue CX fusion; gut–brain enteroendocrine macronutrient axis (`DH31`/`Tk`/`AstC`/`Hugin-RG`); `Toll`/`IMD` innate immunity & `Nemuri` sickness sleep; adult `JH`/`20E` endocrinology; reversible chill-coma `[K+]_h` CCRT & `Hsp70` `CTmax` priming; emergent `0.7–1.1 Hz` `ER5` slow-wave sleep with `TuBu → ExR1` light suppression & `SHY`; Hill force–length/velocity (`f_L · f_V`) leg muscles, `20 kHz` LEV + Weis-Fogh clap-and-fling lift, 3-axis 44-`Neck_MN` gaze stabilization, and 13-`aMN` active antennae.
+- **Wet-Lab Perturbation, Validation & Zero-Drift Checkpointing**: 3-state opsin photocycle (`C → O → D → C`) + Inagaki cuticle optics & heating, **Virtual Pharmacology API** (`fly.apply_drug` / `fly.washout`), **`20 / 20` *in vivo* validation scorecard (`B1–B20`, `84` sub-metrics)**, and exact `0.0`-drift pickle-free `schema_version = 2` `.npz` checkpoints with Win32-safe CUDA acceleration.
 
 ---
 
@@ -59,6 +61,19 @@ Need instant CPU iteration on a laptop without a GPU? Pass `preset="lite_6k"`:
 fly = FlyNet(preset="lite_6k", body="dn_direct", device="cpu")
 ```
 
+### Individualized Female, 3D Spatial Neuromodulation & Two-Fly Social Dyad (`v1.4.0`)
+
+```python
+from flynet import FlyNet, FlyArena3D, TwoFlyDyad
+
+male = FlyNet(preset="lite_6k", body="dn_direct", sex="male", individual_seed=11, enable_spatial_neuromod=True)
+female = FlyNet(preset="lite_6k", body="dn_direct", sex="female", individual_seed=29, enable_spatial_neuromod=True)
+arena = FlyArena3D()
+dyad = TwoFlyDyad(male, female, arena=arena)
+step = dyad.step(step_ms=5)
+print(f"dist={step.distance_mm:.2f} mm  song={step.acoustic_db_at_b:.1f} dB  receptivity={step.female_receptivity:.3f}")
+```
+
 ---
 
 ## 3 Connectome Presets (`SCHEMA v4`)
@@ -67,9 +82,9 @@ Scale seamlessly from rapid laptop prototyping to the entire single-animal `Male
 
 | Preset | Traced Neurons | `w_tri` CSR Edges | Optic Lobe & Circuit Coverage | Hardware Target | Best For |
 | :--- | ---: | ---: | :--- | :--- | :--- |
-| **`full_malecns`** | **164,587** | **7,715,645** *(+64.8k `Ort`)* | Native EM (`4,109` R1–R8 → `92,399` active graded/spiking optic lobe + `2,998` SWC 8-branch dendrites) | CUDA GPU (≥4 GB VRAM; `~1.11 GB` peak VRAM) | Publication-grade whole-CNS physiology, optogenetics, pharmacology, retinal-to-motor studies |
-| **`fast_75k`** *(default)* | **71,094** | **4,663,613** | Biophysical anisotropic retina (`5.2°`/`3.9°` + `3.2°` love spot) → native `9,200` EM VPNs + full brain & VNC | Entry-level GPU or desktop CPU | Closed-loop RL, VR arenas, rapid multi-episode conditioning |
-| **`lite_6k`** | **8,839** *(~8.8k)* | **312,936** | Complete canonical subcircuit retaining all visual `LC`/`MeTu`/`TuBu`, `ER1–6`, `LHON`, auditory `aPN1`/`vPN1`, MB/CX/LAL, and VNC CPG circuits | Any laptop CPU (~200+ sim-Hz) | Unit tests, starter examples, interactive game adapters in seconds |
+| **`full_malecns`** | **164,587** | **7,733,297** *(+64,813 `Ort`)* | Native EM (`4,109` R1–R8 → `93,493` EM optic-lobe cells + `2,998` SWC 8-branch dendrites) | CUDA GPU (≥4 GB VRAM; `~1.11 GB` peak VRAM) | Publication-grade whole-CNS physiology, optogenetics, pharmacology, retinal-to-motor studies |
+| **`fast_75k`** *(default)* | **71,094** | **4,681,419** | Biophysical anisotropic retina (`5.2°`/`3.9°` + sex-specific love spot) → native `9,129` EM VPNs + full brain & VNC | Entry-level GPU or desktop CPU | Closed-loop RL, VR arenas, rapid multi-episode conditioning |
+| **`lite_6k`** | **9,075** | **329,760** | Complete canonical subcircuit retaining all visual `LC`/`MeTu`/`TuBu`, `ER1–6`, `LHON`, auditory `aPN1`/`vPN1`, MB/CX/LAL, and VNC CPG circuits | Any laptop CPU (~200+ sim-Hz) | Unit tests, starter examples, interactive game adapters & two-fly dyads in seconds |
 
 Inspect available presets and requirements at runtime with `from flynet import list_presets; print(list_presets())`.
 
@@ -143,13 +158,13 @@ fly.load("my_trained_fly.npz")                          # Exact reload (also aut
 ## Documentation & Starter Examples
 
 ### Guides & Benchmarks
-- **[In Vivo Wet-Lab Validation Scorecard (`docs/VALIDATION.md`)](docs/VALIDATION.md)** — Quantitative `v1.3.0` benchmark suite (`B1`–`B10`) comparing `FlyNet` against published *Drosophila* physiology, connectomics, optogenetics, pharmacology, navigation, sleep, circadian, and unsteady flight measurements.
-- **[Architecture Deep Dive (`docs/ARCHITECTURE.md`)](docs/ARCHITECTURE.md)** — Single-specimen `MaleCNS v1.0` `SCHEMA v4` anatomy, 5-kinetics receptors & `O(N)` quantal release, 8-branch SWC Hines–Schur dendrites & `Para` isoforms, sensory front-ends, higher-order MB + LH + CX fusion, 3-compartment hemolymph & 4-subtype glia, `20 kHz` LEV + passive wing torsion, virtual pharmacology, and `schema_version = 2` checkpointing.
-- **[Adapters & Cookbook (`docs/ADAPTERS_GUIDE.md`)](docs/ADAPTERS_GUIDE.md)** — How to wire `FlyNet` to 2D arcade games, 3D first-person steering, audio/timing tasks, robotic sensors, `Gymnasium` via `FlyGymAdapter`, and optogenetic lesion experiments.
+- **[In Vivo Wet-Lab Validation Scorecard (`docs/VALIDATION.md`)](docs/VALIDATION.md)** — Quantitative `v1.4.0` benchmark suite (`20 / 20` benchmarks, `B1`–`B20`, `84` quantitative sub-metrics) comparing `FlyNet` against published *Drosophila* physiology, connectomics, spatial neuromodulation, developmental individuality, sexual dimorphism, immunity, endocrinology, optogenetics, pharmacology, navigation, sleep, circadian, and unsteady flight measurements.
+- **[Architecture Deep Dive (`docs/ARCHITECTURE.md`)](docs/ARCHITECTURE.md)** — Single-specimen `MaleCNS v1.0` `SCHEMA v4` anatomy, 5-kinetics receptors & `O(N)` quantal release, 8-branch SWC Hines–Schur dendrites & `Para` isoforms, `3,424`-voxel 3D spatial neuromodulation, developmental individuality (`108 B` replay), complete sexual dimorphism, `DN–DN`/`AN`/`SEZ` CPG circuits, gut–brain/immune/endocrine/thermal physiology, Hill + Weis-Fogh + 44-`Neck_MN` + 13-`aMN` biomechanics, `FlyArena3D` & `TwoFlyDyad`, and `schema_version = 2` checkpointing.
+- **[Adapters & Cookbook (`docs/ADAPTERS_GUIDE.md`)](docs/ADAPTERS_GUIDE.md)** — How to wire `FlyNet` to 2D arcade games, 3D first-person steering, audio/timing tasks, robotic sensors, `Gymnasium` via `FlyGymAdapter`, native `FlyArena3D` / `TwoFlyDyad` worlds, sexual dimorphism, individuality, 3D spatial neuromodulation, and physiological/optogenetic interventions.
 
 ### Runnable Examples
 
-All 5 examples default to `--preset lite_6k` so they run in seconds on any CPU, and accept `--preset fast_75k` or `--preset full_malecns` to scale up:
+All 6 examples default to `--preset lite_6k` so they run in seconds on any CPU, and accept `--preset fast_75k` or `--preset full_malecns` to scale up:
 
 | Example | What It Demonstrates | Run Command |
 | :--- | :--- | :--- |
@@ -158,6 +173,7 @@ All 5 examples default to `--preset lite_6k` so they run in seconds on any CPU, 
 | [`examples/03_odor_sugar_tmaze_rl.py`](examples/03_odor_sugar_tmaze_rl.py) | Associative olfactory T-maze (`sugar` vs `bitter`), `fly.rest()` consolidation & naive vs trained `MBON` valence | `python examples/03_odor_sugar_tmaze_rl.py` |
 | [`examples/04_courtship_song_audio.py`](examples/04_courtship_song_audio.py) | Stereo `167 Hz` / `35 ms` IPI pulse song → Hopf arista → `JO-A/B` → `aPN1/pC1/pIP10` wing extension & turning | `python examples/04_courtship_song_audio.py` |
 | [`examples/05_custom_game_adapter.py`](examples/05_custom_game_adapter.py) | Complete playable mini-game ("Fly Dodger & Nectar Chaser") using `register_output_channel` and `FlyGymAdapter` | `python examples/05_custom_game_adapter.py` |
+| [`examples/06_two_fly_courtship_dyad.py`](examples/06_two_fly_courtship_dyad.py) | Closed-loop two-fly Male–Female courtship vs Male–Male aggression dyads in `FlyArena3D` (`1/r³` stereo song, `cVA`/`7,11-HD`/`7-T`) | `python examples/06_two_fly_courtship_dyad.py` |
 
 ---
 

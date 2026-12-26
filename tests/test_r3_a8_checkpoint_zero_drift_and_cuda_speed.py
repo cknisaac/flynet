@@ -34,6 +34,7 @@ import numpy as np
 import pytest
 import torch
 
+import flynet
 from flynet import FlyNet
 from flynet.core.mushroom_body_5zone import MushroomBody5Zone, _fused_mb_5zone_edge_cascade
 from flynet.inputs.world_and_rl import WorldAndNaturalRLPort
@@ -68,7 +69,7 @@ def _verify_schema_v2_npz_invariants(ckpt_path: Path, mb: MushroomBody5Zone) -> 
 
         assert "meta__schema_version" in files
         assert int(z["meta__schema_version"][0]) == 2
-        assert str(z["meta__flynet_version"][0]) == "1.3.0"
+        assert str(z["meta__flynet_version"][0]) == flynet.__version__
 
         # Verify dynamic-only MB serialization: static topology buffers MUST be absent!
         all_mb_bufs = {name for name, _ in mb.named_buffers()}

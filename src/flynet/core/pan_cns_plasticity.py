@@ -82,6 +82,7 @@ PAN_CNS_PLASTICITY_DEFAULTS: Final[dict[str, float]] = {
     "er1_wind_gain_ns": 3.00,
     "er4m_pol_gain_ns": 5.20,
     "er_vis_lmk_gain_ns": 2.60,
+    "er_sky_grad_gain_ns": 3.40,
     "pfn_wind_gain_ns": 3.40,
     "pfna_wind_tau_ms": 50.0,
     "wind_fc2_gain_ns": 1.60,
@@ -214,6 +215,7 @@ class PanCNSPlasticity:
         self.cx_mult = torch.ones(self.n_cx_edges, dtype=dtype, device=dev)
         self._cx_row_sum_buf = torch.zeros(self.n_cx_post, dtype=dtype, device=dev)
         self.cx_cue_weights = torch.tensor([1.0, 0.0, 0.0], dtype=dtype, device=dev)  # [vis, pol, wind]
+        self.cx_sky_grad_weight = torch.zeros(1, dtype=dtype, device=dev)  # 4th cue: skylight UV/Green azimuth
         self.cx_dark_drift_ou = torch.zeros(1, dtype=dtype, device=dev)
         self.cx_bump_phase_est = torch.tensor([1.0, 0.0], dtype=dtype, device=dev)
         self.pfna_wind_vec_allo = torch.zeros(2, dtype=dtype, device=dev)
@@ -399,6 +401,9 @@ class PanCNSPlasticity:
         self.er1_global_i, self.er1_pref_rad = _er_pop_with_angles(("ER1",))
         self.er4m_global_i, self.er4m_pref_rad = _er_pop_with_angles(("ER4M",))
         self.er_vis_global_i, self.er_vis_pref_rad = _er_pop_with_angles(("ER2", "ER4D"))
+        self.er_sky_global_i, self.er_sky_pref_rad = _er_pop_with_angles(("ER2", "ER3W"))
+        if self.er_sky_global_i.numel() == 0:
+            self.er_sky_global_i, self.er_sky_pref_rad = _er_pop_with_angles(("ER2", "ER3"))
         self.er2_global_i = torch.from_numpy(np.array([i for i, ct in enumerate(cts) if ct.upper().startswith("ER2")], dtype=np.int64)).to(device=dev, dtype=torch.long)
         self.er3_global_i = torch.from_numpy(np.array([i for i, ct in enumerate(cts) if ct.upper().startswith("ER3")], dtype=np.int64)).to(device=dev, dtype=torch.long)
 
@@ -644,6 +649,13 @@ class PanCNSPlasticity:
         vals = self.cx_cue_weights.detach().cpu().tolist()
         return (float(vals[0]), float(vals[1]), float(vals[2]))
 
+    @property
+    def cx_cue_weights_4(self) -> tuple[float, float, float, float]:
+        """Current `(w_vis, w_pol, w_wind, w_sky_uv_green)` 4-cue CX compass weights."""
+        vals = self.cx_cue_weights.detach().cpu().tolist()
+        w_sky = float(self.cx_sky_grad_weight[0].item())
+        return (float(vals[0]), float(vals[1]), float(vals[2]), w_sky)
+
     @torch.no_grad()
     def compute_fc2_goal_heading(self, engine: Any | None = None) -> tuple[float, float]:
         """Decode emergent allocentric goal heading `(goal_rad, goal_strength)` from `FC2` column activity."""
@@ -700,14 +712,35 @@ class PanCNSPlasticity:
         return math.atan2(cy, cx), math.hypot(cx, cy)
 
     @torch.no_grad()
-    def apply_shy_sleep_downscaling(self, delta_power: float, dt_s: float) -> None:
-        """Synaptic Homeostasis Hypothesis (SHY) proportional renormalization during slow-wave sleep."""
-        if self._frozen or delta_power <= 1e-5:
+    def apply_shy_sleep_downscaling(
+        self,
+        delta_power: float = 0.0,
+        dt_s: float | None = None,
+        *,
+        strength: float | None = None,
+        dt_ms: float | None = None,
+    ) -> None:
+        """Stage-2 DEEP_PES Synaptic Homeostasis Hypothesis (SHY) multiplicative renormalization.
+
+        Gently downscales wake-potentiated (`mult > 1.0`) plastic multipliers toward `1.0` while
+        preserving strict relative rank order and synchronizing 3D dendritic weights.
+        """
+        eff_strength = float(delta_power if strength is None else strength)
+        if dt_ms is not None:
+            eff_dt_s = float(dt_ms) * 1e-3
+        elif dt_s is not None:
+            eff_dt_s = float(dt_s)
+        else:
+            eff_dt_s = self.dt_ms * 1e-3
+        if self._frozen or eff_strength <= 1e-5 or eff_dt_s <= 0.0:
             return
-        k_s = float(self.params["k_shy_sleep_s"]) * float(delta_power) * float(dt_s)
+        rate = 1.0 - math.exp(-float(self.params["k_shy_sleep_s"]) * eff_strength * eff_dt_s)
         for mult_t in (self.cx_mult, self.al_mult, self.vnc_mult, self.fbi_mult, self.fbe_mult, self.ka_mult):
             if mult_t.numel() > 0:
-                mult_t.add_((1.0 - mult_t) * k_s)
+                is_pot = mult_t > 1.0
+                m_pot = 1.0 + (mult_t - 1.0) * (1.0 - rate)
+                m_dep = mult_t + (1.0 - mult_t) * (0.25 * rate)
+                mult_t.copy_(torch.where(is_pot, m_pot, m_dep))
         self._push_weights_to_engine(self._engine)
 
     @torch.no_grad()
@@ -755,6 +788,7 @@ class PanCNSPlasticity:
         self.cx_cue_weights[0] = 1.0
         self.cx_cue_weights[1] = 0.0
         self.cx_cue_weights[2] = 0.0
+        self.cx_sky_grad_weight.zero_()
         self.cx_dark_drift_ou.zero_()
         self.cx_bump_phase_est[0] = 1.0
         self.cx_bump_phase_est[1] = 0.0
@@ -796,6 +830,8 @@ class PanCNSPlasticity:
         visual_landmark_rad: float | None = None,
         sky_pol_degree: float | None = None,
         sky_pol_angle_rad: float | None = None,
+        sky_grad_degree: float = 0.0,
+        sky_grad_angle_rad: float = 0.0,
         wind_fwd: float = 0.0,
         wind_lat: float = 0.0,
         wind_upwind_gate: float = 0.0,
@@ -814,12 +850,15 @@ class PanCNSPlasticity:
             w_spd = math.hypot(w_fwd_f, w_lat_f)
             c_vis = 0.0 if visual_contrast is None else max(0.0, min(1.0, float(visual_contrast)))
             c_pol = 0.0 if sky_pol_degree is None else max(0.0, min(1.0, float(sky_pol_degree)))
+            c_sky = max(0.0, min(1.0, float(sky_grad_degree)))
+            has_sky = c_sky > 0.05
             c_wind = min(1.0, w_spd / 0.25) if w_spd > 0.02 else 0.0
             cues_specified = (
                 (visual_contrast is not None)
                 or (visual_landmark_rad is not None)
                 or (sky_pol_degree is not None)
                 or (sky_pol_angle_rad is not None)
+                or has_sky
                 or (w_spd > 0.02)
             )
             if visual_landmark_rad is not None and visual_contrast is None:
@@ -829,24 +868,30 @@ class PanCNSPlasticity:
 
             if cues_specified:
                 # Hulse et al. (eLife 2021): ER4m polarization strongly suppresses conflicting dim ER2/ER3w landmarks
+                # Warren et al. (JEB 2019): 4th skylight UV/Green spectral gradient cue feeds ER2/ER3w compass rings
                 r_pol = 2.8 * c_pol
                 r_vis = (1.0 * c_vis) / (1.0 + 2.4 * c_pol)
                 r_wind = 1.45 * c_wind
-                r_tot = r_vis + r_pol + r_wind
+                r_sky = (1.85 * c_sky) if has_sky else 0.0
+                r_tot = r_vis + r_pol + r_wind + r_sky
                 q_c = self._q_cx_cue
                 if r_tot > 1e-4:
                     w_v_t = r_vis / r_tot
                     w_p_t = r_pol / r_tot
                     w_w_t = r_wind / r_tot
+                    w_s_t = r_sky / r_tot
                 else:
-                    w_v_t = w_p_t = w_w_t = 0.0
+                    w_v_t = w_p_t = w_w_t = w_s_t = 0.0
                 self.cx_cue_weights[0] = q_c * self.cx_cue_weights[0] + (1.0 - q_c) * w_v_t
                 self.cx_cue_weights[1] = q_c * self.cx_cue_weights[1] + (1.0 - q_c) * w_p_t
                 self.cx_cue_weights[2] = q_c * self.cx_cue_weights[2] + (1.0 - q_c) * w_w_t
+                self.cx_sky_grad_weight[0] = q_c * self.cx_sky_grad_weight[0] + (1.0 - q_c) * w_s_t
+            else:
+                self.cx_sky_grad_weight.mul_(self._q_cx_cue)
 
-            anchor_strength = max(c_vis, c_pol, c_wind)
+            anchor_strength = max(c_vis, c_pol, c_wind, c_sky) if has_sky else max(c_vis, c_pol, c_wind)
 
-            # Drive modality-specific ring neurons (ER4m pol -> real MaleCNS GABA onto ER2/ER3w; ER1 wind; ER2/4d vis)
+            # Drive modality-specific ring neurons (ER4m pol -> MaleCNS GABA onto ER2/ER3w; ER1 wind; ER2/4d vis; ER2/3w skylight UV/Green)
             phi_pol = float(sky_pol_angle_rad) if sky_pol_angle_rad is not None else 0.0
             if c_pol > 0.05 and self.er4m_global_i.numel() > 0:
                 g_pol = float(p["er4m_pol_gain_ns"]) * c_pol * (
@@ -867,6 +912,13 @@ class PanCNSPlasticity:
                     0.20 + 0.80 * torch.clamp(torch.cos(self.er_vis_pref_rad - phi_vis), min=0.0)
                 )
                 eng.add_external_conductance(self.er_vis_global_i, g_exc_nS=g_vis_er)
+
+            phi_sky = float(sky_grad_angle_rad)
+            if has_sky and self.er_sky_global_i.numel() > 0:
+                g_sky_er = float(p["er_sky_grad_gain_ns"]) * c_sky * (
+                    0.20 + 0.80 * torch.clamp(torch.cos(self.er_sky_pref_rad - phi_sky), min=0.0)
+                )
+                eng.add_external_conductance(self.er_sky_global_i, g_exc_nS=g_sky_er)
 
             # Self-sustaining EPG ring attractor, cue anchoring & realistic darkness OU diffusion (~3.2 deg/s)
             if self.epg_global_i.numel() > 0 and hasattr(eng, "_epg_trace"):
@@ -911,6 +963,11 @@ class PanCNSPlasticity:
                         phi_v = float(visual_landmark_rad)
                         ax += w_v * math.cos(phi_v)
                         ay += w_v * math.sin(phi_v)
+                    if has_sky:
+                        w_s = float(self.cx_sky_grad_weight[0].item())
+                        w_s_eff = max(w_s, 0.25 * c_sky) if (c_vis <= 0.05 and c_pol <= 0.05 and c_wind <= 0.05) else w_s
+                        ax += w_s_eff * math.cos(phi_sky)
+                        ay += w_s_eff * math.sin(phi_sky)
                     if c_wind > 0.05:
                         # Okubo et al. (Neuron 2020): ER1 anchors heading relative to world wind axis (theta_head = wind_ref - phi_wind_ego)
                         if self._wind_ref_rad is None:
@@ -1194,9 +1251,23 @@ class PanCNSPlasticity:
             else:
                 m_pen = torch.zeros(1, dtype=torch.float32, device=self.device)
 
+            # Locomotor AN behavioral-state broadcast (AN19B019/AN08B026; strictly 0.0 when stationary!)
+            an_bg = getattr(eng, "an_broadcast_gains", None)
+            if an_bg is not None and an_bg.numel() >= 2:
+                an_cx_gain = an_bg[1].clamp(0.0, 1.0)
+            else:
+                an_cx_gain = torch.zeros((), dtype=torch.float32, device=self.device)
+
             # Multiplicative orienting gate: zero drift when standing motionless (`m_pen == 0` & `m_da == 0`)!
             rot_gate = torch.clamp(m_pen + 1.8 * m_da + float(p["cx_gate_base"]), 0.0, 1.0)
-            g_cx = rot_gate * (0.65 + p["cx_gate_da"] * m_da + p["cx_gate_oa"] * m_oa + 0.45 * m_5ht + p["cx_gate_pen"] * m_pen)
+            g_cx = rot_gate * (
+                0.65
+                + p["cx_gate_da"] * m_da
+                + p["cx_gate_oa"] * m_oa
+                + 0.45 * m_5ht
+                + p["cx_gate_pen"] * m_pen
+                + 0.55 * an_cx_gain
+            )
             self._last_cx_gate_t = g_cx.detach()
 
             r_th = p["cx_rate_thresh_hz"]
@@ -1276,7 +1347,11 @@ class PanCNSPlasticity:
 
         if abs(r_val) > 0.02:
             fb_half = p["fb_rate_half_hz"]
-            k_fb = p["fb_k_goal_s"]
+            an_bg_fb = getattr(eng, "an_broadcast_gains", None)
+            if an_bg_fb is not None and an_bg_fb.numel() >= 2:
+                k_fb = p["fb_k_goal_s"] * (1.0 + 0.35 * an_bg_fb[1].clamp(0.0, 1.0))
+            else:
+                k_fb = p["fb_k_goal_s"]
             if self.n_fbi_edges > 0:
                 ui_pre = self.fbi_r_pre / (self.fbi_r_pre + fb_half)
                 # Use live subthreshold + spiking activity on FC2 columns so active goal column is tagged!
@@ -1415,6 +1490,7 @@ class PanCNSPlasticity:
             "cx_r_pen": self.cx_r_pen.detach().cpu().clone(),
             "cx_mult": self.cx_mult.detach().cpu().clone(),
             "cx_cue_weights": self.cx_cue_weights.detach().cpu().clone(),
+            "cx_sky_grad_weight": self.cx_sky_grad_weight.detach().cpu().clone(),
             "cx_dark_drift_ou": self.cx_dark_drift_ou.detach().cpu().clone(),
             "cx_bump_phase_est": self.cx_bump_phase_est.detach().cpu().clone(),
             "pfna_wind_vec_allo": self.pfna_wind_vec_allo.detach().cpu().clone(),
@@ -1465,6 +1541,7 @@ class PanCNSPlasticity:
         self.cx_cue_weights[0] = 1.0
         self.cx_cue_weights[1] = 0.0
         self.cx_cue_weights[2] = 0.0
+        self.cx_sky_grad_weight.zero_()
         self.cx_dark_drift_ou.zero_()
         self.cx_bump_phase_est[0] = 1.0
         self.cx_bump_phase_est[1] = 0.0
@@ -1476,7 +1553,7 @@ class PanCNSPlasticity:
 
         tensor_names = (
             "cx_r_pre", "cx_r_post", "cx_r_pen", "cx_mult",
-            "cx_cue_weights", "cx_dark_drift_ou", "cx_bump_phase_est", "pfna_wind_vec_allo",
+            "cx_cue_weights", "cx_sky_grad_weight", "cx_dark_drift_ou", "cx_bump_phase_est", "pfna_wind_vec_allo",
             "al_r_pre", "al_r_post", "al_r_pam", "al_r_ppl1", "al_dishab_trace", "al_mult",
             "vnc_r_pre", "vnc_ca_mn", "vnc_mult",
             "fbi_r_pre", "fbi_r_post", "fbi_mult",

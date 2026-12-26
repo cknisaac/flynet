@@ -83,10 +83,46 @@ _MUSCLE_MAX_FORCE_UN = np.array(
     [365.0, 270.0, 154.0, 138.0, 166.0, 122.0, 145.0, 160.0, 115.0, 85.0, 85.0, 80.0],
     dtype=np.float64,
 )
+_APODEME_LEVER_MM = np.array(
+    [0.048, 0.044, 0.044, 0.040, 0.032, 0.026, 0.045, 0.045, 0.040, 0.030, 0.030, 0.028],
+    dtype=np.float64,
+)
+_MUSCLE_L0_MM = np.array(
+    [0.195, 0.175, 0.145, 0.160, 0.115, 0.095, 0.185, 0.185, 0.160, 0.125, 0.125, 0.120],
+    dtype=np.float64,
+)
+_BIART_TI_FLEX_CXTR_MM = 0.010
+_HILL_VMAX_L0_S = np.array([5.5, 11.0, 21.0], dtype=np.float64)
+_HILL_K_AF0 = 0.25
+_HILL_F_ECC = 1.40
+_HILL_V_ECC50 = (_HILL_F_ECC - 1.0) / (1.0 + 1.0 / _HILL_K_AF0)
+_HILL_WL = 0.45
 
 _LEFT_LEGS = np.array([0, 1, 4], dtype=np.int64)   # T1_L, T2_L, T3_L
 _RIGHT_LEGS = np.array([2, 3, 5], dtype=np.int64)  # T1_R, T2_R, T3_R
 PREMOTOR_IN_NAMES_7: tuple[str, ...] = ("IN06B", "IN07B", "IN08A", "IN09A", "IN19A", "IN19B", "IN21A")
+
+
+def hill_force_length(l_norm: np.ndarray | float) -> np.ndarray:
+    """Active insect sarcomere force-length relation f_L(l / l_0) with f_L(1.0) == 1.0."""
+    ln = np.asarray(l_norm, dtype=np.float64)
+    return np.maximum(0.05, np.exp(-(((ln - 1.0) / _HILL_WL) ** 2)))
+
+
+def hill_force_velocity(v_norm: np.ndarray | float) -> np.ndarray:
+    """Exact C1-smooth Hill force-velocity curve f_V(v / v_max) (K_Hill = 0.25, f_ecc = 1.40, v_ecc50 = 0.080)."""
+    vn = np.asarray(v_norm, dtype=np.float64)
+    v_pos = np.maximum(0.0, vn)
+    v_neg = np.maximum(0.0, -vn)
+    f_conc = np.maximum(0.05, (1.0 - v_pos) / (1.0 + v_pos / _HILL_K_AF0))
+    f_ecc = 1.0 + (_HILL_F_ECC - 1.0) * (v_neg / (v_neg + _HILL_V_ECC50))
+    return np.where(vn >= 0.0, f_conc, f_ecc)
+
+
+def hill_passive_pe(l_norm: np.ndarray | float) -> np.ndarray:
+    """Passive parallel-elastic sarcomere force f_PE(l / l_0) (strictly 0.0 for l / l_0 <= 1.08)."""
+    ln = np.asarray(l_norm, dtype=np.float64)
+    return 0.06 * np.expm1(np.minimum(3.0, 5.5 * np.maximum(0.0, ln - 1.08)))
 
 
 def _as_numpy_1d(arr: Any) -> np.ndarray:
@@ -403,7 +439,7 @@ class HeadlessVNCMotorPort:
                 return a
             return np.unique(np.concatenate([a, b]))
 
-        groom_ant = _resolve_query_indices(engine, ("aDN1", "aDN2", "DNg11", "DNg12"))
+        groom_ant = _resolve_query_indices(engine, ("DNg62", "DNge078", "aDN1", "aDN2", "DNg11", "DNg12"))
         groom_post = _resolve_query_indices(engine, ("DNp13", "DNb01", "DNg27"))
         dnb01_idx = _resolve_query_indices(engine, ("DNb01",))
         fwd_raw = _union(
@@ -411,11 +447,18 @@ class HeadlessVNCMotorPort:
             _resolve_query_indices(engine, ("BDN2", "DNg100", "DNb08", "DNg97", "DNg14")),
         )
         fwd_clean = np.setdiff1d(fwd_raw, dnb01_idx, assume_unique=True) if dnb01_idx.size > 0 else fwd_raw
+        freeze_idx = _resolve_query_indices(engine, ("DN_freeze", "DNp09"))
+        halt_raw = _resolve_query_indices(
+            engine,
+            ("DN_halt", "DN_Bluebell", "DN_Foxglove", "DNg60", "GNG458", "DNg93", "DNp42"),
+        )
+        halt_clean = np.setdiff1d(halt_raw, freeze_idx, assume_unique=True) if freeze_idx.size > 0 else halt_raw
 
         self._eff_indices = {
             "forward_dn": fwd_clean,
             "escape": _resolve_query_indices(engine, ("DN_escape", "DNp01_GF", "DNp01", "TTMn")),
-            "halt": _resolve_query_indices(engine, ("DN_halt", "DNp09")),
+            "halt": halt_clean,
+            "freeze": freeze_idx,
             "groom": _union(_resolve_query_indices(engine, ("DN_groom",)), _union(groom_ant, groom_post)),
             "groom_ant": groom_ant,
             "groom_post": groom_post,
@@ -507,6 +550,9 @@ class HeadlessVNCMotorPort:
         self._q_ft = np.zeros(6, dtype=np.float64)      # rad relative to 90 deg neutral
         self._v_ft = np.zeros(6, dtype=np.float64)      # rad/s
         self._q_cxtr = np.zeros(6, dtype=np.float64)    # rad
+        self._v_cxtr = np.zeros(6, dtype=np.float64)    # rad/s
+        self._hill_l_norm = np.ones((6, 12), dtype=np.float64)
+        self._hill_f_vel = np.ones((6, 12, 3), dtype=np.float64)
         self._prev_theta_fti_deg = np.full(6, 90.0, dtype=np.float64)
         self._claw_hyst_deg = np.zeros(6, dtype=np.float64)
         self._virt_load_uN = np.full(6, 1.34, dtype=np.float64)  # 8.04 µN / 6 legs at rest
@@ -612,8 +658,47 @@ class HeadlessVNCMotorPort:
             raise ValueError(f"Unsupported mn_spikes shape {arr.shape}")
         return buf, ttm
 
+    def compute_hill_scaling(
+        self,
+        q_ft: np.ndarray | None = None,
+        v_ft: np.ndarray | None = None,
+        q_cxtr: np.ndarray | None = None,
+        v_cxtr: np.ndarray | None = None,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Compute per-muscle Hill f_L(l/l0), C1 f_V(v/vmax), and passive f_PE(l/l0) scaling factors."""
+        qf = self._q_ft if q_ft is None else np.asarray(q_ft, dtype=np.float64).reshape(6)
+        vf = self._v_ft if v_ft is None else np.asarray(v_ft, dtype=np.float64).reshape(6)
+        qc = self._q_cxtr if q_cxtr is None else np.asarray(q_cxtr, dtype=np.float64).reshape(6)
+        vc = self._v_cxtr if v_cxtr is None else np.asarray(v_cxtr, dtype=np.float64).reshape(6)
+
+        q_m = np.zeros((6, 12), dtype=np.float64)
+        v_m = np.zeros((6, 12), dtype=np.float64)
+        q_m[:, 0] = qc
+        q_m[:, 1] = -qc
+        q_m[:, 2] = qf
+        q_m[:, 3] = -qf
+        v_m[:, 0] = vc
+        v_m[:, 1] = -vc
+        v_m[:, 2] = vf
+        v_m[:, 3] = -vf
+
+        dl_mm = -_APODEME_LEVER_MM[None, :] * q_m
+        dl_mm[:, 2] -= _BIART_TI_FLEX_CXTR_MM * qc
+        l_norm = np.clip(1.0 + dl_mm / _MUSCLE_L0_MM[None, :], 0.45, 1.65)
+
+        v_fib = (_APODEME_LEVER_MM[None, :] * v_m) / _MUSCLE_L0_MM[None, :]
+        v_fib[:, 2] += (_BIART_TI_FLEX_CXTR_MM * vc) / _MUSCLE_L0_MM[2]
+        v_norm = v_fib[:, :, None] / _HILL_VMAX_L0_S[None, None, :]
+
+        f_len = hill_force_length(l_norm)
+        f_vel = hill_force_velocity(v_norm)
+        f_pe = hill_passive_pe(l_norm)
+        self._hill_l_norm[:] = l_norm
+        self._hill_f_vel[:] = f_vel
+        return f_len, f_vel, f_pe
+
     def _step_hill_muscles(self, incoming_6x6x3: np.ndarray, oa: float) -> None:
-        """Advance vectorized 3-tier STP + GluRIIA/IIB + Hill muscle ODE."""
+        """Advance vectorized 3-tier STP + GluRIIA/IIB + Hill f_L*f_V muscle ODE."""
         dt = self.dt_ms
         self.stp_u = _U0 + (self.stp_u - _U0) * self._stp_fac_dec
         self.stp_r = 1.0 - (1.0 - self.stp_r) * self._stp_rec_dec
@@ -650,11 +735,13 @@ class HeadlessVNCMotorPort:
         alpha = np.where(a_inf > self.activation, a_rise, a_fall)
         self.activation += (a_inf - self.activation) * alpha
 
-        act_w = (self.activation * _TIER_W[None, None, :]).sum(axis=2)
+        f_len, f_vel, f_pe = self.compute_hill_scaling()
+        act_iso = (self.activation * _TIER_W[None, None, :]).sum(axis=2)
+        act_w = (self.activation * _TIER_W[None, None, :] * f_len[:, :, None] * f_vel).sum(axis=2) + f_pe
         self.muscle_force_uN[:] = act_w * _MUSCLE_MAX_FORCE_UN[None, :]
         gaba_boost = 1.0 + 0.35 * np.minimum(1.0, self._in09a_rate_hz_6 / 40.0)
-        self._active_flex_ec[:] = np.clip(act_w[:, 2] * 1.35 * gaba_boost, 0.0, 1.5)
-        self._active_ext_ec[:] = np.clip(act_w[:, 3] * 1.35 * gaba_boost, 0.0, 1.5)
+        self._active_flex_ec[:] = np.clip(act_iso[:, 2] * 1.35 * gaba_boost, 0.0, 1.5)
+        self._active_ext_ec[:] = np.clip(act_iso[:, 3] * 1.35 * gaba_boost, 0.0, 1.5)
 
     def _update_virtual_proprioception(self) -> None:
         """Advance lightweight virtual joint mechanics and compute 10-ch SN conductances."""
@@ -669,7 +756,9 @@ class HeadlessVNCMotorPort:
         self._q_ft[:] = q_ft_new
 
         cx_target = np.clip((f[:, 0] - f[:, 1]) / 180.0, -0.75, 0.75)
-        self._q_cxtr += a_q * (cx_target - self._q_cxtr)
+        q_cx_new = self._q_cxtr + a_q * (cx_target - self._q_cxtr)
+        self._v_cxtr[:] = (q_cx_new - self._q_cxtr) / dt_s
+        self._q_cxtr[:] = q_cx_new
 
         # Virtual stance load (µN): resting body weight share (~1.34 µN/leg) + active depression - levation
         raw_load = np.maximum(0.0, 1.34 + 0.35 * f[:, 0] + 0.25 * f[:, 4] - 0.55 * f[:, 1] - 0.30 * f[:, 5])
@@ -779,6 +868,7 @@ class HeadlessVNCMotorPort:
 
         back_drive = _norm_eff("backward", 60.0)
         halt_drive = _norm_eff("halt", 60.0)
+        freeze_drive = _norm_eff("freeze", 60.0)
         steer_l = _norm_eff("steer_L", 70.0)
         steer_r = _norm_eff("steer_R", 70.0)
         u_anti = _norm_eff("antigoal", 45.0)
@@ -822,7 +912,7 @@ class HeadlessVNCMotorPort:
             turn=float(self._turn_filt),
             lateral=float(self._lateral_filt),
             escape_jump=max(_norm_eff("escape", 50.0), ttm_jump_norm),
-            freeze_halt=halt_drive,
+            freeze_halt=max(halt_drive, freeze_drive),
             groom=_norm_eff("groom", 60.0),
             wing_left=_norm_eff("wing_L", 80.0),
             wing_right=_norm_eff("wing_R", 80.0),
@@ -1286,6 +1376,9 @@ class HeadlessVNCMotorPort:
             "q_ft": self._q_ft.copy(),
             "v_ft": self._v_ft.copy(),
             "q_cxtr": self._q_cxtr.copy(),
+            "v_cxtr": self._v_cxtr.copy(),
+            "hill_l_norm": self._hill_l_norm.copy(),
+            "hill_f_vel": self._hill_f_vel.copy(),
             "prev_theta_fti_deg": self._prev_theta_fti_deg.copy(),
             "claw_hyst_deg": self._claw_hyst_deg.copy(),
             "virt_load_uN": self._virt_load_uN.copy(),
@@ -1350,6 +1443,18 @@ class HeadlessVNCMotorPort:
                 getattr(self, attr)[:] = np.asarray(d[key], dtype=np.float64)
         if "contacts" in d:
             self._contacts[:] = np.asarray(d["contacts"]).astype(bool)
+        if "v_cxtr" in d:
+            self._v_cxtr[:] = np.asarray(d["v_cxtr"], dtype=np.float64)
+        else:
+            self._v_cxtr.fill(0.0)
+        if "hill_l_norm" in d:
+            self._hill_l_norm[:] = np.asarray(d["hill_l_norm"], dtype=np.float64)
+        else:
+            self._hill_l_norm.fill(1.0)
+        if "hill_f_vel" in d:
+            self._hill_f_vel[:] = np.asarray(d["hill_f_vel"], dtype=np.float64)
+        else:
+            self._hill_f_vel.fill(1.0)
         if "oa_eff_rate_hz" in d:
             self._oa_eff_rate_hz = float(np.asarray(d["oa_eff_rate_hz"]).item())
         if "in09_19_rate_hz" in d:
