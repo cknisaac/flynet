@@ -364,6 +364,7 @@ class WorldAndNaturalRLPort:
         # Receptor-class vectors (1, 53): Or/Orco vs Ir8a/Ir25a vs Gr21a/Gr63a (V)
         is_ir = np.array([g in IR_TONIC_GLOMERULI for g in CANONICAL_53_GLOMERULI], dtype=bool)
         is_v = np.array([g == "V" for g in CANONICAL_53_GLOMERULI], dtype=bool)
+        self._m_orco_vec = (~(is_ir | is_v)).astype(np.float64)[None, :]  # 38 Or/Orco glomeruli sensitize via PKC-S289!
         tau_bind = np.where(is_ir, self.cfg.orn_tau_bind_ir_ms, self.cfg.orn_tau_bind_or_ms)
         self._a_bind_vec = (-np.expm1(-1.0 / np.maximum(tau_bind, 1.0)))[None, :]
         self._wf_alpha_vec = np.where(is_ir, 0.08, np.where(is_v, 0.25, 1.00))[None, :]
@@ -382,10 +383,14 @@ class WorldAndNaturalRLPort:
 
     def reset(self) -> None:
         self._rng = np.random.default_rng(self.seed + 303)
-        # Bilateral `(2, 53)` `[Left, Right]` receptor & Weber-Fechner states
+        # Bilateral `(2, 53)` `[Left, Right]` receptor, Orco PKC-S289 sensitization & Weber-Fechner states
         self._r_star = np.stack([self._a0, self._a0], axis=0).copy()
+        self._orn_eps_ca = np.zeros((2, 53), dtype=np.float64)
+        self._p_orco = np.zeros((2, 53), dtype=np.float64)
         self._orn_eps = np.stack([self._eps0, self._eps0], axis=0).copy()
         self._orn_a_bar = np.stack([self._a0, self._a0], axis=0).copy()
+        self._nompc_labellar_adapt = 0.0
+        self.last_nompc_hard_inh = 0.0
         self.last_v_tep_lr = np.ones((2, 53), dtype=np.float64)
         self.last_orn_g_lr = np.zeros((2, 53), dtype=np.float64)
 
@@ -507,14 +512,23 @@ class WorldAndNaturalRLPort:
                 ]
             )
         )
-        bm_mouth_tex = np.unique(
+        bm_labellar_outer = np.unique(
             np.concatenate(
                 [
                     np.asarray(engine.resolve_indices(q), dtype=np.int64)
-                    for q in ("BM_Taste", "TPMN1", "TPMN2", "BM_Hau", "BM_MaPa")
+                    for q in ("BM_Taste", "BM_Hau", "BM_MaPa")
                 ]
             )
         )
+        bm_peg_inner = np.unique(
+            np.concatenate(
+                [
+                    np.asarray(engine.resolve_indices(q), dtype=np.int64)
+                    for q in ("TPMN1", "TPMN2")
+                ]
+            )
+        )
+        bm_mouth_tex = np.unique(np.concatenate([bm_labellar_outer, bm_peg_inner]))
         bm_pharynx_flow = np.asarray(engine.resolve_indices("aPhM"), dtype=np.int64)
 
         # 4. 5-Organ Gustatory System (`Tastekin et al. Cell 2026`), Contact Pheromones & Nociceptors
@@ -568,7 +582,9 @@ class WorldAndNaturalRLPort:
         self._bindings = {
             "vp1d": vp1d, "vp1l": vp1l, "vp1m": vp1m, "vp2": vp2,
             "vp3a": vp3a, "vp3b": vp3b, "vp4": vp4, "vp5": vp5,
-            "bm_eye_head": bm_eye_head, "bm_mouth_tex": bm_mouth_tex, "bm_pharynx_flow": bm_pharynx_flow,
+            "bm_eye_head": bm_eye_head, "bm_mouth_tex": bm_mouth_tex,
+            "bm_labellar_outer": bm_labellar_outer, "bm_peg_inner": bm_peg_inner,
+            "bm_pharynx_flow": bm_pharynx_flow,
             "grn_sweet_lb1": grn_sweet_lb1, "grn_water_lb3": grn_water_lb3,
             "grn_bitter_lb2": grn_bitter_lb2, "grn_yeast_lb4": grn_yeast_lb4,
             "tp_claw": tp_claw, "tp_dorsal": tp_dorsal,
@@ -675,6 +691,8 @@ class WorldAndNaturalRLPort:
         odor: np.ndarray | Mapping[str, Any] | None,
         *,
         protein_hunger: float = 0.0,
+        circadian_orn_gain: float = 1.0,
+        sensory_gate: float = 1.0,
     ) -> dict[str, Any]:
         c = self.cfg
         s_pos, s_neg = self.parse_odor_input(odor)
@@ -695,14 +713,27 @@ class WorldAndNaturalRLPort:
         r_inf = np.clip(a_inf_exc - a_inh, 0.0, 1.0)
         self._r_star += self._a_bind_vec * (r_inf - self._r_star)
 
-        # Exact Gorur-Shandilya Weber-Fechner integral adaptation (no leak during sustained odor;
-        # recovery with true `orn_tau_rec_ms` ONLY when R* drops back near/below a0!)
-        below_mask = (self._r_star <= (a0_row + 0.008)).astype(np.float64)
-        d_eps = (
-            self._wf_alpha_vec * (2.6 * (self._r_star - a0_row) / c.orn_tau_adapt_ms)
-            - below_mask * ((self._orn_eps - eps0_row) / c.orn_tau_rec_ms)
+        # Biphasic Orco (Or83b) PKC-S289 subthreshold sensitization (Getahun et al. 2013, 2016; Sargsyan 2011)
+        # paired with suprathreshold Ca2+ Weber-Fechner adaptation (Gorur-Shandilya et al. 2017)!
+        # Ir8a/Ir25a and Gr21a/63a ("V") lack Orco (_m_orco_vec == 0) and show ZERO subthreshold sensitization!
+        dr_pos = np.maximum(0.0, self._r_star - a0_row)
+        phi_sub = (dr_pos / (dr_pos + 0.018)) * np.exp(-dr_pos / 0.075)
+        dr_can = np.maximum(0.0, dr_pos - 0.12)
+        phi_can = (dr_can * dr_can) / (0.08 * 0.08 + dr_can * dr_can)
+        dp_orco = self._m_orco_vec * (
+            (phi_sub * (1.0 - self._p_orco)) / 1400.0
+            - (phi_can * self._p_orco) / 450.0
+            - self._p_orco / 14000.0
         )
-        self._orn_eps = np.clip(self._orn_eps + d_eps, -4.0, 10.0)
+        self._p_orco = np.clip(self._p_orco + dp_orco, 0.0, 1.0)
+
+        dr_wf = np.maximum(0.0, dr_pos - 0.045)
+        d_eps_ca = (
+            self._wf_alpha_vec * (2.6 * dr_wf / c.orn_tau_adapt_ms)
+            - self._orn_eps_ca / (c.orn_tau_rec_ms * (1.0 + 4.0 * dr_wf))
+        )
+        self._orn_eps_ca = np.clip(self._orn_eps_ca + d_eps_ca, 0.0, 10.0)
+        self._orn_eps = np.clip(eps0_row + self._orn_eps_ca - 1.35 * self._p_orco, -4.0, 10.0)
 
         # Stage 2: Differentiating filter (`2.8` on phasic Or/Orco vs `0.40` on tonic Ir8a/Ir25a!)
         a_hp = -math.expm1(-1.0 / c.orn_tau_hp_ms)
@@ -711,6 +742,9 @@ class WorldAndNaturalRLPort:
 
         g_trans = np.clip(c.orn_g_exc_max_ns * drive_raw, 0.0, 15.0)  # (2, 53)
         g0_base = c.orn_g_exc_max_ns * a0_row
+        # Autonomous peripheral PER/TIM circadian olfactory rhythm (Krishnan et al. Nature 1999: ZT 17 peak!)
+        circ_g = max(0.5, min(1.6, float(circadian_orn_gain))) * max(0.15, min(1.0, float(sensory_gate)))
+        g_trans = np.clip((0.35 + 0.65 * circ_g) * g0_base + circ_g * (g_trans - g0_base), 0.0, 15.0)
 
         # Stage 3: Analytic 20-Sensillum Transepithelial Endolymph (V_TEP) Ephaptic Lateral Inhibition
         #          (Su et al. Nature 2012; Zhang et al. Nat. Commun. 2019: morphometric w_A=1.80 > w_B=1.00!)
@@ -755,6 +789,7 @@ class WorldAndNaturalRLPort:
             "orn_g_left_mean_nS": float(g_eff[0].mean()),
             "orn_g_right_mean_nS": float(g_eff[1].mean()),
             "min_sensillum_v_tep": float(v_tep.min()),
+            "orco_pkc_sensitization_max": float(self._p_orco.max()),
             "top_glomerulus": CANONICAL_53_GLOMERULI[int(np.argmax(mean_r - self._a0))],
         }
 
@@ -873,6 +908,8 @@ class WorldAndNaturalRLPort:
         osmolality_mOsm: float,
         per_contact_gate: float,
         swallowing_gate: float,
+        food_hardness: float = 0.20,
+        wing_dust: float = 0.0,
     ) -> dict[str, Any]:
         """5-organ 8-chemical taste, `OBP49a` peripheral gating, `ppk23/25` pheromones & modality-partitioned RL."""
         c = self.cfg
@@ -943,21 +980,50 @@ class WorldAndNaturalRLPort:
                 if len(b["grn_lgag_r"]) > 0:
                     engine.add_external_conductance(b["grn_lgag_r"], g_exc_nS=float(0.80 * c.grn_g_exc_max_ns * tarsal_chem))
 
-        #    - Organ 2 & 3: External labellar bristles (`LB1..4`) & labellar taste pegs (`claw_tpGRN` / `dorsal_tpGRN`)
-        g_lb1 = c.grn_g_exc_max_ns * per_contact_gate * min(1.0, self._sweet_state + 0.65 * self._fatty_state + 0.35 * self._low_salt_state)
+        #    - Organ 2 & 3: External labellar bristles (`LB1..4` + `BM_Taste` NOMPC) & inner taste pegs (`tpGRN` + `TPMN1/2`)
+        #      (Jeong et al. 2016; Sánchez-Alcañiz et al. 2017; Zhou et al. 2019)
+        h_food = float(np.clip(food_hardness, 0.0, 1.0))
+        has_labellar_stim = max(
+            self._sweet_state, self._water_state, self._bitter_state,
+            self._amino_state, self._fatty_state, self._low_salt_state,
+            self._high_salt_state, self._sour_state, self._carb_state,
+        ) > 1e-3
+        f_mech_lb = (per_contact_gate * h_food) if has_labellar_stim else 0.0
+        self._nompc_labellar_adapt += (-math.expm1(-1.0 / 45.0)) * (f_mech_lb - self._nompc_labellar_adapt)
+        r_nompc = float(np.clip(0.50 * f_mech_lb + 0.80 * max(0.0, f_mech_lb - self._nompc_labellar_adapt), 0.0, 1.2))
+        nompc_ex = max(0.0, r_nompc - 0.36)
+        i_hard = (nompc_ex * nompc_ex) / (0.20 * 0.20 + nompc_ex * nompc_ex)
+        self.last_nompc_hard_inh = float(i_hard)
+
+        r_p_nompc = r_nompc ** 1.6
+        g_bm_outer = c.tactile_g_exc_max_ns * (r_p_nompc / (0.36 ** 1.6 + r_p_nompc)) if r_nompc > 1e-4 else 0.0
+        peg_gate = 1.0 / (1.0 + math.exp(-(per_contact_gate - 0.62) / 0.08)) if per_contact_gate < 0.99 else 1.0
+        tpmn_ex = max(0.0, r_nompc - 0.40)
+        g_tpmn_inner = c.tactile_g_exc_max_ns * peg_gate * ((tpmn_ex * tpmn_ex) / (0.22 * 0.22 + tpmn_ex * tpmn_ex))
+
+        # Presynaptic NOMPC -> GABA_B inhibition of sweet LB1 axon terminals on hard (>2% agarose) substrates!
+        g_lb1 = (
+            c.grn_g_exc_max_ns
+            * per_contact_gate
+            * min(1.0, self._sweet_state + 0.65 * self._fatty_state + 0.35 * self._low_salt_state)
+            / (1.0 + 3.4 * i_hard)
+        )
         g_lb3 = c.grn_g_exc_max_ns * per_contact_gate * self._water_state
         g_lb2 = c.grn_g_exc_max_ns * per_contact_gate * min(1.0, self._bitter_state + 0.85 * self._high_salt_state + 0.65 * self._sour_state)
         g_lb4 = c.grn_g_exc_max_ns * per_contact_gate * min(1.0, self._amino_state + 0.80 * self._low_salt_state + sour_app)
-        g_tp_claw = c.grn_g_exc_max_ns * per_contact_gate * min(1.0, 0.90 * self._carb_state + 0.75 * self._amino_state + 0.55 * self._fatty_state)
-        g_tp_dors = c.grn_g_exc_max_ns * per_contact_gate * min(1.0, 0.80 * self._bitter_state + 0.75 * self._high_salt_state)
+        g_tp_claw = c.grn_g_exc_max_ns * per_contact_gate * peg_gate * min(1.0, 0.90 * self._carb_state + 0.75 * self._amino_state + 0.55 * self._fatty_state)
+        g_tp_dors = c.grn_g_exc_max_ns * per_contact_gate * peg_gate * min(1.0, 0.80 * self._bitter_state + 0.75 * self._high_salt_state)
 
-        #    - Organ 4: Internal pharyngeal `PhG1..16` + `aPhM` bolus mechanoreceptors (strictly gated by swallowing!)
+        #    - Organ 4 & 5: Internal pharyngeal `PhG1..16` + `aPhM` (swallowing-gated) & Wing margin `WG` GRNs!
         g_phg = c.grn_g_exc_max_ns * swallowing_gate * min(
             1.0, self._sweet_state + 0.8 * self._amino_state + 0.8 * self._water_state + self._bitter_state
         )
         g_aphm = 0.65 * g_phg
+        g_wing_grn = 0.55 * c.grn_g_exc_max_ns * min(1.0, max(0.0, float(wing_dust)) + 0.35 * self._bitter_state * (1.0 if wing_dust > 0 else 0.0))
 
         for key_b, gv in (
+            ("bm_labellar_outer", g_bm_outer),
+            ("bm_peg_inner", g_tpmn_inner),
             ("grn_sweet_lb1", g_lb1),
             ("grn_water_lb3", g_lb3),
             ("grn_bitter_lb2", g_lb2),
@@ -966,6 +1032,7 @@ class WorldAndNaturalRLPort:
             ("tp_dorsal", g_tp_dors),
             ("grn_phg", g_phg),
             ("bm_pharynx_flow", g_aphm),
+            ("grn_wing", g_wing_grn),
         ):
             if len(b[key_b]) > 0 and gv > 1e-4:
                 engine.add_external_conductance(b[key_b], g_exc_nS=float(gv))
@@ -984,7 +1051,10 @@ class WorldAndNaturalRLPort:
 
         # 7. Sub-Saturating Modality-Partitioned Ascending Reinforcement (`OA-VUMa -> PAM_STM`, `PAM_water`, `PPL1`)
         #    Deletes the indiscriminate 2,164-cell `idx_SEZ` & 1,846-cell `idx_AN` clamps!
-        sweet_nutr_us = min(1.0, self._sweet_state + 0.80 * self._amino_state + 0.70 * self._fatty_state + 0.55 * self._low_salt_state + 0.30 * self._carb_state)
+        sweet_nutr_us = (
+            min(1.0, self._sweet_state + 0.80 * self._amino_state + 0.70 * self._fatty_state + 0.55 * self._low_salt_state + 0.30 * self._carb_state)
+            / (1.0 + 2.2 * i_hard)
+        )
         water_us = self._water_state * float(np.clip((osmolality_mOsm - 292.0) / 35.0, 0.25, 1.40))
         punish_us = min(1.0, max(self._bitter_state, self._high_salt_state, self._sour_state, self._noci_state))
 
@@ -1008,6 +1078,9 @@ class WorldAndNaturalRLPort:
 
         return {
             "g_grn_sweet_nS": g_lb1,
+            "g_bm_labellar_outer_nS": g_bm_outer,
+            "g_tpmn_peg_inner_nS": g_tpmn_inner,
+            "nompc_hardness_inh": i_hard,
             "g_grn_water_nS": g_lb3,
             "g_grn_bitter_nS": g_lb2,
             "g_grn_yeast_salt_nS": g_lb4,
@@ -1047,13 +1120,23 @@ class WorldAndNaturalRLPort:
         osmolality_mOsm: float = 310.0,
         per_contact_gate: float = 1.0,
         swallowing_gate: float = 0.0,
+        food_hardness: float = 0.20,
         head_dust: float = 0.0,
+        wing_dust: float = 0.0,
+        circadian_orn_gain: float = 1.0,
+        sensory_gate: float = 1.0,
         custom_currents_pA: Mapping[int | str, float] | None = None,
     ) -> dict[str, Any]:
         """Advance stereo olfaction, 7-VP thermo/hygro, somatotopic touch, 5-organ taste & natural RL by `1 ms`."""
         self._ensure_engine_bindings(engine)
 
-        olf_info = self._step_olfaction_1ms(engine, odor=odor, protein_hunger=protein_hunger)
+        olf_info = self._step_olfaction_1ms(
+            engine,
+            odor=odor,
+            protein_hunger=protein_hunger,
+            circadian_orn_gain=circadian_orn_gain,
+            sensory_gate=sensory_gate,
+        )
         th_info = self._step_thermo_hygro_tactile_1ms(
             engine,
             temperature_c=temperature_c,
@@ -1081,6 +1164,8 @@ class WorldAndNaturalRLPort:
             osmolality_mOsm=osmolality_mOsm,
             per_contact_gate=per_contact_gate,
             swallowing_gate=swallowing_gate,
+            food_hardness=food_hardness,
+            wing_dust=wing_dust,
         )
 
         n_custom = 0

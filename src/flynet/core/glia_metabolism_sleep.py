@@ -52,10 +52,26 @@ Biophysical foundations:
 from __future__ import annotations
 
 import math
+import sys
 from typing import TYPE_CHECKING, Any, Final
 
 import numpy as np
 import torch
+
+if sys.platform == "win32":
+    for _jit_attr, _jit_val in (
+        ("_jit_set_profiling_executor", False),
+        ("_jit_set_profiling_mode", False),
+        ("_jit_set_texpr_fuser_enabled", False),
+        ("_jit_override_can_fuse_on_gpu", False),
+        ("_jit_override_can_fuse_on_cpu", False),
+    ):
+        _jit_fn = getattr(torch._C, _jit_attr, None)
+        if callable(_jit_fn):
+            try:
+                _jit_fn(_jit_val)
+            except Exception:
+                pass
 
 if TYPE_CHECKING:
     from flynet.core.malecns_engine import MaleCNSEngine

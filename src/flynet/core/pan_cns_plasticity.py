@@ -50,6 +50,7 @@ _ALPN_TYPE_RE: Final[re.Pattern[str]] = re.compile(
 )
 _FB_TANG_RE: Final[re.Pattern[str]] = re.compile(r"^FB[1-9]", re.IGNORECASE)
 _FB_COL_PRE_RE: Final[re.Pattern[str]] = re.compile(r"^(?:PFN|hDelta|vDelta|FC1|FC3)", re.IGNORECASE)
+_FB_COL_TAG_RE: Final[re.Pattern[str]] = re.compile(r"_C(\d+)(?!\d)", re.IGNORECASE)
 
 PAN_CNS_PLASTICITY_DEFAULTS: Final[dict[str, float]] = {
     # 1. CX ER -> EPG Visual-Tether Anti-Hebbian LTD (Fisher et al. Nature 2022 rotational gate!)
@@ -104,6 +105,10 @@ PAN_CNS_PLASTICITY_DEFAULTS: Final[dict[str, float]] = {
     "fb_k_goal_s": 4.20,
     "fb_norm_alpha": 0.35,
     "pfn_vel_gain_ns": 2.80,
+    "pfnv_vel_gain_ns": 6.02,       # 2.15x PFNd gain compensating 20 PFNv vs 40 PFNd -> hDeltaB EM ratio!
+    "pfn_base_carrier_ns": 0.35,    # Resting PFN carrier tone enabling stationary compass phase readout
+    "pi_tau_s": 300.0,              # Fan-Shaped Body path-integration memory decay (Stone et al. 2017)
+    "pi_fc2_homing_gain_ns": 2.85,  # Context-gated -H/||H|| homing projection onto FC2 goal columns
     # 5. Mushroom Body `KC -> APL` `Dop2R`-Gated Associative LTD (Liu & Davis 2009)
     "ka_w_min": 0.45,
     "ka_w_max": 1.25,
@@ -401,19 +406,60 @@ class PanCNSPlasticity:
             rdeg_e.index_add_(0, self.fbe_edge_post, torch.ones(self.n_fbe_edges, dtype=torch.int64, device=dev))
             self.fbe_row_can_norm.copy_((rdeg_e >= 2) & (self.fbe_row_base_sum > 1e-8))
 
-        # Anatomical azimuth angles for FC2 columns (`[-pi, pi)` sorted by lateral X coordinate in FB)
-        if len(fc2_np) > 0:
-            pos_x = t["pos_um"][fc2_np, 0] if "pos_um" in t else np.arange(len(fc2_np), dtype=np.float32)
+        # Anatomical azimuth angles for FC2 (`C1..C9`) & hDeltaB (`C1..C12`) columns parsed directly
+        # from MaleCNS `_C1.._C12` instance tags (fixes 97.5% bilateral soma-pos_x cancellation!)
+        inst_list: list[str] = getattr(engine, "_instances", [""] * n)
+
+        def _extract_fb_column_angles(idx_arr: np.ndarray, default_n_cols: int) -> tuple[np.ndarray, np.ndarray]:
+            if len(idx_arr) == 0:
+                return np.zeros(0, dtype=np.float32), np.zeros(0, dtype=np.int64)
+            col_ids = np.array(
+                [
+                    int(m.group(1)) if (m := _FB_COL_TAG_RE.search(str(inst_list[int(g)]))) else -1
+                    for g in idx_arr
+                ],
+                dtype=np.int64,
+            )
+            pos_x = t["pos_um"][idx_arr, 0] if "pos_um" in t else np.arange(len(idx_arr), dtype=np.float32)
             order_x = np.argsort(pos_x)
-            fc2_angles = np.empty(len(fc2_np), dtype=np.float32)
-            fc2_angles[order_x] = np.linspace(-math.pi, math.pi, len(fc2_np), endpoint=False, dtype=np.float32)
+            fallback_ang = np.empty(len(idx_arr), dtype=np.float32)
+            fallback_ang[order_x] = np.linspace(-math.pi, math.pi, len(idx_arr), endpoint=False, dtype=np.float32)
+            if np.any(col_ids >= 1):
+                n_cols = max(default_n_cols, int(col_ids.max()))
+                col_ang = (-math.pi + (2.0 * math.pi * (col_ids - 1)) / float(n_cols)).astype(np.float32)
+                angles = np.where(col_ids >= 1, col_ang, fallback_ang).astype(np.float32)
+            else:
+                angles = fallback_ang
+            return angles, col_ids
+
+        if len(fc2_np) > 0:
+            fc2_angles, fc2_cols = _extract_fb_column_angles(fc2_np, 9)
+            self.fc2_col_ids_np = fc2_cols
+            self.fc2_angles_np = fc2_angles
             self.fc2_global_i = torch.from_numpy(fc2_np).to(device=dev, dtype=torch.long)
             self.fc2_cos = torch.from_numpy(np.cos(fc2_angles)).to(device=dev, dtype=torch.float32)
             self.fc2_sin = torch.from_numpy(np.sin(fc2_angles)).to(device=dev, dtype=torch.float32)
         else:
+            self.fc2_col_ids_np = np.zeros(0, dtype=np.int64)
+            self.fc2_angles_np = np.zeros(0, dtype=np.float32)
             self.fc2_global_i = torch.zeros(0, dtype=torch.long, device=dev)
             self.fc2_cos = torch.zeros(0, dtype=torch.float32, device=dev)
             self.fc2_sin = torch.zeros(0, dtype=torch.float32, device=dev)
+
+        hdb_np = np.asarray(engine.resolve_indices("hDeltaB"), dtype=np.int64)
+        if len(hdb_np) > 0:
+            hdb_angles, hdb_cols = _extract_fb_column_angles(hdb_np, 12)
+            self.hdeltab_col_ids_np = hdb_cols
+            self.hdeltab_angles_np = hdb_angles
+            self.hdeltab_global_i = torch.from_numpy(hdb_np).to(device=dev, dtype=torch.long)
+            self.hdeltab_cos = torch.from_numpy(np.cos(hdb_angles)).to(device=dev, dtype=torch.float32)
+            self.hdeltab_sin = torch.from_numpy(np.sin(hdb_angles)).to(device=dev, dtype=torch.float32)
+        else:
+            self.hdeltab_col_ids_np = np.zeros(0, dtype=np.int64)
+            self.hdeltab_angles_np = np.zeros(0, dtype=np.float32)
+            self.hdeltab_global_i = torch.zeros(0, dtype=torch.long, device=dev)
+            self.hdeltab_cos = torch.zeros(0, dtype=torch.float32, device=dev)
+            self.hdeltab_sin = torch.zeros(0, dtype=torch.float32, device=dev)
 
         # Translational velocity basis populations `PFNd_L/R` & `PFNv_L/R` (Lyu, Abbott & Maimon Nature 2022)
         self.pfnd_l = torch.from_numpy(np.asarray(engine.resolve_indices("PFNd", side="left"), dtype=np.int64)).to(device=dev, dtype=torch.long)
@@ -466,6 +512,23 @@ class PanCNSPlasticity:
             return 0.0, 0.0
         cx = float((act * self.fc2_cos).sum().item()) / tot
         cy = float((act * self.fc2_sin).sum().item()) / tot
+        return math.atan2(cy, cx), math.hypot(cx, cy)
+
+    @torch.no_grad()
+    def compute_hdeltab_travel_heading(self, engine: Any | None = None) -> tuple[float, float]:
+        """Decode emergent allocentric travel-direction vector `(travel_rad, bump_strength)` from `hDeltaB` columns."""
+        eng = self._engine if engine is None else engine
+        if self.hdeltab_global_i.numel() == 0 or eng is None:
+            return 0.0, 0.0
+        el_hdb = eng.e_l.index_select(0, self.hdeltab_global_i).squeeze(1)
+        v_hdb = (eng.v_dend_mV.index_select(0, self.hdeltab_global_i) - el_hdb).clamp_min(0.0)
+        sp_hdb = eng.last_spikes.index_select(0, self.hdeltab_global_i) * 15.0
+        act = v_hdb + sp_hdb
+        tot = float(act.sum().item())
+        if tot <= 1e-6:
+            return 0.0, 0.0
+        cx = float((act * self.hdeltab_cos).sum().item()) / tot
+        cy = float((act * self.hdeltab_sin).sum().item()) / tot
         return math.atan2(cy, cx), math.hypot(cx, cy)
 
     @torch.no_grad()
@@ -550,35 +613,66 @@ class PanCNSPlasticity:
         valence_override: float | None = None,
         v_fwd: float = 0.0,
         v_lat: float = 0.0,
+        homing_gate: float = 0.0,
         return_metrics: bool = True,
     ) -> dict[str, float]:
-        """Advance all 5 Pan-CNS plasticity circuits & `PFNd/v -> hDeltaB` basis drive by 1.0 ms."""
+        """Advance all 5 Pan-CNS plasticity circuits, `PFNd/v -> hDeltaB` 4-vector basis & `hDeltaB -> FC2` homing by 1.0 ms."""
         eng = self._engine if engine is None else engine
         p = self.params
 
-        # 4-Basis Translational Velocity Drive onto `PFNd_L/R` (±45 deg fwd) & `PFNv_L/R` (±135 deg back)
-        # (Lyu, Abbott & Maimon Nature 2022) — active even if plasticity weights are frozen!
-        if eng is not None and (abs(v_fwd) > 1e-4 or abs(v_lat) > 1e-4):
-            vg = float(p["pfn_vel_gain_ns"])
-            d_l = max(0.0, 0.7071 * (v_fwd + v_lat))
-            d_r = max(0.0, 0.7071 * (v_fwd - v_lat))
-            v_l = max(0.0, 0.7071 * (-v_fwd + v_lat))
-            v_r = max(0.0, 0.7071 * (-v_fwd - v_lat))
-            if self.pfnd_l.numel() > 0 and d_l > 1e-4:
-                eng.add_external_conductance(self.pfnd_l, g_exc_nS=min(5.0, vg * d_l))
-            if self.pfnd_r.numel() > 0 and d_r > 1e-4:
-                eng.add_external_conductance(self.pfnd_r, g_exc_nS=min(5.0, vg * d_r))
-            if self.pfnv_l.numel() > 0 and v_l > 1e-4:
-                eng.add_external_conductance(self.pfnv_l, g_exc_nS=min(5.0, vg * v_l))
-            if self.pfnv_r.numel() > 0 and v_r > 1e-4:
-                eng.add_external_conductance(self.pfnv_r, g_exc_nS=min(5.0, vg * v_r))
+        # Exact Lyu, Abbott & Maimon (Nature 2022) & Lu et al. (Nature 2022) 4-basis body-to-world rotation drives:
+        #   - PFNd_L: +45 deg (forward-ipsilateral L)   -> +v_fwd + v_lat
+        #   - PFNd_R: -45 deg (forward-ipsilateral R)   -> +v_fwd - v_lat
+        #   - PFNv_L: -135 deg (backward-CONTRALATERAL R, paired w/ hDeltaB +180 deg shift!) -> -v_fwd - v_lat
+        #   - PFNv_R: +135 deg (backward-CONTRALATERAL L, paired w/ hDeltaB +180 deg shift!) -> -v_fwd + v_lat
+        if eng is not None:
+            g_pfn_base = float(p.get("pfn_base_carrier_ns", 0.35))
+            moving = (abs(v_fwd) > 1e-4) or (abs(v_lat) > 1e-4)
+            if moving:
+                vg_d = float(p["pfn_vel_gain_ns"])
+                vg_v = float(p.get("pfnv_vel_gain_ns", 2.15 * vg_d))
+                proj_p45 = 0.70710678 * (v_fwd + v_lat)
+                proj_m45 = 0.70710678 * (v_fwd - v_lat)
 
-            hd_rad, _ = eng.compute_cx_compass()
-            dt_s_1 = self.dt_ms * 1e-3
-            vx_allo = v_fwd * math.cos(hd_rad) - v_lat * math.sin(hd_rad)
-            vy_allo = v_fwd * math.sin(hd_rad) + v_lat * math.cos(hd_rad)
-            self.home_vec_xy[0] = self.home_vec_xy[0] * (1.0 - dt_s_1 / 120.0) + vx_allo * dt_s_1
-            self.home_vec_xy[1] = self.home_vec_xy[1] * (1.0 - dt_s_1 / 120.0) + vy_allo * dt_s_1
+                g_dl = min(5.0, g_pfn_base + vg_d * max(0.0, proj_p45))
+                g_dr = min(5.0, g_pfn_base + vg_d * max(0.0, proj_m45))
+                g_vl = min(5.0, g_pfn_base + vg_v * max(0.0, -proj_p45))
+                g_vr = min(5.0, g_pfn_base + vg_v * max(0.0, -proj_m45))
+                if self.pfnd_l.numel() > 0:
+                    eng.add_external_conductance(self.pfnd_l, g_exc_nS=g_dl)
+                if self.pfnd_r.numel() > 0:
+                    eng.add_external_conductance(self.pfnd_r, g_exc_nS=g_dr)
+                if self.pfnv_l.numel() > 0:
+                    eng.add_external_conductance(self.pfnv_l, g_exc_nS=g_vl)
+                if self.pfnv_r.numel() > 0:
+                    eng.add_external_conductance(self.pfnv_r, g_exc_nS=g_vr)
+
+                speed_2d = math.hypot(v_fwd, v_lat)
+                dt_s_1 = self.dt_ms * 1e-3
+                tau_pi = max(10.0, float(p.get("pi_tau_s", 300.0)))
+                tr_rad, tr_str = self.compute_hdeltab_travel_heading(eng)
+                hd_rad, _ = eng.compute_cx_compass()
+                vx_comp = v_fwd * math.cos(hd_rad) - v_lat * math.sin(hd_rad)
+                vy_comp = v_fwd * math.sin(hd_rad) + v_lat * math.cos(hd_rad)
+                if tr_str > 0.02:
+                    w_hdb = min(1.0, tr_str / 0.12)
+                    vx_allo = w_hdb * (speed_2d * math.cos(tr_rad)) + (1.0 - w_hdb) * vx_comp
+                    vy_allo = w_hdb * (speed_2d * math.sin(tr_rad)) + (1.0 - w_hdb) * vy_comp
+                else:
+                    vx_allo, vy_allo = vx_comp, vy_comp
+                self.home_vec_xy[0] = self.home_vec_xy[0] * (1.0 - dt_s_1 / tau_pi) + vx_allo * dt_s_1
+                self.home_vec_xy[1] = self.home_vec_xy[1] * (1.0 - dt_s_1 / tau_pi) + vy_allo * dt_s_1
+
+            # Context-gated path-integration homing projection `-H / ||H||` onto FC2 goal-heading columns!
+            eta_home = max(0.0, min(1.0, float(homing_gate)))
+            if eta_home > 1e-4 and self.fc2_global_i.numel() > 0:
+                hx = float(self.home_vec_xy[0].item())
+                hy = float(self.home_vec_xy[1].item())
+                h_norm = math.hypot(hx, hy)
+                if h_norm > 1e-5:
+                    g_pi = eta_home * float(p.get("pi_fc2_homing_gain_ns", 2.85)) * math.tanh(h_norm / 0.25)
+                    proj_home = torch.clamp(-(hx * self.fc2_cos + hy * self.fc2_sin) / h_norm, min=0.0)
+                    eng.add_external_conductance(self.fc2_global_i, g_exc_nS=g_pi * proj_home)
 
         if self._frozen:
             self._last_metrics["updated"] = 0.0

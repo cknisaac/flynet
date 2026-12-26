@@ -83,7 +83,9 @@ class SensoryInput:
     sour_acid: float = 0.0
     carbonation: float = 0.0
     caloric_density: float | None = None
+    food_hardness: float = 0.20
     tarsal_taste: np.ndarray | Sequence[float] | None = None
+    body_dust: np.ndarray | Sequence[float] | float | None = None
     female_pheromone_7_11_hd: float = 0.0
     male_pheromone_7_t: float = 0.0
     heat_nociception: float = 0.0

@@ -38,6 +38,7 @@ MaleCNS v1.0 presets (`full_malecns`, `fast_75k`, `lite_6k`):
 from __future__ import annotations
 
 import math
+import sys
 from typing import Any, Final
 
 import numpy as np
@@ -45,8 +46,23 @@ from scipy import sparse
 import torch
 from torch import nn
 
+if sys.platform == "win32":
+    for _jit_attr, _jit_val in (
+        ("_jit_set_profiling_executor", False),
+        ("_jit_set_profiling_mode", False),
+        ("_jit_set_texpr_fuser_enabled", False),
+        ("_jit_override_can_fuse_on_gpu", False),
+        ("_jit_override_can_fuse_on_cpu", False),
+    ):
+        _jit_fn = getattr(torch._C, _jit_attr, None)
+        if callable(_jit_fn):
+            try:
+                _jit_fn(_jit_val)
+            except Exception:
+                pass
 
-@torch.jit.script
+
+@torch.no_grad()
 def _fused_mb_5zone_edge_cascade(
     kc_zone_cam: torch.Tensor,
     c_da_mbon: torch.Tensor,
@@ -61,6 +77,8 @@ def _fused_mb_5zone_edge_cascade(
     dpm_amn: torch.Tensor,
     kc_orb2a_seed: torch.Tensor,
     mp1_osc_gate: torch.Tensor,
+    mbon12_recon_lr: torch.Tensor,
+    mvp2_shunt_mbon: torch.Tensor,
     edge_kc_zone_flat: torch.Tensor,
     edge_mbon: torch.Tensor,
     edge_kc: torch.Tensor,
@@ -74,9 +92,12 @@ def _fused_mb_5zone_edge_cascade(
     edge_beta: torch.Tensor,
     edge_d1des: torch.Tensor,
     edge_occ: torch.Tensor,
+    edge_efwd: torch.Tensor,
     edge_camp: torch.Tensor,
     edge_gq: torch.Tensor,
+    edge_ip3: torch.Tensor,
     edge_rac1: torch.Tensor,
+    edge_lab: torch.Tensor,
     edge_arm: torch.Tensor,
     edge_w: torch.Tensor,
     edge_w_slow: torch.Tensor,
@@ -91,6 +112,7 @@ def _fused_mb_5zone_edge_cascade(
     kappa_occ: float,
     q_occ_on: float,
     q_occ_off: float,
+    q_efwd: float,
     k_dunce: float,
     k_rut: float,
     k_amn_camp: float,
@@ -98,15 +120,23 @@ def _fused_mb_5zone_edge_cascade(
     theta_pka: float,
     q_gq_up: float,
     q_gq_dn: float,
+    q_ip3_up: float,
+    q_ip3_dn: float,
     q_rac1: float,
+    q_lab: float,
     w_init: float,
     w_max: float,
     w_min_soft: float,
     w_floor: float,
     k_ltd: float,
     k_ltp: float,
+    k_er_ltp: float,
     k_cgmp_ltp: float,
     k_rac1_forget: float,
+    k_lab_on: float,
+    k_ubiq: float,
+    atp_ltm_gate: float,
+    replay_cons_boost: float,
     k_radish_arm: float,
     tau_arm_decay_s: float,
     k_homeo: float,
@@ -121,12 +151,20 @@ def _fused_mb_5zone_edge_cascade(
     orb2_cons_eps: float,
     dt: float,
 ) -> None:
-    """Fused 33,496-synapse 5-zone isolated Handler (2019) + Yamada (2024) cGMP + Rac1 + Radish ARM + Csw/Orb2 cascade."""
+    """Fused 33,496-synapse 5-zone Handler (2019) Dop1R1/Dop1R2-IP3R ER-Ca2+ relief LTP + Felsenberg (2018) reconsolidation + Orb2 cascade."""
     cam_flat = kc_zone_cam.reshape(-1)
     c_cam_e = cam_flat.index_select(0, edge_kc_zone_flat)
     r_cam_e = c_cam_e / (c_cam_e + 0.35)
 
-    # Zone-isolated axonal dopamine + bouton-local KC ACh axo-axonic microdomain gating (Cervantes-Sandoval 2017)
+    # 2.0 s forward Rutabaga Ca2+/CaM eligibility trace for forward CS -> US trace conditioning
+    efwd_n = torch.where(
+        r_cam_e > edge_efwd,
+        r_cam_e,
+        q_efwd * edge_efwd + (1.0 - q_efwd) * r_cam_e,
+    )
+    r_eff_e = torch.maximum(r_cam_e, 0.75 * efwd_n)
+
+    # Zone-isolated axonal dopamine + matched bouton_gate baseline (ZERO spurious CS-alone LTD!)
     c_da_m_e = c_da_mbon.index_select(0, edge_mbon)
     c_da_k_e = c_da_kc_5z.reshape(-1).index_select(0, edge_kc_zone_flat)
     has_dan_mask = edge_has_dan_zone > 0.5
@@ -136,7 +174,8 @@ def _fused_mb_5zone_edge_cascade(
 
     b_m_e = da_base_m_prev.index_select(0, edge_mbon)
     b_k_e = da_base_k_5z_prev.reshape(-1).index_select(0, edge_kc_zone_flat)
-    da_base_e = torch.where(has_dan_mask, (1.0 - alpha_loc) * b_m_e + alpha_loc * b_k_e, b_m_e) * 0.65
+    da_base_raw = torch.where(has_dan_mask, (1.0 - alpha_loc) * b_m_e + alpha_loc * b_k_e, b_m_e)
+    da_base_e = da_base_raw * bouton_gate
 
     dop2r_e = dop2r_tonic_mbon.index_select(0, edge_mbon)
     g_gi_e = kc_gio_camp_factor.index_select(0, edge_kc) / (1.0 + k_dop2r_gi * dop2r_e)
@@ -150,43 +189,73 @@ def _fused_mb_5zone_edge_cascade(
     g_s_ph = torch.clamp(g_d1 - f_des * edge_d1des - (1.0 - f_des) * g_d1_base, min=0.0)
     d1des_n = edge_d1des * q_d1_des + g_d1 * (1.0 - q_d1_des)
 
-    occ_tgt = torch.clamp(kappa_occ * g_s_ph * torch.clamp(1.0 - r_cam_e, min=0.0), max=1.0)
+    # Backward US -> CS Rutabaga occlusion (~4.5 s) blocks forward PKA LTD when US precedes CS!
+    occ_tgt = torch.clamp(kappa_occ * g_s_ph * torch.clamp(1.0 - 1.5 * r_cam_e, min=0.0), max=1.0)
     occ_up = edge_occ + (1.0 - q_occ_on) * (occ_tgt - edge_occ)
     occ_dn = q_occ_off * edge_occ + (1.0 - q_occ_off) * occ_tgt
     occ_n = torch.where(occ_tgt > edge_occ, occ_up, occ_dn)
 
-    # KCa'b' (`edge_is_apbp`) receives 2x stronger DPM amnesiac cAMP MTM sustain (Krashes 2007; Turrel 2018)
     amn_e = dpm_amn.index_select(0, edge_side)
     amn_lobe_gain = 0.35 + 0.65 * edge_is_ab + 1.15 * edge_is_apbp
+    # Decouple DPM amnesiac MTM sustain from acute PKA LTD so odor-alone NEVER depresses KC -> MBON!
     ac_drive = (1.0 / k_dunce) * (
-        k_rut * g_gi_e * torch.clamp(1.0 - occ_n, min=0.0) * r_cam_e * g_s_ph
-        + k_amn_camp * amn_lobe_gain * amn_e * r_cam_e
+        k_rut * g_gi_e * torch.clamp(1.0 - occ_n, min=0.0) * r_eff_e * (0.65 + 0.35 * r_eff_e) * g_s_ph
     )
     camp_n = edge_camp * q_camp + ac_drive * (1.0 - q_camp)
     pka = torch.clamp(camp_n - theta_pka, min=0.0)
 
+    # Handler et al. (Cell 2019) & Tanimoto et al. (Nature 2004) Backward Relief Learning:
+    # Dop1R2 (DAMB) -> G_q -> PLCb -> IP3 (tau ~ 4.5 s) + delayed KC Ca2+ -> IP3R (Itpr) ER-Ca2+ store-release LTP!
+    # Strictly gated by suprathreshold phasic US dopamine surprise prior to KC Ca2+ entry (ZERO CS-alone / pacemaker LTP!)
     g_d2 = c_da_raw / (c_da_raw + ec50_d2)
-    g_d2_base = (da_base_e / 0.65) / ((da_base_e / 0.65) + ec50_d2)
+    g_d2_base = da_base_raw / (da_base_raw + ec50_d2)
+    c_da_surp = torch.clamp(c_da_raw - da_base_raw - 0.15, min=0.0)
+    d2_us = (c_da_surp * c_da_surp) / (c_da_surp * c_da_surp + 0.10 * 0.10)
+    d2_us_silent = d2_us * torch.clamp(1.0 - 3.5 * r_cam_e, min=0.0)
     gq_n = torch.where(
-        g_d2 > edge_gq,
-        q_gq_up * edge_gq + (1.0 - q_gq_up) * g_d2,
-        q_gq_dn * edge_gq + (1.0 - q_gq_dn) * g_d2,
+        d2_us_silent > edge_gq,
+        q_gq_up * edge_gq + (1.0 - q_gq_up) * d2_us_silent,
+        q_gq_dn * edge_gq + (1.0 - q_gq_dn) * d2_us_silent,
     )
-    gq_exc = torch.clamp(gq_n - g_d2_base, min=0.0)
+    gq_exc = gq_n
+
+    ip3_src = d2_us_silent
+    ip3_up = q_ip3_up * edge_ip3 + (1.0 - q_ip3_up) * ip3_src
+    ip3_dn = q_ip3_dn * edge_ip3
+    ip3_n = torch.where(ip3_src > edge_ip3, ip3_up, ip3_dn)
+
+    ip3_hill = ip3_n / (ip3_n + 0.12)
+    cam2 = c_cam_e * c_cam_e
+    ca_er_rel = (
+        (ip3_hill * ip3_hill)
+        * (cam2 / (cam2 + 0.040))
+        * (4.84 / (cam2 + 4.84))
+        * torch.clamp(1.0 - 3.0 * g_s_ph, min=0.0)
+    )
 
     # Unpaired Dop1R2 (DAMB) -> Scribble -> Rac1 -> Cofilin active STM forgetting (Shuai 2010; Berry 2012)
     unpaired_d2 = torch.clamp(g_d2 - 0.5 * g_d2_base, min=0.0) * torch.clamp(1.0 - 2.5 * r_cam_e, min=0.0)
     rac1_n = edge_rac1 * q_rac1 + unpaired_d2 * (1.0 - q_rac1)
 
+    # Felsenberg et al. (Cell 2018) & Cervantes-Sandoval (2016) CS-only Reactivation Reconsolidation Labilization
+    us_active = torch.clamp((c_da_raw - 0.16) * 4.5, 0.0, 1.0)
+    mod_trace = torch.clamp(torch.abs(edge_w_slow - w_init) / (0.30 * w_max), 0.0, 1.0)
+    pe_react = torch.clamp(1.0 - us_active, min=0.0) * r_cam_e * mod_trace
+    lab_n = torch.clamp(
+        edge_lab * q_lab + k_lab_on * pe_react * edge_orb2 * (1.0 - edge_lab) * dt,
+        0.0,
+        1.0,
+    )
+
     w_soft = torch.clamp(edge_w - w_min_soft, min=0.0) / w_max
     w_head = torch.clamp(w_max - edge_w, min=0.0) / w_max
-    orb_free = torch.clamp(1.0 - edge_orb2 / 0.80, min=0.0)
+    w_head_er = torch.clamp(w_max - edge_w, min=0.0) / (w_max - w_init + 0.25 * w_max)
+    orb_free = torch.clamp(1.0 - (edge_orb2 * (1.0 - 0.80 * lab_n)) / 0.80, 0.0, 1.0)
     arm_free = torch.clamp(1.0 - 0.85 * edge_arm, min=0.0)
-    us_active = torch.clamp((c_da_raw - 0.15) * 5.0, 0.0, 1.0)
-    plast_gate = torch.maximum(orb_free, us_active)
+    plast_gate = torch.maximum(orb_free, torch.maximum(us_active, torch.clamp(3.0 * ip3_n, 0.0, 1.0)))
 
     ltd = -k_ltd * pka * w_soft * plast_gate * dt
-    ltp = k_ltp * c_cam_e * gq_exc * w_head * plast_gate * dt
+    ltp = (k_ltp * c_cam_e * gq_exc * w_head + k_er_ltp * ca_er_rel * w_head_er) * plast_gate * dt
     # Yamada, Davidson & Hige (J. Physiol. 2024): NO -> sGC -> cGMP slow presynaptic LTP STRICTLY requires KC activity!
     cgmp_ltp = k_cgmp_ltp * cgmp_e * r_cam_e * w_head * orb_free * dt
     # Labile STM active forgetting via DAMB -> Rac1 (spares ARM-stabilized & Orb2-locked synapses!)
@@ -194,22 +263,23 @@ def _fused_mb_5zone_edge_cascade(
     rac1_forget = k_rac1_forget * stm_mask * rac1_n * torch.clamp(1.0 - r_cam_e, min=0.0) * ((w_init - edge_w) / w_max) * orb_free * arm_free * dt
 
     homeo = (k_homeo * orb_free * arm_free * (w_init - edge_w) + k_floor * torch.clamp(w_floor - edge_w, min=0.0)) * dt
-    k_anc = k_anc_0 + 0.012 * edge_arm + k_anc_ltm * edge_orb2
+    orb_lock = edge_orb2 * (1.0 - 0.80 * lab_n)
+    k_anc = k_anc_0 + 0.012 * edge_arm + k_anc_ltm * orb_lock
     anchor = k_anc * (edge_w_slow - edge_w) * dt
     w_n = torch.clamp(edge_w + ltd + ltp + cgmp_ltp + rac1_forget + homeo + anchor, 0.0, w_max)
 
     ht_e = dpm_5ht.index_select(0, edge_side)
-    dpm_sig = ht_e + 0.5 * amn_e
+    dpm_sig = ht_e + 0.65 * amn_lobe_gain * amn_e + k_amn_camp * amn_e
     g_dpm = dpm_cons_leak + (1.0 - dpm_cons_leak) * (dpm_sig / (dpm_sig + k_5ht))
-    g_cons = recall_gate_e * g_dpm
+    replay_e = 1.0 + replay_cons_boost * r_cam_e * edge_is_ab
+    g_cons = recall_gate_e * g_dpm * replay_e
 
     dev_w = torch.abs(w_n - w_init)
     dev_2 = dev_w * dev_w
     dev_4 = dev_2 * dev_2
     hill_orb = dev_4 / (dev_4 + k_orb2_4)
 
-    # 1. Radish / Bruchpilot Anesthesia-Resistant Memory (ARM) in KCa'b' & KCab (massed training default;
-    #    mutually antagonized by spaced-training 0.15 Hz MP1 oscillations! Plaçais et al. 2012, 2017)
+    # 1. Radish / Bruchpilot Anesthesia-Resistant Memory (ARM) in KCa'b' & KCab (massed training default)
     arm_capable = torch.clamp(edge_is_ab + edge_is_apbp, max=1.0)
     d_arm = (
         k_radish_arm * arm_capable * g_cons * hill_orb * (1.0 - mp1_osc_gate) * (1.0 - edge_arm)
@@ -218,28 +288,45 @@ def _fused_mb_5zone_edge_cascade(
     ) * dt
     arm_n = torch.clamp(edge_arm + d_arm, 0.0, 1.0)
 
-    # 2. Csw/ERK/CREB-gated Orb2A -> Orb2B prion oligomerization (strictly restricted to LTM compartments!)
-    orb2a_e = kc_orb2a_seed.index_select(0, edge_kc) * edge_is_ltm
+    # 2. Csw/ERK/CREB-gated Orb2A -> Orb2B prion oligomerization + ATP/DPM/MBON12-gated reconsolidation restabilization!
+    orb2a_raw = kc_orb2a_seed.index_select(0, edge_kc)
+    orb2a_e = orb2a_raw * edge_is_ltm
+    m12_e = mbon12_recon_lr.index_select(0, edge_side)
+    g_recon = torch.clamp(
+        2.2
+        * atp_ltm_gate
+        * g_dpm
+        * (m12_e / (m12_e + 0.25))
+        * (orb2a_raw / (orb2a_raw + 0.015)),
+        0.0,
+        1.0,
+    )
     d_orb2 = (
         edge_k_nuc * orb2a_e * g_cons * hill_orb * (1.0 - edge_orb2)
         + k_orb2_self * (edge_orb2 * edge_orb2) * (1.0 - edge_orb2)
         - k_orb2_deg * edge_orb2
+        - k_ubiq * lab_n * torch.clamp(1.0 - g_recon, 0.0, 1.0) * edge_orb2
     ) * dt
     orb2_n = torch.clamp(edge_orb2 + d_orb2, 0.0, 1.0)
 
-    rate_c = recall_gate_e * (g_dpm * orb2_cons_eps + 0.35 * arm_n + (1.0 - orb2_cons_eps) * orb2_n) / edge_tau_cons
+    rate_c = recall_gate_e * replay_e * (g_dpm * orb2_cons_eps + 0.35 * arm_n + (1.0 - orb2_cons_eps) * orb2_n) / edge_tau_cons
     q_cons = torch.exp(-dt * rate_c)
     w_slow_n = torch.clamp(edge_w_slow + (1.0 - q_cons) * (w_n - edge_w_slow), 0.0, w_max)
 
-    stab_blend = torch.clamp(edge_beta * orb2_n + 0.45 * arm_n, max=0.95)
+    stab_blend = torch.clamp(edge_beta * orb2_n * (1.0 - 0.75 * lab_n) + 0.45 * arm_n, max=0.95)
     w_eff = w_n + stab_blend * (w_slow_n - w_n)
-    mult_n = torch.clamp(w_eff / w_init, min=0.0)
+    # Intralobar MBON11 (MVP2, g1pedc>a/b) GABAergic shunting expression gate (Perisse et al. Neuron 2016)
+    mvp2_div = 1.0 + mvp2_shunt_mbon.index_select(0, edge_mbon)
+    mult_n = torch.clamp((w_eff / w_init) / mvp2_div, min=0.0)
 
     edge_d1des.copy_(d1des_n)
     edge_occ.copy_(occ_n)
+    edge_efwd.copy_(efwd_n)
     edge_camp.copy_(camp_n)
     edge_gq.copy_(gq_n)
+    edge_ip3.copy_(ip3_n)
     edge_rac1.copy_(rac1_n)
+    edge_lab.copy_(lab_n)
     edge_arm.copy_(arm_n)
     edge_w.copy_(w_n)
     edge_orb2.copy_(orb2_n)
@@ -296,7 +383,8 @@ MBON_5ZONE_SPECS: Final[dict[str, tuple[int, int, int, bool, float, float, float
 }
 
 DDAT_KM_BY_REGION: Final[tuple[float, float, float]] = (0.25, 0.23, 0.24)
-DDAT_VMAX_BY_REGION: Final[tuple[float, float, float]] = (0.38, 0.24, 0.30)
+# Shin, Copeland & Venton (J. Neurochem. 2020) & Handler (2019 GrabDA): Michaelis-Menten dDAT saturation separates 7 Hz tonic (~0.06 uM) from 40-50 Hz US (~0.75 uM)!
+DDAT_VMAX_BY_REGION: Final[tuple[float, float, float]] = (3.10, 2.15, 2.65)
 
 NOS_STRONG_DANS: Final[frozenset[str]] = frozenset({
     "PAM01", "PAM02", "PAM07", "PAM08", "PAM12", "PAM15", "PPL101", "PPL103",
@@ -321,14 +409,15 @@ MB5ZONE_DEFAULTS: Final[dict[str, float]] = {
     "tau_cam_off_ms": 140.0,
     "zone_axial_diff": 0.04,
     # Per-DAN Tsodyks-Markram vesicular DA release, KC->DAN axo-axonic & Shin 2020 dDAT
-    "da_u0": 0.25,
-    "tau_da_fac_ms": 80.0,
-    "tau_da_rec_ms": 400.0,
-    "gamma_da_uM": 0.45,
+    # Low tonic u0=0.07 + burst facilitation + Michaelis-Menten dDAT saturation (7 Hz -> ~0.06 uM, 40-50 Hz US -> ~0.75 uM!)
+    "da_u0": 0.07,
+    "tau_da_fac_ms": 60.0,
+    "tau_da_rec_ms": 115.0,
+    "gamma_da_uM": 0.95,
     "alpha_dan_kc_loc": 0.30,
-    "ddat_k_diff_s": 0.18,
+    "ddat_k_diff_s": 0.60,
     "kc_dan_axo_fac": 0.85,
-    "kc_dan_axo_local": 0.04,
+    "kc_dan_axo_local": 0.008,
     # DAN <-> DAN & DAN -> APL Dop2R inhibition
     "tau_dop2r_girk_ms": 150.0,
     "dan_dop2r_gk_scale": 0.045,
@@ -337,37 +426,47 @@ MB5ZONE_DEFAULTS: Final[dict[str, float]] = {
     "rpe_fbn_gain_ns": 1.85,
     "rpe_extinction_gain_ns": 1.25,
     # Handler et al. (2019 Cell) Dop1R1 / Dop1R2 / AC1 / PDE4
-    "ec50_d1_uM": 0.61,
-    "tau_d1_des_ms": 90.0,
-    "d1_des_frac": 0.92,
+    "ec50_d1_uM": 0.58,
+    "tau_d1_des_ms": 260.0,
+    "d1_des_frac": 0.80,
     "tau_occ_on_ms": 15.0,
-    "tau_occ_off_ms": 400.0,
+    "tau_occ_off_ms": 4500.0,
+    "tau_efwd_ms": 2000.0,
     "kappa_occ": 4.0,
     "ec50_d2_uM": 0.0567,
     "tau_gq_up_ms": 250.0,
     "tau_gq_dn_ms": 3500.0,
+    "tau_ip3_up_ms": 200.0,
+    "tau_ip3_dn_ms": 4500.0,
     "k_rut": 1.65,
     "k_amn_camp": 0.08,
     "tau_camp_ms": 350.0,
     "k_dunce": 1.0,
     "theta_pka": 0.0020,
-    # Co-localized Dop2R (G_i) tonic brake (Yamada & Aso 2024)
+    # Co-localized Dop2R (G_i) tonic brake (Yamada & Aso 2024) & Satiety MP1 -> MVP2 Dop2R gate
     "tau_da_base_s": 15.0,
     "k_dop2r_ec50_uM": 0.08,
     "k_dop2r_gi": 2.2,
-    # Weight evolution, Yamada (2024) activity-gated cGMP LTP & Shuai/Berry DAMB->Rac1 forgetting (s^-1)
+    "mvp2_shunt_gamma": 0.65,
+    "mvp2_dop2r_gk_max_ns": 2.40,
+    "relief_pam_gain_ns": 1.85,
+    # Weight evolution, Handler (2019) IP3R ER-Ca2+ relief LTP, Yamada (2024) cGMP LTP & Felsenberg (2018) reconsolidation
     "k_ltd": 26.0,
     "k_ltp": 3.2,
+    "k_er_ltp": 24.0,
     "k_no_forget": 0.22,        # Backward-compat param key: activity-gated NO->cGMP presynaptic LTP!
     "tau_rac1_s": 18.0,
     "k_rac1_forget": 0.085,
+    "tau_lab_s": 90.0,
+    "k_lab_on_s": 0.45,
+    "k_ubiq_s": 0.14,
     "k_homeo": 0.0004,          # Waking STM persists until Rac1 forgetting or SHY sleep downscaling!
     "k_shy_sleep_s": 0.14,
     "k_floor": 0.10,
     "k_anc_0": 0.003,
     "k_anc_ltm": 0.030,
-    # Aso et al. (2019) NOS+ DAN -> NO -> sGC -> cGMP (aligned to 7 Hz endogenous DAN pacemaker!)
-    "dan_r_base_hz": 7.0,
+    # Aso et al. (2019) NOS+ DAN -> NO -> sGC -> cGMP (requires >12 Hz burst Ca2+/CaM above 7 Hz tonic pacemaker!)
+    "dan_r_base_hz": 12.0,
     "tau_dan_rate_s": 0.5,
     "tau_nos_s": 1.5,
     "k_no_half_hz": 16.0,
@@ -483,6 +582,17 @@ class MushroomBody5Zone(nn.Module):
         mbon_avd_loc = np.array([i for i, g in enumerate(t["idx_MBON"]) if int(g) in avd_set], dtype=np.int64)
         self.register_buffer("mbon_app_loc", torch.from_numpy(mbon_app_loc).to(device=dev, dtype=torch.long))
         self.register_buffer("mbon_avd_loc", torch.from_numpy(mbon_avd_loc).to(device=dev, dtype=torch.long))
+        self.register_buffer("mbon_side_lr_t", torch.from_numpy(mbon_side_lr).to(device=dev, dtype=torch.long))
+
+        # MBON11 (MVP2, g1pedc>a/b) intralobar GABAergic hierarchical expression gate & MBON12 (g2a'1) reconsolidation loop
+        mbon11_loc = np.array([i for i, mt in enumerate(mbon_types) if mt == "MBON11"], dtype=np.int64)
+        mbon12_loc = np.array([i for i, mt in enumerate(mbon_types) if mt == "MBON12"], dtype=np.int64)
+        mvp2_tgt_types = {"MBON01", "MBON02", "MBON03", "MBON04", "MBON06", "MBON07", "MBON14", "MBON18", "MBON19"}
+        mvp2_tgt_w = np.array([1.0 if mt in mvp2_tgt_types else 0.0 for mt in mbon_types], dtype=np.float32)
+        self.register_buffer("mbon11_loc", torch.from_numpy(mbon11_loc).to(device=dev, dtype=torch.long))
+        self.register_buffer("mbon11_global_i", self.mbon_global_i.index_select(0, self.mbon11_loc) if len(mbon11_loc) else torch.zeros(0, dtype=torch.long, device=dev))
+        self.register_buffer("mbon12_loc", torch.from_numpy(mbon12_loc).to(device=dev, dtype=torch.long))
+        self.register_buffer("mvp2_target_mask", torch.from_numpy(mvp2_tgt_w).to(device=dev, dtype=dtype))
 
         # Per-KC lobe classification: KCab vs KCa'b' vs KCg!
         kc_types = [engine.cell_types[int(g)] for g in t["idx_KC"]]
@@ -528,6 +638,13 @@ class MushroomBody5Zone(nn.Module):
         dan_pam = np.array([1.0 if dt_.startswith("PAM") else 0.0 for dt_ in dan_types], dtype=np.float32)
         dan_ppl1 = np.array([1.0 if dt_.startswith("PPL1") else 0.0 for dt_ in dan_types], dtype=np.float32)
         dan_mp1 = np.array([1.0 if dt_ == "PPL101" else 0.0 for dt_ in dan_types], dtype=np.float32)
+        dan_pam_relief = np.array(
+            [1.0 if dt_ in ("PAM01", "PAM02", "PAM06", "PAM08", "PAM15") else 0.0 for dt_ in dan_types],
+            dtype=np.float32,
+        )
+        if float(dan_pam_relief.sum()) == 0.0:
+            dan_pam_relief = dan_pam.copy()
+        dan_ppl1_recon = np.array([1.0 if dt_ in ("PPL103", "PPL101") else 0.0 for dt_ in dan_types], dtype=np.float32)
         dan_nos = np.array(
             [1.0 if dt_ in NOS_STRONG_DANS else (0.2 if dt_ in NOS_MODERATE_DANS else 0.0) for dt_ in dan_types],
             dtype=np.float32,
@@ -535,6 +652,8 @@ class MushroomBody5Zone(nn.Module):
         self.register_buffer("dan_pam_mask", torch.from_numpy(dan_pam).to(device=dev, dtype=dtype))
         self.register_buffer("dan_ppl1_mask", torch.from_numpy(dan_ppl1).to(device=dev, dtype=dtype))
         self.register_buffer("dan_mp1_mask", torch.from_numpy(dan_mp1).to(device=dev, dtype=dtype))
+        self.register_buffer("dan_pam_relief_mask", torch.from_numpy(dan_pam_relief).to(device=dev, dtype=dtype))
+        self.register_buffer("dan_ppl1_recon_mask", torch.from_numpy(dan_ppl1_recon).to(device=dev, dtype=dtype))
         self.register_buffer("dan_nos_mask", torch.from_numpy(dan_nos).to(device=dev, dtype=dtype))
 
         # Connectome matrices W_{DAN->MBON}, W_{DAN<->DAN}, Zone-Partitioned W_{DAN->(KC,5)}, W_{KC->DAN}
@@ -641,9 +760,16 @@ class MushroomBody5Zone(nn.Module):
         self.q_d1_des = q_ms(params["tau_d1_des_ms"])
         self.q_occ_on = q_ms(params["tau_occ_on_ms"])
         self.q_occ_off = q_ms(params["tau_occ_off_ms"])
+        self.q_efwd = q_ms(params["tau_efwd_ms"])
         self.q_gq_up = q_ms(params["tau_gq_up_ms"])
         self.q_gq_dn = q_ms(params["tau_gq_dn_ms"])
+        self.q_ip3_up = q_ms(params["tau_ip3_up_ms"])
+        self.q_ip3_dn = q_ms(params["tau_ip3_dn_ms"])
         self.q_rac1 = q_s(params["tau_rac1_s"])
+        self.q_lab = q_s(params["tau_lab_s"])
+        self.q_ppl1_fast = q_ms(120.0)
+        self.q_ppl1_slow = q_ms(1800.0)
+        self.q_replay_tag = q_s(1800.0)
         self.q_camp = q_ms(params["tau_camp_ms"])
         self.q_da_base = q_s(params["tau_da_base_s"])
         self.q_dan_rate = q_s(params["tau_dan_rate_s"])
@@ -672,6 +798,7 @@ class MushroomBody5Zone(nn.Module):
         self.register_buffer("c_da_kc", torch.zeros((self.n_kc, 5), dtype=dtype, device=dev))
         self.register_buffer("da_base_kc", torch.zeros((self.n_kc, 5), dtype=dtype, device=dev))
         self.register_buffer("kc_act_trace", torch.zeros(self.n_kc, dtype=dtype, device=dev))
+        self.register_buffer("kc_replay_tag", torch.zeros(self.n_kc, dtype=dtype, device=dev))
 
         # Nuclear Csw/SHP2 -> pERK -> CREB -> Orb2A spacing effect buffers (Pagani et al. Cell 2009)
         self.register_buffer("kc_csw_pre", torch.zeros(self.n_kc, dtype=dtype, device=dev))
@@ -704,12 +831,20 @@ class MushroomBody5Zone(nn.Module):
 
         self.register_buffer("dpm_5ht", torch.zeros(2, dtype=dtype, device=dev))
         self.register_buffer("dpm_amn", torch.zeros(2, dtype=dtype, device=dev))
+        self.register_buffer("mbon12_recon_lr", torch.full((2,), 0.50, dtype=dtype, device=dev))
+        self.register_buffer("mvp2_rate_lr_hz", torch.zeros(2, dtype=dtype, device=dev))
+        self.register_buffer("mvp2_shunt_mbon", torch.zeros(self.n_mbon, dtype=dtype, device=dev))
+        self.register_buffer("ppl1_fast_hz", torch.zeros(1, dtype=dtype, device=dev))
+        self.register_buffer("ppl1_slow_hz", torch.zeros(1, dtype=dtype, device=dev))
 
         self.register_buffer("edge_d1des", torch.zeros(self.n_edges, dtype=dtype, device=dev))
         self.register_buffer("edge_occ", torch.zeros(self.n_edges, dtype=dtype, device=dev))
+        self.register_buffer("edge_efwd", torch.zeros(self.n_edges, dtype=dtype, device=dev))
         self.register_buffer("edge_camp", torch.zeros(self.n_edges, dtype=dtype, device=dev))
         self.register_buffer("edge_gq", torch.zeros(self.n_edges, dtype=dtype, device=dev))
+        self.register_buffer("edge_ip3", torch.zeros(self.n_edges, dtype=dtype, device=dev))
         self.register_buffer("edge_rac1", torch.zeros(self.n_edges, dtype=dtype, device=dev))
+        self.register_buffer("edge_lab", torch.zeros(self.n_edges, dtype=dtype, device=dev))
         self.register_buffer("edge_arm", torch.zeros(self.n_edges, dtype=dtype, device=dev))
         self.register_buffer("edge_w", torch.full((self.n_edges,), self.w_init, dtype=dtype, device=dev))
         self.register_buffer("edge_w_slow", torch.full((self.n_edges,), self.w_init, dtype=dtype, device=dev))
@@ -787,6 +922,7 @@ class MushroomBody5Zone(nn.Module):
             self.c_da_kc.zero_()
             self.da_base_kc.zero_()
             self.kc_act_trace.zero_()
+            self.kc_replay_tag.zero_()
             self.kc_csw_pre.zero_()
             self.kc_csw_desens.zero_()
             self.kc_perk.zero_()
@@ -811,12 +947,20 @@ class MushroomBody5Zone(nn.Module):
 
             self.dpm_5ht.zero_()
             self.dpm_amn.zero_()
+            self.mbon12_recon_lr.fill_(0.50)
+            self.mvp2_rate_lr_hz.zero_()
+            self.mvp2_shunt_mbon.zero_()
+            self.ppl1_fast_hz.zero_()
+            self.ppl1_slow_hz.zero_()
 
             self.edge_d1des.zero_()
             self.edge_occ.zero_()
+            self.edge_efwd.zero_()
             self.edge_camp.zero_()
             self.edge_gq.zero_()
+            self.edge_ip3.zero_()
             self.edge_rac1.zero_()
+            self.edge_lab.zero_()
             self._mp1_osc_gate_t.zero_()
             self.mp1_osc_gate = 0.0
 
@@ -831,9 +975,10 @@ class MushroomBody5Zone(nn.Module):
 
     @torch.no_grad()
     def _refresh_multipliers_(self) -> None:
-        stab_blend = torch.clamp(self.edge_beta * self.edge_orb2 + 0.45 * self.edge_arm, max=0.95)
+        stab_blend = torch.clamp(self.edge_beta * self.edge_orb2 * (1.0 - 0.75 * self.edge_lab) + 0.45 * self.edge_arm, max=0.95)
         w_eff = self.edge_w + stab_blend * (self.edge_w_slow - self.edge_w)
-        self.mult_buf.copy_((w_eff / self.w_init).clamp_min(0.0))
+        mvp2_div = 1.0 + self.mvp2_shunt_mbon.index_select(0, self.edge_mbon)
+        self.mult_buf.copy_(((w_eff / self.w_init) / mvp2_div).clamp_min(0.0))
 
     @torch.no_grad()
     def step_1ms(
@@ -845,6 +990,13 @@ class MushroomBody5Zone(nn.Module):
         dpm_release: torch.Tensor | None = None,
         da_mbon_override: torch.Tensor | None = None,
         dpm_5ht_override: torch.Tensor | None = None,
+        atp_ltm_gate: float = 1.0,
+        mbon12_gate_override: float | None = None,
+        sleep_stage: int = 0,
+        replay_ripple_wave: float = 0.0,
+        zt_hour: float | None = None,
+        clock_amp: float = 0.0,
+        pdf_occ: float = 0.60,
     ) -> torch.Tensor:
         """Advance 5-zone compartmental MB plasticity, RPE feedback & spacing cascade by 1.0 ms."""
         eng = self._engine if engine is None else engine
@@ -866,11 +1018,11 @@ class MushroomBody5Zone(nn.Module):
             dan_sp = torch.as_tensor(dan_spikes, dtype=torch.float32, device=dev).reshape(self.n_dan)
 
         if dpm_release is None:
-            if self._dpm_l_idx_t.numel() > 0:
+            if eng is not None and self._dpm_l_idx_t.numel() > 0:
                 dpm_l_t = eng.graded_release.index_select(0, self._dpm_l_idx_t).mean()
             else:
                 dpm_l_t = self._dpm_rel_buf.new_zeros(())
-            if self._dpm_r_idx_t.numel() > 0:
+            if eng is not None and self._dpm_r_idx_t.numel() > 0:
                 dpm_r_t = eng.graded_release.index_select(0, self._dpm_r_idx_t).mean()
             else:
                 dpm_r_t = dpm_l_t
@@ -941,25 +1093,77 @@ class MushroomBody5Zone(nn.Module):
             local_evoked = torch.zeros_like(dan_sp)
             fac_axo = torch.ones_like(dan_sp)
 
-        autorec_brake = 1.0 / (1.0 + 1.5 * self.gk_dan_dop2r)
+        autorec_brake = 1.0 / (1.0 + 0.35 * self.gk_dan_dop2r)
         release_d = float(p["gamma_da_uM"]) * u_next * self.dan_x * autorec_brake * (dan_sp * fac_axo + local_evoked)
         x_next = (1.0 - self.q_da_rec * (1.0 - self.dan_x) - u_next * self.dan_x * s_rel).clamp(0.0, 1.0)
         self.dan_u.copy_(u_next)
         self.dan_x.copy_(x_next)
 
-        # 5. Closed-Loop Rescorla-Wagner `MBON -> FBN -> DAN` Prediction Error (`RPE = US - V_hat`) & Extinction!
+        # 5. Closed-Loop Compartment-Targeted `MBON -> FBN -> DAN` RPE, `MBON12` Reconsolidation,
+        #    Intralobar `MBON11` (`MVP2`) Hierarchical Shunting, Satiety `MP1 -> Dop2R` & Shock-Offset Relief Rebound!
+        if self.n_dan > 0:
+            ppl1_cnt = self.dan_ppl1_mask.sum().clamp_min(1.0)
+            ppl1_inst_hz = (dan_sp * self.dan_ppl1_mask).sum() / (ppl1_cnt * dt)
+            self.ppl1_fast_hz.mul_(self.q_ppl1_fast).add_(ppl1_inst_hz, alpha=1.0 - self.q_ppl1_fast)
+            self.ppl1_slow_hz.mul_(self.q_ppl1_slow).add_(ppl1_inst_hz, alpha=1.0 - self.q_ppl1_slow)
+            if eng is not None:
+                # Vogt et al. (eLife 2015): Shock termination (PPL1 sAHP pause below slow trace) triggers PAM-g5/b'2a relief rebound!
+                relief_drop = torch.clamp((self.ppl1_slow_hz - self.ppl1_fast_hz - 4.0) / 18.0, 0.0, 1.2)
+                if float(relief_drop.item()) > 1e-3:
+                    eng.add_external_conductance(
+                        self.dan_global_i,
+                        g_exc_nS=float(p["relief_pam_gain_ns"]) * relief_drop * self.dan_pam_relief_mask,
+                    )
+
+        if mbon12_gate_override is not None:
+            self.mbon12_recon_lr.fill_(max(0.0, float(mbon12_gate_override)))
+        elif eng is None:
+            self.mbon12_recon_lr.fill_(0.65)
+
         if eng is not None and self.n_mbon > 0 and self.n_dan > 0:
             mbon_sp = eng.last_spikes.index_select(0, self.mbon_global_i)
             self.mbon_rate_hz.mul_(self.q_mbon_rpe).add_(mbon_sp * (1.0 / dt), alpha=1.0 - self.q_mbon_rpe)
             self.mbon_base_hz.mul_(0.9998).add_(self.mbon_rate_hz, alpha=0.0002)
 
+            # Intralobar MBON11 (MVP2) feedforward GABAergic shunting onto b'2 & a/b MBONs (Perisse et al. 2016)
+            if self.mbon11_loc.numel() > 0:
+                r11 = self.mbon_rate_hz.index_select(0, self.mbon11_loc)
+                s11 = self.mbon_side_lr_t.index_select(0, self.mbon11_loc)
+                r11_l = r11[s11 == 0].mean() if bool((s11 == 0).any()) else r11.mean()
+                r11_r = r11[s11 == 1].mean() if bool((s11 == 1).any()) else r11_l
+                self.mvp2_rate_lr_hz[0] = r11_l
+                self.mvp2_rate_lr_hz[1] = r11_r
+                r_mvp2_per_mbon = self.mvp2_rate_lr_hz.index_select(0, self.mbon_side_lr_t)
+                mvp2_frac = r_mvp2_per_mbon / (r_mvp2_per_mbon + 22.0)
+                self.mvp2_shunt_mbon.copy_(float(p["mvp2_shunt_gamma"]) * self.mvp2_target_mask * mvp2_frac)
+                g_shunt_mvp2 = 3.5 * self.mvp2_target_mask * mvp2_frac
+                eng.add_external_conductance(self.mbon_global_i, g_inh_nS=0.70 * g_shunt_mvp2, g_k_nS=0.30 * g_shunt_mvp2)
+
+                # Reversible Satiety MP1 (PPL101) -> MBON11 postsynaptic Dop2R Gi/GIRK inhibition (Krashes et al. Cell 2009)!
+                da_b11 = self.da_base_mbon.index_select(0, self.mbon11_loc)
+                gk_d2_mvp2 = float(p["mvp2_dop2r_gk_max_ns"]) * (da_b11 / (da_b11 + 0.06))
+                eng.add_external_conductance(self.mbon11_global_i, g_k_nS=gk_d2_mvp2)
+
+            if self.mbon12_loc.numel() > 0 and mbon12_gate_override is None:
+                r12 = self.mbon_rate_hz.index_select(0, self.mbon12_loc)
+                s12 = self.mbon_side_lr_t.index_select(0, self.mbon12_loc)
+                r12_l = r12[s12 == 0].mean() if bool((s12 == 0).any()) else r12.mean()
+                r12_r = r12[s12 == 1].mean() if bool((s12 == 1).any()) else r12_l
+                self.mbon12_recon_lr[0] = torch.clamp(r12_l / 18.0, 0.02, 1.5)
+                self.mbon12_recon_lr[1] = torch.clamp(r12_r / 18.0, 0.02, 1.5)
+
             r_app = self.mbon_rate_hz.index_select(0, self.mbon_app_loc).mean() if self.mbon_app_loc.numel() else mbon_sp.new_zeros(())
             r_avd = self.mbon_rate_hz.index_select(0, self.mbon_avd_loc).mean() if self.mbon_avd_loc.numel() else mbon_sp.new_zeros(())
-            # Positive learned approach expectation (`r_app > r_avd`) inhibits PAM via GABAergic FBNs (blocking!)
-            # and disinhibits PPL1 when reward is omitted (parallel extinction! Felsenberg et al. 2017)
+            m12_mean = self.mbon12_recon_lr.mean()
+            # Compartment-specific FBN RPE: route omission/extinction specifically to PAM-g5/b'2a & MBON12->PPL103 reconsolidation
+            # (sparing PAM11 a1 caloric LTM & PPL106 a3 LTM from single-trial broadcast!)
             v_pred_app = torch.clamp((r_app - r_avd - 1.1) / 28.0, 0.0, 1.5)
             v_pred_avd = torch.clamp((r_avd - r_app - 1.1) / 28.0, 0.0, 1.5)
-            g_rpe_exc = float(p["rpe_extinction_gain_ns"]) * (v_pred_app * self.dan_ppl1_mask + v_pred_avd * self.dan_pam_mask)
+            g_rpe_exc = float(p["rpe_extinction_gain_ns"]) * (
+                v_pred_app * self.dan_ppl1_recon_mask
+                + v_pred_avd * self.dan_pam_relief_mask
+                + 0.35 * torch.clamp(m12_mean - 0.30, min=0.0) * (self.dan_ppl1_recon_mask + 0.5 * self.dan_pam_relief_mask)
+            )
             g_rpe_inh = float(p["rpe_fbn_gain_ns"]) * (v_pred_app * self.dan_pam_mask + v_pred_avd * self.dan_ppl1_mask)
             eng.add_external_conductance(self.dan_global_i, g_exc_nS=g_rpe_exc, g_inh_nS=g_rpe_inh)
 
@@ -993,9 +1197,15 @@ class MushroomBody5Zone(nn.Module):
         cam_max_kc = self.kc_zone_cam.max(dim=1).values
         rcam_kc = cam_max_kc / (cam_max_kc + 0.35)
         da_max_t = self.c_da_mbon.max() if self.n_mbon else cam_max_kc.new_zeros(())
-        da_trial_kc = torch.maximum(self.c_da_kc.max(dim=1).values, 0.55 * da_max_t)
+        da_trial_kc = torch.maximum(self.c_da_kc.max(dim=1).values, 0.62 * da_max_t)
         d1_kc = (da_trial_kc * da_trial_kc) / (da_trial_kc * da_trial_kc + float(p["ec50_d1_uM"]) ** 2)
         i_trial_kc = rcam_kc * d1_kc  # Active CS+US coincidence load per KC
+        # Waking CS+US tags participating KCs for Stage-3 8 Hz sleep replay reactivation (Dag et al. eLife 2019; Tainton-Heap 2021)
+        if int(sleep_stage) == 3:
+            pass
+        else:
+            self.kc_replay_tag.mul_(self.q_replay_tag)
+        self.kc_replay_tag.add_(i_trial_kc * (1.0 - self.kc_replay_tag), alpha=min(1.0, 1.8 * dt)).clamp_(0.0, 1.0)
 
         ras_tgt = i_trial_kc / (i_trial_kc + 0.10)
         ras_up = self.kc_csw_pre * self.q_csw_pre_on + ras_tgt * (1.0 - self.q_csw_pre_on)
@@ -1015,12 +1225,17 @@ class MushroomBody5Zone(nn.Module):
         self.kc_perk.mul_(self.q_erk).add_(erk_target, alpha=1.0 - self.q_erk)
 
         perk_wave = torch.clamp(self.kc_perk - 0.10, min=0.0, max=0.28) * csw_phosphatase_gate * self.kc_is_ab_f
-        self.kc_creb.mul_(self.q_creb).add_(perk_wave, alpha=float(p["creb_gain_s"]) * dt)
+        # Light-entrained l-LNv PDF -> PDFR Gs/cAMP maintains dCREB2 transcriptional competence (Inami et al. 2020)
+        r_pdf = max(0.0, min(1.2, float(pdf_occ)))
+        creb_gain_eff = float(p["creb_gain_s"]) * (0.55 + 0.75 * r_pdf)
+        self.kc_creb.mul_(self.q_creb).add_(perk_wave, alpha=creb_gain_eff * dt)
         creb_exc = torch.clamp(self.kc_creb - float(p["creb_spaced_thresh"]), min=0.0)
         creb_4 = (creb_exc * creb_exc) ** 2
         spaced_orb2a = creb_4 / (creb_4 + 0.12 ** 4)
         basal_seed = float(p["basal_orb2a_seed"])
-        self.kc_orb2a_seed.copy_(basal_seed + (1.0 - basal_seed) * spaced_orb2a)
+        self.kc_orb2a_seed.copy_(
+            torch.maximum(self.kc_orb2a_seed * self.q_creb, basal_seed + (1.0 - basal_seed) * spaced_orb2a)
+        )
 
         # Post-spaced-training 0.15 Hz MP1 (PPL101) oscillation inhibits ARM & gates LTM (Plaçais et al. 2012, 2017)
         mean_spaced_t = (spaced_orb2a * self.kc_is_ab_f).max() if self.n_kc > 0 else cam_max_kc.new_zeros(())
@@ -1058,10 +1273,24 @@ class MushroomBody5Zone(nn.Module):
             q_d1_e = self.q_d1_des ** k_upd if k_upd > 1 else self.q_d1_des
             q_occ_on_e = self.q_occ_on ** k_upd if k_upd > 1 else self.q_occ_on
             q_occ_off_e = self.q_occ_off ** k_upd if k_upd > 1 else self.q_occ_off
+            q_efwd_e = self.q_efwd ** k_upd if k_upd > 1 else self.q_efwd
             q_camp_e = self.q_camp ** k_upd if k_upd > 1 else self.q_camp
             q_gq_up_e = self.q_gq_up ** k_upd if k_upd > 1 else self.q_gq_up
             q_gq_dn_e = self.q_gq_dn ** k_upd if k_upd > 1 else self.q_gq_dn
+            q_ip3_up_e = self.q_ip3_up ** k_upd if k_upd > 1 else self.q_ip3_up
+            q_ip3_dn_e = self.q_ip3_dn ** k_upd if k_upd > 1 else self.q_ip3_dn
             q_rac1_e = self.q_rac1 ** k_upd if k_upd > 1 else self.q_rac1
+            q_lab_e = self.q_lab ** k_upd if k_upd > 1 else self.q_lab
+
+            # Lyons & Roman (2009) central PER/TIM circadian STM rhythm (ZT 15 peak) & Inami (2020) PDF Orb2 maintenance
+            if zt_hour is not None and clock_amp > 1e-4:
+                d_zt = ((float(zt_hour) - 15.0 + 12.0) % 24.0) - 12.0
+                circ_mb = 0.74 + 0.58 * max(0.0, min(1.0, float(clock_amp))) * math.exp(-(d_zt * d_zt) / (2.0 * 3.8 * 3.8))
+            else:
+                circ_mb = 1.0
+            k_rut_eff = float(p["k_rut"]) * circ_mb
+            k_orb2_deg_eff = self.k_orb2_deg * max(0.65, min(1.35, 1.30 - 0.50 * r_pdf))
+            replay_boost = (3.2 * max(0.0, float(replay_ripple_wave))) if int(sleep_stage) == 3 else 0.0
 
             _fused_mb_5zone_edge_cascade(
                 self.kc_zone_cam,
@@ -1077,6 +1306,8 @@ class MushroomBody5Zone(nn.Module):
                 self.dpm_amn,
                 self.kc_orb2a_seed,
                 self._mp1_osc_gate_t,
+                self.mbon12_recon_lr,
+                self.mvp2_shunt_mbon,
                 self.edge_kc_zone_flat,
                 self.edge_mbon,
                 self.edge_kc,
@@ -1090,9 +1321,12 @@ class MushroomBody5Zone(nn.Module):
                 self.edge_beta,
                 self.edge_d1des,
                 self.edge_occ,
+                self.edge_efwd,
                 self.edge_camp,
                 self.edge_gq,
+                self.edge_ip3,
                 self.edge_rac1,
+                self.edge_lab,
                 self.edge_arm,
                 self.edge_w,
                 self.edge_w_slow,
@@ -1107,22 +1341,31 @@ class MushroomBody5Zone(nn.Module):
                 float(p["kappa_occ"]),
                 q_occ_on_e,
                 q_occ_off_e,
+                q_efwd_e,
                 float(p["k_dunce"]),
-                float(p["k_rut"]),
+                k_rut_eff,
                 float(p["k_amn_camp"]),
                 q_camp_e,
                 float(p["theta_pka"]),
                 q_gq_up_e,
                 q_gq_dn_e,
+                q_ip3_up_e,
+                q_ip3_dn_e,
                 q_rac1_e,
+                q_lab_e,
                 self.w_init,
                 self.w_max,
                 self.w_min_soft,
                 self.w_floor,
                 float(p["k_ltd"]),
                 float(p["k_ltp"]),
+                float(p["k_er_ltp"]),
                 float(p["k_no_forget"]),
                 float(p["k_rac1_forget"]),
+                float(p["k_lab_on_s"]),
+                float(p["k_ubiq_s"]),
+                max(0.0, min(1.0, float(atp_ltm_gate))),
+                replay_boost,
                 float(p["k_radish_arm"]),
                 float(p["tau_arm_decay_s"]),
                 float(p["k_homeo"]),
@@ -1133,7 +1376,7 @@ class MushroomBody5Zone(nn.Module):
                 float(p["k_5ht"]),
                 (float(p["k_orb2_dev_frac"]) * self.w_max) ** 4,
                 self.k_orb2_self,
-                self.k_orb2_deg,
+                k_orb2_deg_eff,
                 float(p["orb2_cons_eps"]),
                 dt_e,
             )

@@ -239,6 +239,9 @@ class _SingleHopfAristaState:
         *,
         q10_scale: float = 1.0,
         motor_gain: float = 1.0,
+        stiff_scale: float = 1.0,
+        s_fb_eff: float | None = None,
+        damping_scale: float = 1.0,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Integrate 16 samples at 16 kHz (32 RK2 substeps at 32 kHz); return 4x0.25ms `(x_4, v_4)`."""
         c = self.cfg
@@ -246,16 +249,18 @@ class _SingleHopfAristaState:
         half_dt = 0.5 * dt
         inv_m = 1.0 / c.m_kg
         inv_kbt = 1.0 / K_B_T_J
-        gamma = c.gamma_ns_m
-        # Ectotherm temperature shifts active motor adaptation rate & resonant stiffness (Effertz et al. 2011)
-        k_sp = c.k_sp_n_m * (q10_scale ** 0.65)
+        gamma = c.gamma_ns_m * max(0.5, float(damping_scale))
+        # Ectotherm temperature + OA/5-HT tune resonant stiffness & active Hopf feedback at exact P0 == 0.5 symmetry!
+        k_sp = c.k_sp_n_m * (q10_scale ** 0.65) * max(0.5, float(stiff_scale))
         k_gs = c.k_gs_n_m
         d_gate = self.d_gate
         z_eff = self.z_eff
-        d_e0 = self.d_e0
         inv_la = self.inv_la * q10_scale
-        f_max = self.f_max * motor_gain
-        s_fb = c.s_fb
+        f_max = self.f_max * max(0.35, float(motor_gain))
+        s_fb = c.s_fb if s_fb_eff is None else max(0.35, min(0.98, float(s_fb_eff)))
+        # Recompute d_e0 dynamically from (f_max, s_fb) so resting open probability stays locked at P_0 === 0.5
+        # (P_0*(1-P_0) === 0.25 maximal negative gating-spring stiffness; Nadrowski 2008; Andrés 2016)!
+        d_e0 = z_eff * (0.5 * d_gate + (f_max / k_gs) * (1.0 - 0.5 * s_fb))
         half_n_kgs = 0.5 * c.n_tr * k_gs
         inv_xmax = 1.0 / c.x_max_m
         drive_scale = c.drive_scale_n
@@ -405,6 +410,7 @@ class HopfStereoAristaPort:
         # 3D Graviception & wind funiculus deflection states [L, R]
         self._d_mech = np.zeros(2, dtype=np.float64)
         self._d_adapt = np.zeros(2, dtype=np.float64)
+        self._eff_trace = 0.0
         self._audio_queue = None
         self._audio_cursor_ms = 0
         self._pending_wind = None
@@ -625,6 +631,8 @@ class HopfStereoAristaPort:
         antennal_contact: Sequence[float] | float | None = None,
         body_temp_c: float | None = None,
         oa_gain: float | None = None,
+        serotonin_level: float | None = None,
+        wing_flight_drive: float = 0.0,
         sample_rate_hz: int | None = None,
     ) -> dict[str, Any]:
         """Advance active Hopf aristae, 3D graviception/wind `JO-C/E`, and `JO-A/B/D/F` by `1 ms`."""
@@ -632,16 +640,41 @@ class HopfStereoAristaPort:
         c = self.cfg
         b = self._bindings
 
-        # Ectotherm Q10 & octopaminergic/efferent Hopf active motor tuning
+        # Ectotherm Q10 + 5-HT / OA / GNG656+flight efferent tuning of Hopf bifurcation distance (Andrés 2016; Su 2018; Loh 2023)
         t_c = float(body_temp_c) if body_temp_c is not None else float(getattr(engine, "body_temp_c", c.temp_ref_c))
         q10_scale = float(c.hopf_q10 ** ((t_c - c.temp_ref_c) / 10.0))
-        oa_val = float(oa_gain) if oa_gain is not None else (
-            float(engine.oa_optic_gain.item()) if hasattr(engine, "oa_optic_gain") else 1.0
-        )
+        k_h = 0.35
+        if oa_gain is not None:
+            m_oa = max(0.0, min(1.5, (float(oa_gain) - 1.0) / 0.35))
+        else:
+            c_oa = (
+                (float(engine.c_oa_vuma1.item()) if hasattr(engine, "c_oa_vuma1") else 0.0)
+                + (float(engine.c_oa_optic.item()) if hasattr(engine, "c_oa_optic") else 0.0)
+            )
+            m_oa = c_oa / (k_h + c_oa) if c_oa > 0.0 else 0.0
+
+        if serotonin_level is not None:
+            c_5ht = max(0.0, float(serotonin_level))
+        else:
+            c_5ht = float(engine.c_5ht_al.item()) if hasattr(engine, "c_5ht_al") else 0.0
+        m_5ht = c_5ht / (k_h + c_5ht) if c_5ht > 0.0 else 0.0
+
         eff_sp = 0.0
         if len(b["jo_eff"]) > 0 and hasattr(engine, "last_spikes"):
             eff_sp = float(engine.last_spikes[b["jo_eff"]].mean().item())
-        motor_gain = max(0.82, min(1.25, 1.0 + 0.12 * (oa_val - 1.0) - 0.10 * eff_sp))
+        w_flight = max(0.0, min(1.0, float(wing_flight_drive)))
+        if body_pose and "flight_power_uW" in body_pose:
+            w_flight = max(w_flight, min(1.0, float(body_pose["flight_power_uW"]) / 15.0))
+        eff_tgt = max(0.0, min(1.2, 12.0 * eff_sp + 0.65 * w_flight))
+        self._eff_trace += (-math.expm1(-1.0 / 220.0)) * (eff_tgt - self._eff_trace)
+
+        s_fb_eff = max(0.35, min(0.98, c.s_fb * (1.0 + 0.14 * m_oa + 0.22 * m_5ht - 0.56 * self._eff_trace)))
+        motor_gain = max(0.55, min(1.45, 1.0 + 0.18 * m_5ht + 0.12 * m_oa - 0.46 * self._eff_trace))
+        damping_scale = max(0.75, 1.0 - 0.08 * m_5ht + 0.78 * self._eff_trace)
+        # Compensate linearized gating-spring adaptation restoring shift so 5-HT/OA increases active Hopf Q at ~200 Hz without detuning!
+        alpha_0 = c.g_slope_target * c.f_max_ratio * c.s_fb - (c.g_slope_target - 1.0)
+        alpha_eff = c.g_slope_target * (c.f_max_ratio * motor_gain) * s_fb_eff - (c.g_slope_target - 1.0)
+        stiff_scale = max(0.58, min(1.35, 1.0 + 0.03 * m_oa - 0.42 * (alpha_eff - alpha_0)))
 
         # Select 1 ms audio slice (16 samples at 16 kHz)
         if audio is not None:
@@ -657,8 +690,12 @@ class HopfStereoAristaPort:
         u_l, u_r = self._stokes_filter_1ms(pcm_1ms)
 
         # 2. 3-ODE Nadrowski-Albert-Göpfert active Hopf oscillator (Left & Right aristae)
-        x_l_4, v_l_4 = self._arista_l.step_chunk_1ms(u_l, self._rng, q10_scale=q10_scale, motor_gain=motor_gain)
-        x_r_4, v_r_4 = self._arista_r.step_chunk_1ms(u_r, self._rng, q10_scale=q10_scale, motor_gain=motor_gain)
+        x_l_4, v_l_4 = self._arista_l.step_chunk_1ms(
+            u_l, self._rng, q10_scale=q10_scale, motor_gain=motor_gain, stiff_scale=stiff_scale, s_fb_eff=s_fb_eff, damping_scale=damping_scale
+        )
+        x_r_4, v_r_4 = self._arista_r.step_chunk_1ms(
+            u_r, self._rng, q10_scale=q10_scale, motor_gain=motor_gain, stiff_scale=stiff_scale, s_fb_eff=s_fb_eff, damping_scale=damping_scale
+        )
 
         # 3. Half-wave opponent push (+) vs pull (-) & tonotopic JO-A / JO-B / JO-D mechanotransduction
         dt_q = 0.25
@@ -849,4 +886,6 @@ class HopfStereoAristaPort:
             "g_exc_jo_f_lr_nS": (float(gf_lr[0]), float(gf_lr[1])),
             "wind_d_eff_lr": (float(d_tonic[0]), float(d_tonic[1])),
             "grav_deflection_lr": (float(d_grav[0]), float(d_grav[1])),
+            "hopf_s_fb": float(s_fb_eff),
+            "hopf_efferent_trace": float(self._eff_trace),
         }
