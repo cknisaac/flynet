@@ -1,6 +1,6 @@
 # FlyNet Architecture Deep Dive
 
-This document details the biological, anatomical, biophysical, and biomechanical architecture of **`FlyNet` v2.0** — a single-specimen whole-organism *Drosophila melanogaster* simulator grounded in the Janelia **`MaleCNS v1.0`** electron-microscopy connectome (`164,587` traced neurons) and a Froude-scaled `0.820 mg` `57-DOF` adult male 6-legged `MuJoCo` body.
+This document details the biological, anatomical, biophysical, and biomechanical architecture of **`FlyNet` v1.1** — a single-specimen whole-organism *Drosophila melanogaster* simulator grounded in the Janelia **`MaleCNS v1.0`** electron-microscopy connectome (`164,587` traced neurons) and a Froude-scaled `0.820 mg` `57-DOF` adult male 6-legged `MuJoCo` body.
 
 ---
 

@@ -12,7 +12,7 @@ Hook **any input** (camera frames, 2D/3D game screens, stereo audio, odor plumes
 
 Most embodied AI agents start as blank-slate neural networks trained from scratch with millions of gradient updates. **FlyNet starts with a real animal**: the complete single-specimen Janelia `MaleCNS v1.0` electron-microscopy connectome — optic lobes, central brain, intact neck connective (zero female-on-male neck stitching), and ventral nerve cord — paired with a biophysically scaled `0.820 mg` adult male 6-legged body.
 
-Out of the box, your digital fly (`FlyNet v2.0`) already has:
+Out of the box, your digital fly (`FlyNet v1.1`) already has:
 - **Unipolar 3-compartment `Soma–Dendrite–SIZ` biophysics & active ion channels** (`I_NaP`, `Ca-α1T` rebound, `DmIh` sag, `GABA_B`/`DmGluRA`/`mAChR-A/B` GPCRs, `Atpα` pump sAHP, dynamic `KCC` $E_{\text{Cl}}$, axo-axonic presynaptic gating, and exact Schur 3D multi-branch `dNR1/dNR2` glutamate-only NMDA dendrites).
 - **Real compound-eye & `92.4k` optic-lobe vision** (`4,109` `R1–R8` photoreceptors with `30,000` microvilli, `70:30` `Rh3–Rh6` pale/yellow color opponency, `DRA` sky polarization, `92,389` active graded/spiking optic-lobe neurons → `9,200` `MaleCNS` EM Visual Projection Neurons, and `Rh2` dorsal ocelli).
 - **An internal 360° heading compass & `FB → FC2` goal memory** (`ER → EPG` anti-Hebbian ring plasticity, locomotion-gated `PEN` angular integration, and `FC2` working-memory goal vectors steering `PFL3/PFL2`).
