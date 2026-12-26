@@ -212,6 +212,8 @@ class FlyNet:
 
         # 6. Swappable Output / 57-DOF 3D Embodiment Adapter
         self.body_port = create_output_port(self.config.body, engine=self.engine)
+        self._last_v_fwd: float = 0.0
+        self._last_v_lat: float = 0.0
 
         # Cached population indices for fast telemetry readout
         self._idx_kc = torch.as_tensor(
@@ -288,6 +290,8 @@ class FlyNet:
         sugar_input: float = 0.0,
         water_input: float = 0.0,
         light_level: float = 0.5,
+        v_fwd: float = 0.0,
+        v_lat: float = 0.0,
     ) -> torch.Tensor:
         """Advance 3D Dendrites + Viscera/Circadian + 32 Peptides + Glia/Sleep + CNS + Plasticity by 1 ms."""
         if self.dendrites is not None:
@@ -316,6 +320,8 @@ class FlyNet:
             self.pan_plasticity.step_1ms(
                 self.engine,
                 dishabituate_signal=dishabituate_signal,
+                v_fwd=v_fwd,
+                v_lat=v_lat,
                 return_metrics=False,
             )
         return spikes
@@ -461,6 +467,8 @@ class FlyNet:
                 sugar_input=float(s.sugar),
                 water_input=float(s.water),
                 light_level=light_lvl,
+                v_fwd=self._last_v_fwd,
+                v_lat=self._last_v_lat,
             )
             total_spikes += int(spikes.sum().item())
 
@@ -485,6 +493,8 @@ class FlyNet:
             )
             if motor_out.body_pose:
                 last_pose = motor_out.body_pose
+            self._last_v_fwd = float(np.clip(motor_out.forward * (0.08 if self.config.body.startswith("mujoco") else 1.0), -1.5, 1.5))
+            self._last_v_lat = float(np.clip(motor_out.lateral * (0.08 if self.config.body.startswith("mujoco") else 1.0), -1.5, 1.5))
 
         assert motor_out is not None
         telemetry = self._build_telemetry(
@@ -651,6 +661,8 @@ class FlyNet:
         self.world_port.reset()
         self.opto.clear_traces()
         self.body_port.reset()
+        self._last_v_fwd = 0.0
+        self._last_v_lat = 0.0
 
     def save(self, path: str | Path) -> Path:
         """Save complete CNS, MB, Pan-CNS, Glia/Sleep, and HH state to a pickle-free `.npz` file."""
@@ -672,6 +684,7 @@ class FlyNet:
         if self.mb is not None:
             mb_sd = self.mb.state_dict()
             arrays["mb_frozen"] = np.array([1 if mb_sd["frozen"] else 0], dtype=np.int8)
+            arrays["mb_step_counter"] = np.array([int(mb_sd.get("step_counter", 0))], dtype=np.int64)
             for k, t_val in mb_sd["buffers"].items():
                 arrays[f"mb_b__{k}"] = t_val.numpy()
 
@@ -761,7 +774,8 @@ class FlyNet:
                     if key.startswith("mb_b__")
                 }
                 frozen = bool(int(z["mb_frozen"][0]) != 0)
-                self.mb.load_state_dict({"buffers": mb_buffers, "frozen": frozen})
+                step_cnt = int(z["mb_step_counter"][0]) if "mb_step_counter" in z.files else 0
+                self.mb.load_state_dict({"buffers": mb_buffers, "frozen": frozen, "step_counter": step_cnt})
                 self.config.plasticity = not frozen
 
             if self.pan_plasticity is not None:
