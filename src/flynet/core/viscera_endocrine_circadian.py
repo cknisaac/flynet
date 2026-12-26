@@ -183,6 +183,20 @@ _STATE_SCALAR_KEYS: Final[tuple[str, ...]] = (
     "_loco_rate_hz",
     "_oa_drive",
     "_sim_time_ms",
+    "_cib_rate_hz",
+    "_crop_calorie_nL",
+    "_midgut_hexose",
+    "_dh44_activity",
+    "_protein_aa_reserve",
+    "_salt_na_reserve",
+    "_body_temp_c",
+    "_tracheal_po2_kPa",
+    "_tracheal_pco2_kPa",
+    "_spiracle_open",
+    "_dgc_burst_flag",
+    "_hindgut_fill",
+    "_mating_drive",
+    "_swallowing_gate",
 )
 
 
@@ -283,9 +297,30 @@ def _discover_viscera_endocrine_circadian_circuits(
     scs = engine.superclasses
     t = engine.tables_np
 
-    # 1. Visceral / Feeding: ENS, MN9 (MN_PER), SEZ satiety relays
+    # 1. Visceral / Feeding: ENS, MN9 (MN_PER), Cibarial Suction (MN11/12), SEZ satiety, ISN, DH44, PAM11, PPM1201, FB4, Spiracles, HGN1
     ens_np = t["idx_ENS"].astype(np.int64) if "idx_ENS" in t else engine.resolve_indices("ENS")
     mn9_np = t["idx_MN_PER"].astype(np.int64) if "idx_MN_PER" in t else engine.resolve_indices("MN9")
+    cib_np = (
+        t["idx_MN_CIB"].astype(np.int64)
+        if "idx_MN_CIB" in t and len(t["idx_MN_CIB"]) > 0
+        else engine.resolve_indices(("MN11D", "MN11V", "MN12D", "MN12V"))
+    )
+    dh44_np = (
+        t["idx_DH44"].astype(np.int64)
+        if "idx_DH44" in t and len(t["idx_DH44"]) > 0
+        else engine.resolve_indices("DH44")
+    )
+    pam11_np = engine.resolve_indices("PAM11")
+    isn_np = engine.resolve_indices("ISN")
+    ppm1201_np = engine.resolve_indices(("PPM1201", "PPM1202"))
+    fb4_np = np.array([i for i, ct in enumerate(cts) if ct.startswith("FB4")], dtype=np.int64)
+    spir_np = (
+        t["idx_MN_SPIR"].astype(np.int64)
+        if "idx_MN_SPIR" in t and len(t["idx_MN_SPIR"]) > 0
+        else np.zeros(0, dtype=np.int64)
+    )
+    hgn1_np = np.array([i for i, ct in enumerate(cts) if "HGN" in ct or ct.startswith("MNad")], dtype=np.int64)
+    pcd_np = np.array([i for i, ct in enumerate(cts) if ct.startswith(("pCd", "pC1", "DSK"))], dtype=np.int64)
     sez_satiety_np = _discover_ens_sez_satiety_relays(engine, ens_np)
 
     # 2. Appetitive ORNs (DM1, DM2, DM4, VM2) sensitized by sNPF (Root et al. 2011)
@@ -434,6 +469,15 @@ def _discover_viscera_endocrine_circadian_circuits(
         "loco_dn": loco_dn_np,
         "dn_forward": dn_fwd_np,
         "leg_mn": leg_mn_np,
+        "cibarial_mn": np.unique(cib_np).astype(np.int64),
+        "dh44": np.unique(dh44_np).astype(np.int64),
+        "pam11": np.unique(pam11_np).astype(np.int64),
+        "isn": np.unique(isn_np).astype(np.int64),
+        "ppm1201": np.unique(ppm1201_np).astype(np.int64),
+        "fb4": np.unique(fb4_np).astype(np.int64),
+        "spiracle_mn": np.unique(spir_np).astype(np.int64),
+        "hgn1": np.unique(hgn1_np).astype(np.int64),
+        "pcd": np.unique(pcd_np).astype(np.int64),
     }
 
 
@@ -509,6 +553,15 @@ class VisceraEndocrineCircadianEngine:
         self.loco_dn_indices: torch.Tensor = _t("loco_dn")
         self.dn_forward_indices: torch.Tensor = _t("dn_forward")
         self.leg_mn_indices: torch.Tensor = _t("leg_mn")
+        self.cibarial_mn_indices: torch.Tensor = _t("cibarial_mn")
+        self.dh44_indices: torch.Tensor = _t("dh44")
+        self.pam11_indices: torch.Tensor = _t("pam11")
+        self.isn_indices: torch.Tensor = _t("isn")
+        self.ppm1201_indices: torch.Tensor = _t("ppm1201")
+        self.fb4_indices: torch.Tensor = _t("fb4")
+        self.spiracle_mn_indices: torch.Tensor = _t("spiracle_mn")
+        self.hgn1_indices: torch.Tensor = _t("hgn1")
+        self.pcd_indices: torch.Tensor = _t("pcd")
 
         self.uses_lite_clock_fallback: bool = (
             int(self.s_lnv_indices.numel()) == 0 and int(self.dn1p_indices.numel()) == 0
@@ -568,6 +621,20 @@ class VisceraEndocrineCircadianEngine:
         self._loco_rate_hz: float = 0.0
         self._oa_drive: float = 0.0
         self._sim_time_ms: float = 0.0
+        self._cib_rate_hz: float = 0.0
+        self._crop_calorie_nL: float = 0.0
+        self._midgut_hexose: float = 0.0
+        self._dh44_activity: float = 0.0
+        self._protein_aa_reserve: float = 0.65
+        self._salt_na_reserve: float = 0.65
+        self._body_temp_c: float = 23.0
+        self._tracheal_po2_kPa: float = 18.0
+        self._tracheal_pco2_kPa: float = 2.5
+        self._spiracle_open: float = 0.06
+        self._dgc_burst_flag: float = 0.0
+        self._hindgut_fill: float = 0.15
+        self._mating_drive: float = 0.35
+        self._swallowing_gate: float = 0.0
         self._cached_neural_batch: list[float] | None = None
 
         self.reset_state()
@@ -726,12 +793,14 @@ class VisceraEndocrineCircadianEngine:
 
     @property
     def reward_motivation_gain(self) -> float:
-        """Biologically scaled appetitive food/reward gain (`0.35` stuffed -> `1.65` hungry)."""
+        """Biologically scaled appetitive food/reward gain (`0.35` stuffed -> `1.65` hungry), modulated by ISN reciprocity."""
         p = self.params
         g_min = float(p["motivation_gain_min"])
         g_span = float(p["motivation_gain_max"]) - g_min
+        # Jourjine et al. (Cell 2016): high osmolality (Nanchung -> inhibits ISN) suppresses sugar feeding!
+        isn_sugar_bias = 0.20 * self._akh_hormone - 0.25 * self.thirst_drive
         need = _clamp(
-            0.80 * self.hunger_drive + 0.25 * self._akh_hormone - 0.35 * self._compute_crop_stretch(),
+            0.80 * self.hunger_drive + 0.25 * self._akh_hormone + isn_sugar_bias - 0.35 * self._compute_crop_stretch(),
             0.0,
             1.0,
         )
@@ -739,12 +808,54 @@ class VisceraEndocrineCircadianEngine:
 
     @property
     def water_motivation_gain(self) -> float:
-        """Biologically scaled water reward gain (`0.35` hydrated/stuffed -> `1.65` thirsty)."""
+        """Biologically scaled water reward gain (`0.35` hydrated -> `1.65` thirsty), reciprocally gated by ISN."""
         p = self.params
         g_min = float(p["motivation_gain_min"])
         g_span = float(p["motivation_gain_max"]) - g_min
-        need = _clamp(self.thirst_drive - 0.25 * self._compute_crop_stretch(), 0.0, 1.0)
+        isn_water_bias = 0.22 * self.thirst_drive - 0.18 * self._akh_hormone
+        need = _clamp(self.thirst_drive + isn_water_bias - 0.25 * self._compute_crop_stretch(), 0.0, 1.0)
         return g_min + g_span * need
+
+    @property
+    def protein_hunger(self) -> float:
+        """Essential amino-acid / yeast hunger drive in `[0, 1]` driving `CNMa` + `PPM1201 -> FB4`."""
+        return _clamp(1.0 - self._protein_aa_reserve, 0.0, 1.0)
+
+    @property
+    def salt_hunger(self) -> float:
+        """Sodium homeostasis hunger drive in `[0, 1]`."""
+        return _clamp(1.0 - self._salt_na_reserve, 0.0, 1.0)
+
+    @property
+    def swallowing_gate(self) -> float:
+        """Closed-loop `MN9` + `MN11/12` cibarial suction gate in `[0, 1]` opening internal `PhG` taste."""
+        return float(self._swallowing_gate)
+
+    @property
+    def dh44_caloric_signal(self) -> float:
+        """Post-ingestive `DH44` (`Glut1/K_ATP`) midgut D-glucose caloric nutrient signal in `[0, 1]`."""
+        return float(self._dh44_activity)
+
+    @property
+    def body_temperature_c(self) -> float:
+        """Live ectotherm body temperature (`C`) driving `MaleCNSEngine` $Q_{10}$ kinetics."""
+        return float(self._body_temp_c)
+
+    @property
+    def tracheal_po2_kPa(self) -> float:
+        return float(self._tracheal_po2_kPa)
+
+    @property
+    def tracheal_pco2_kPa(self) -> float:
+        return float(self._tracheal_pco2_kPa)
+
+    @property
+    def spiracle_opening(self) -> float:
+        return float(self._spiracle_open)
+
+    @property
+    def mating_drive(self) -> float:
+        return float(self._mating_drive)
 
     @property
     def circadian_hour(self) -> float:
@@ -825,6 +936,7 @@ class VisceraEndocrineCircadianEngine:
             float(self.params["crop_capacity_nL"]) * 0.90,
         )
         self._crop_sugar_nL = 0.75 * self._crop_volume_nL
+        self._crop_calorie_nL = self._crop_sugar_nL
         self._equilibrate_endocrine()
 
     def set_thirst(self, val: float) -> None:
@@ -900,6 +1012,19 @@ class VisceraEndocrineCircadianEngine:
         self._hbeyelet_rate_hz = 0.0
         self._loco_rate_hz = 0.0
         self._oa_drive = 0.0
+        self._cib_rate_hz = 0.0
+        self._midgut_hexose = 0.0
+        self._dh44_activity = 0.0
+        self._protein_aa_reserve = 0.65
+        self._salt_na_reserve = 0.65
+        self._body_temp_c = 23.0
+        self._tracheal_po2_kPa = 18.0
+        self._tracheal_pco2_kPa = 2.5
+        self._spiracle_open = 0.06
+        self._dgc_burst_flag = 0.0
+        self._hindgut_fill = 0.15
+        self._mating_drive = 0.35
+        self._swallowing_gate = 0.0
 
         self.set_hunger(self._initial_hunger)
         self.set_thirst(self._initial_thirst)
@@ -913,12 +1038,18 @@ class VisceraEndocrineCircadianEngine:
 
     @torch.no_grad()
     def _read_neural_activity_batch(self, eng: MaleCNSEngine) -> list[float]:
-        """Single-transfer vectorized readout of all monitored populations & OA pools."""
+        """Single-transfer vectorized readout of all monitored populations (incl. graded HBeyelet!) & OA pools."""
         sp = eng.last_spikes
+        gr = eng.graded_release
         z = self._zero_t
 
         def _mean(idx: torch.Tensor) -> torch.Tensor:
             return sp.index_select(0, idx).mean() if idx.numel() > 0 else z
+
+        def _mean_any(idx: torch.Tensor) -> torch.Tensor:
+            if idx.numel() == 0:
+                return z
+            return (sp.index_select(0, idx) + gr.index_select(0, idx)).mean()
 
         packed = torch.stack(
             (
@@ -931,10 +1062,13 @@ class VisceraEndocrineCircadianEngine:
                 _mean(self.oa_indices),
                 _mean(self._lnv_all_indices),
                 _mean(self.dn1p_indices),
-                _mean(self.hbeyelet_indices),
+                _mean_any(self.hbeyelet_indices),
                 _mean(self._motor_all_indices),
                 eng.c_oa_vuma1.squeeze(0),
                 eng.c_oa_optic.squeeze(0),
+                _mean(self.cibarial_mn_indices),
+                _mean(self.dh44_indices),
+                _mean(self.pcd_indices),
             )
         )
         return [float(x) for x in packed.detach().cpu().tolist()]
@@ -946,8 +1080,15 @@ class VisceraEndocrineCircadianEngine:
         *,
         sugar_input: float = 0.0,
         water_input: float = 0.0,
+        caloric_density: float | None = None,
+        amino_acid_input: float = 0.0,
+        salt_mM_input: float = 0.0,
+        ambient_temp_c: float = 23.0,
+        humidity_rel: float = 0.55,
         light_level: float = 0.5,
         is_sleeping: bool = False,
+        force_ingest: bool = False,
+        peptides: Any = None,
         return_metrics: bool = True,
         sync_interval_ms: int = 1,
     ) -> dict[str, float]:
@@ -991,10 +1132,23 @@ class VisceraEndocrineCircadianEngine:
             motor_sp,
             c_oa_vuma1,
             c_oa_optic,
+            cib_sp,
+            dh44_sp,
+            pcd_sp,
         ) = self._cached_neural_batch
+
+        # Ectotherm Body Temperature Balance & Live MaleCNSEngine Q10 Coupling (tau_thermal ~ 1.8 s for 0.82 mg fly!)
+        flight_heat_c = 1.2 * _clamp(self._loco_rate_hz / 40.0, 0.0, 1.5)
+        t_amb = _clamp(float(ambient_temp_c), 2.0, 46.0)
+        q_temp = math.exp(-dt_s / 1.8)
+        self._body_temp_c = q_temp * self._body_temp_c + (1.0 - q_temp) * (t_amb + flight_heat_c)
+        if hasattr(eng, "set_body_temperature_c") and abs(self._body_temp_c - float(getattr(eng, "body_temp_c", 23.0))) > 0.03:
+            eng.set_body_temperature_c(self._body_temp_c)
+        q10_metab = 2.15 ** ((self._body_temp_c - 23.0) / 10.0)
 
         # Update population firing-rate EMAs (Hz)
         self._mn9_rate_hz = q_r * self._mn9_rate_hz + one_minus_q_r * (mn9_sp * inv_dt_s)
+        self._cib_rate_hz = q_r * self._cib_rate_hz + one_minus_q_r * (cib_sp * inv_dt_s)
         self._ens_rate_hz = q_r * self._ens_rate_hz + one_minus_q_r * (ens_sp * inv_dt_s)
         self._ipc_rate_hz = q_r * self._ipc_rate_hz + one_minus_q_r * (ipc_sp * inv_dt_s)
         self._npf_rate_hz = q_r * self._npf_rate_hz + one_minus_q_r * (npf_sp * inv_dt_s)
@@ -1002,84 +1156,161 @@ class VisceraEndocrineCircadianEngine:
         self._oa_rate_hz = q_r * self._oa_rate_hz + one_minus_q_r * (oa_sp * inv_dt_s)
         self._s_lnv_rate_hz = q_r * self._s_lnv_rate_hz + one_minus_q_r * (lnv_sp * inv_dt_s)
         self._dn1p_rate_hz = q_r * self._dn1p_rate_hz + one_minus_q_r * (dn1p_sp * inv_dt_s)
-        self._hbeyelet_rate_hz = q_r * self._hbeyelet_rate_hz + one_minus_q_r * (hb_sp * inv_dt_s)
+        self._hbeyelet_rate_hz = q_r * self._hbeyelet_rate_hz + one_minus_q_r * (hb_sp * 220.0)
         self._loco_rate_hz = q_r * self._loco_rate_hz + one_minus_q_r * (motor_sp * inv_dt_s)
 
         # -------------------------------------------------------------------
-        # 1. Physical Crop & Midgut Visceral Tank + Osmolality + Piezo ENS
+        # 1. Closed-Loop MN9 Reach + MN11/12 Cibarial Suction + Dh44 Caloric Sensing
         # -------------------------------------------------------------------
         crop_cap = float(p["crop_capacity_nL"])
         room_frac = _clamp((crop_cap - self._crop_volume_nL) / 150.0, 0.0, 1.0)
-        mn9_pump_mult = (
-            1.0
-            + float(p["mn9_pump_max_boost"])
-            * _clamp(self._mn9_rate_hz / float(p["mn9_pump_rate_ref_hz"]), 0.0, 1.0)
-            + 1.0 * mn9_sp
-        )
-        base_rate = float(p["ingest_base_nL_per_s"]) * mn9_pump_mult * room_frac * dt_s
-        sugar_ingest_nL = sugar_in * base_rate
-        water_ingest_nL = water_in * base_rate
-        total_ingest_nL = sugar_ingest_nL + water_ingest_nL
+        crop_stretch_pre = self._compute_crop_stretch()
 
-        # Gut peristalsis absorbs crop contents into midgut / hemolymph trehalose
+        # Gustatory-cibarial motor reflex when palatable nutrient contacts labellum (unless satiated!)
+        palatable_drive = max(sugar_in * (1.0 - 0.7 * crop_stretch_pre), water_in * (0.4 + 0.8 * self.thirst_drive), float(amino_acid_input) * self.protein_hunger)
+        if (not is_sleeping) and palatable_drive > 0.05:
+            if self.mn9_indices.numel() > 0:
+                eng.add_external_conductance(self.mn9_indices, g_exc_nS=1.55 * palatable_drive)
+            if self.cibarial_mn_indices.numel() > 0:
+                eng.add_external_conductance(self.cibarial_mn_indices, g_exc_nS=1.75 * palatable_drive)
+
+        # Strictly closed-loop volumetric suction: 0.0 nL/s when MN9 & MN11/12 are silent (`force_ingest=False`)!
+        mn9_act = _clamp(self._mn9_rate_hz / float(p["mn9_pump_rate_ref_hz"]) + 0.8 * mn9_sp, 0.0, 1.5)
+        cib_act = _clamp(self._cib_rate_hz / 28.0 + 0.9 * cib_sp, 0.0, 1.5) if self.cibarial_mn_indices.numel() > 0 else mn9_act
+        if force_ingest:
+            pump_gate = 1.5
+        else:
+            pump_gate = _clamp(1.35 * min(max(mn9_act, 0.35 * cib_act), max(cib_act, 0.45 * mn9_act)) * 2.0, 0.0, 3.2)
+        self._swallowing_gate = _clamp(pump_gate / 1.5, 0.0, 1.0)
+
+        base_rate = float(p["ingest_base_nL_per_s"]) * pump_gate * room_frac * dt_s
+        cal_dens = 1.0 if caloric_density is None else _clamp(float(caloric_density), 0.0, 2.0)
+        aa_in = _clamp(float(amino_acid_input), 0.0, 1.0)
+        salt_norm = _clamp(float(salt_mM_input) / 100.0, 0.0, 1.5) if float(salt_mM_input) <= 180.0 else 0.0
+
+        sugar_ingest_nL = sugar_in * base_rate
+        calorie_ingest_nL = sugar_ingest_nL * cal_dens
+        water_ingest_nL = water_in * base_rate
+        aa_ingest_nL = aa_in * base_rate
+        total_ingest_nL = sugar_ingest_nL + water_ingest_nL + 0.5 * aa_ingest_nL
+
+        # Gut peristalsis absorbs crop contents into midgut hexose -> hemolymph trehalose
         fullness = _clamp(self._crop_volume_nL / crop_cap, 0.0, 1.0)
         k_peri = (
             float(p["peristalsis_rest_rate_s"])
-            + (float(p["peristalsis_full_rate_s"]) - float(p["peristalsis_rest_rate_s"]))
-            * fullness
-        )
+            + (float(p["peristalsis_full_rate_s"]) - float(p["peristalsis_rest_rate_s"])) * fullness
+        ) * min(2.0, q10_metab)
         d_vol_empty_nL = k_peri * self._crop_volume_nL * dt_s
-        sugar_conc = (
-            self._crop_sugar_nL / self._crop_volume_nL if self._crop_volume_nL > 1e-6 else 0.0
-        )
+        sugar_conc = self._crop_sugar_nL / self._crop_volume_nL if self._crop_volume_nL > 1e-6 else 0.0
+        cal_conc = self._crop_calorie_nL / self._crop_volume_nL if self._crop_volume_nL > 1e-6 else 0.0
         d_sugar_absorb_nL = min(self._crop_sugar_nL, d_vol_empty_nL * sugar_conc)
+        d_cal_absorb_nL = min(self._crop_calorie_nL, d_vol_empty_nL * cal_conc)
 
-        self._crop_volume_nL = _clamp(
-            self._crop_volume_nL + total_ingest_nL - d_vol_empty_nL,
-            0.0,
-            crop_cap,
-        )
-        self._crop_sugar_nL = _clamp(
-            self._crop_sugar_nL + sugar_ingest_nL - d_sugar_absorb_nL,
-            0.0,
-            self._crop_volume_nL,
-        )
+        self._crop_volume_nL = _clamp(self._crop_volume_nL + total_ingest_nL - d_vol_empty_nL, 0.0, crop_cap)
+        self._crop_sugar_nL = _clamp(self._crop_sugar_nL + sugar_ingest_nL - d_sugar_absorb_nL, 0.0, self._crop_volume_nL)
+        self._crop_calorie_nL = _clamp(self._crop_calorie_nL + calorie_ingest_nL - d_cal_absorb_nL, 0.0, self._crop_volume_nL)
 
-        # Energy reserve update: absorbed glucose minus neural + muscular metabolic burn
-        metab_mult = float(p["sleep_metabolic_factor"]) if is_sleeping else 1.0
-        d_energy_gain = (
-            sugar_ingest_nL * float(p["sugar_fast_energy_per_nL"])
-            + d_sugar_absorb_nL * float(p["sugar_gut_energy_per_nL"])
+        # Delayed Midgut D-Glucose -> 6 DH44 (Glut1/K_ATP) Brain Caloric Sensors -> PAM11 (alpha1) LTM Wave (Dus 2015; Musso 2015)
+        self._midgut_hexose = _clamp(
+            self._midgut_hexose * math.exp(-dt_s / 6.0) + 0.065 * calorie_ingest_nL + 0.14 * d_cal_absorb_nL,
+            0.0,
+            2.5,
         )
-        d_energy_burn = (
-            (
-                float(p["energy_basal_burn_s"])
-                + float(p["energy_neural_burn_gain"]) * mean_cns_sp
-                + float(p["energy_motor_burn_gain"]) * motor_sp
+        dh44_tgt = self._midgut_hexose / (0.28 + self._midgut_hexose)
+        self._dh44_activity = self._dh44_activity * math.exp(-dt_s / 1.5) + (1.0 - math.exp(-dt_s / 1.5)) * dh44_tgt
+        if self._dh44_activity > 0.03:
+            if self.dh44_indices.numel() > 0:
+                eng.add_external_conductance(self.dh44_indices, g_exc_nS=1.85 * self._dh44_activity)
+            if self.pam11_indices.numel() > 0:
+                eng.add_external_conductance(self.pam11_indices, g_exc_nS=1.65 * self._dh44_activity)
+
+        # Macronutrient homeostasis: Protein (CNMa + PPM1201 -> FB4 yeast diet switch; Münch 2022) & Salt
+        self._protein_aa_reserve = _clamp(self._protein_aa_reserve + 0.0045 * aa_ingest_nL - 0.0005 * q10_metab * dt_s, 0.0, 1.0)
+        self._salt_na_reserve = _clamp(self._salt_na_reserve + 0.0040 * salt_norm * base_rate - 0.0004 * q10_metab * dt_s, 0.0, 1.0)
+        if self.protein_hunger > 0.45:
+            p_exc = (self.protein_hunger - 0.45) / 0.55
+            if self.ppm1201_indices.numel() > 0:
+                eng.add_external_conductance(self.ppm1201_indices, g_exc_nS=1.35 * p_exc)
+            if self.fb4_indices.numel() > 0:
+                eng.add_external_conductance(self.fb4_indices, g_exc_nS=0.75 * p_exc)
+
+        # ISN (4 Interoceptive SEZ Neurons): AKH excites, Nanchung osmolality inhibits (Jourjine Cell 2016)
+        if self.isn_indices.numel() > 0:
+            g_isn_exc = 1.15 * self._akh_hormone
+            g_isn_inh = 1.35 * self.thirst_drive
+            eng.add_external_conductance(
+                self.isn_indices,
+                g_exc_nS=g_isn_exc if g_isn_exc > 0.02 else None,
+                g_inh_nS=g_isn_inh if g_isn_inh > 0.02 else None,
             )
-            * metab_mult
-            * dt_s
+
+        # Energy reserve update: strictly caloric absorption (`calorie_ingest_nL` + `d_cal_absorb_nL`) minus Q10 metabolic burn!
+        metab_mult = (float(p["sleep_metabolic_factor"]) if is_sleeping else 1.0) * q10_metab
+        d_energy_gain = (
+            calorie_ingest_nL * float(p["sugar_fast_energy_per_nL"])
+            + d_cal_absorb_nL * float(p["sugar_gut_energy_per_nL"])
         )
-        self._energy_reserve = _clamp(
-            self._energy_reserve + d_energy_gain - d_energy_burn, 0.0, 1.0
-        )
+        metab_rate = (
+            float(p["energy_basal_burn_s"])
+            + float(p["energy_neural_burn_gain"]) * mean_cns_sp
+            + float(p["energy_motor_burn_gain"]) * motor_sp
+        ) * metab_mult
+        d_energy_burn = metab_rate * dt_s
+        self._energy_reserve = _clamp(self._energy_reserve + d_energy_gain - d_energy_burn, 0.0, 1.0)
         hunger = self.hunger_drive
 
-        # Hemolymph osmolality update: rises with evaporation/activity, drops on water drinking
+        # Tracheal Gas-Exchange Valve (Hysteretic Resting DGC vs Flight/Locomotor Proportional Opening; Lehmann 2001; Hetz 2005)
+        o2_cons_kPa_s = (0.35 + 14.0 * motor_sp + 4.5 * mean_cns_sp) * metab_mult
+        co2_prod_kPa_s = 0.88 * o2_cons_kPa_s
+        if self._loco_rate_hz > 14.0:
+            # Continuous proportional aerobic valve during locomotion/flight (up to 12x conductance!)
+            self._dgc_burst_flag = 1.0
+            spir_tgt = _clamp(0.35 + 0.65 * (self._loco_rate_hz / 45.0), 0.25, 1.0)
+        else:
+            # Resting Discontinuous Gas-Exchange Cycle (DGC): C-phase -> F-phase -> O-burst!
+            if self._dgc_burst_flag > 0.5:
+                if self._tracheal_pco2_kPa <= 1.8 and self._tracheal_po2_kPa >= 17.5:
+                    self._dgc_burst_flag = 0.0
+                spir_tgt = 0.78
+            else:
+                if self._tracheal_pco2_kPa >= 4.2 or self._tracheal_po2_kPa <= 6.5:
+                    self._dgc_burst_flag = 1.0
+                    spir_tgt = 0.78
+                else:
+                    # Closed / micro-flutter phase (~4 kPa hypoxic setpoint protects against ROS!)
+                    spir_tgt = 0.02 if self._tracheal_po2_kPa > 9.0 else 0.10
+        self._spiracle_open = _clamp(self._spiracle_open + (spir_tgt - self._spiracle_open) * min(1.0, dt_s / 0.12), 0.01, 1.0)
+        g_diff_o2 = 0.18 + 2.40 * self._spiracle_open
+        self._tracheal_po2_kPa = _clamp(self._tracheal_po2_kPa + (g_diff_o2 * (21.3 - self._tracheal_po2_kPa) - o2_cons_kPa_s) * dt_s, 0.5, 21.3)
+        self._tracheal_pco2_kPa = _clamp(self._tracheal_pco2_kPa + (co2_prod_kPa_s - (1.25 * g_diff_o2) * (self._tracheal_pco2_kPa - 0.04)) * dt_s, 0.04, 15.0)
+        if self.spiracle_mn_indices.numel() > 0 and self._spiracle_open > 0.15:
+            eng.add_external_conductance(self.spiracle_mn_indices, g_exc_nS=1.2 * self._spiracle_open)
+
+        # Tetens Vapor Pressure Deficit VPD(T, RH) coupled to spiracle opening for respiratory water loss!
+        rh = _clamp(float(humidity_rel), 0.02, 1.0)
+        esat_kPa = 0.61078 * math.exp((17.27 * t_amb) / (t_amb + 237.3))
+        vpd_norm = max(0.1, (esat_kPa * (1.0 - rh)) / 1.26)  # 1.0 at 23 C, 55% RH
         d_osm_evap = (
-            (
-                float(p["osm_evap_base_mOsm_s"])
-                + float(p["osm_activity_gain_mOsm_s"]) * (mean_cns_sp + motor_sp)
-            )
-            * metab_mult
-            * dt_s
-        )
+            float(p["osm_evap_base_mOsm_s"]) * vpd_norm * (0.20 + 0.80 * self._spiracle_open)
+            + float(p["osm_activity_gain_mOsm_s"]) * (mean_cns_sp + motor_sp)
+        ) * dt_s
         d_osm_water = water_ingest_nL * float(p["water_osm_drop_per_nL"])
         self._osmolality_mOsm = _clamp(
             self._osmolality_mOsm + d_osm_evap - d_osm_water,
             float(p["osmolality_min_mOsm"]),
             float(p["osmolality_max_mOsm"]),
         )
+
+        # Malpighian tubule diuresis (CAPA/DH44/LK vs antidiuretic ITP) -> hindgut Piezo -> HGN1 defecation
+        diuresis_rate = max(0.0, 0.008 * (1.0 - self.thirst_drive) + 0.012 * self._dh44_activity)
+        self._hindgut_fill = _clamp(self._hindgut_fill + (diuresis_rate + 0.0005 * d_vol_empty_nL) * dt_s, 0.0, 1.0)
+        if self._hindgut_fill >= 0.88:
+            if self.hgn1_indices.numel() > 0:
+                eng.add_external_conductance(self.hgn1_indices, g_exc_nS=2.0)
+            self._hindgut_fill = 0.12
+
+        # Male pCd/NPF reproductive mating drive & Crz/DSK satiety (Thornquist et al. 2020, 2021)
+        self._mating_drive = _clamp(self._mating_drive + (0.0002 + 0.002 * pcd_sp - 0.001 * self._crz_rate_hz / 40.0) * dt_s, 0.0, 1.0)
 
         # Piezo ENS stretch mechanoreceptor signal (onset > 450 nL)
         crop_stretch = self._compute_crop_stretch()
@@ -1153,11 +1384,26 @@ class VisceraEndocrineCircadianEngine:
                     g_inh_nS=float(p["mn9_satiety_g_inh_nS"]) * satiety_mn9,
                 )
 
+        # Unify visceral endocrine hormone pools bidirectionally with NeuropeptideGPCRMatrix!
+        if peptides is not None and hasattr(peptides, "c_pep"):
+            cp = peptides.c_pep
+            # Blend circulating visceral pools (`[0..1]`) into corresponding extracellular GPCR pools
+            cp[27] = max(float(cp[27].item()), 0.65 * self._insulin_dilp)  # dILP2
+            cp[28] = max(float(cp[28].item()), 0.60 * self._insulin_dilp)  # dILP3
+            cp[29] = max(float(cp[29].item()), 0.55 * self._insulin_dilp)  # dILP5
+            cp[30] = max(float(cp[30].item()), 0.70 * self._akh_hormone)   # AKH
+            cp[1] = max(float(cp[1].item()), 0.55 * self._dnpf_level)      # dNPF
+            cp[0] = max(float(cp[0].item()), 0.50 * self._snpf_level)      # sNPF
+            cp[8] = max(float(cp[8].item()), 0.80 * self._dh44_activity)   # DH44
+            cp[20] = max(float(cp[20].item()), 0.65 * self.protein_hunger) # CNMa
+            cp[23] = max(float(cp[23].item()), 0.70 * self.thirst_drive)   # ITP
+
         # -------------------------------------------------------------------
-        # 3. 24-Hour Molecular (PER/TIM) & Neural (s-LNv/l-LNv/LNd/DN1p) Clock
+        # 3. 24-Hour Temperature-Compensated (Q10 ~ 1.02) PER/TIM & Neural Clock
         # -------------------------------------------------------------------
         period_h = float(p["circadian_period_h"])
-        dt_h = self.dt_h_base * self._circadian_speedup
+        q10_clock = 1.02 ** ((self._body_temp_c - 23.0) / 10.0)
+        dt_h = self.dt_h_base * self._circadian_speedup * q10_clock
         hb_norm = _clamp(self._hbeyelet_rate_hz / 40.0, 0.0, 1.0)
         light_eff = _clamp(light_in + 0.25 * hb_norm, 0.0, 1.0)
 
@@ -1265,15 +1511,15 @@ class VisceraEndocrineCircadianEngine:
         crz_drive = _clamp(self._crz_rate_hz / 30.0, 0.0, 1.0)
         loco_drive = _clamp(self._loco_rate_hz / 25.0, 0.0, 1.0)
 
-        hr_base = float(p["hr_rest_hz"]) - (float(p["hr_sleep_drop_hz"]) if is_sleeping else 0.0)
+        hr_base = (float(p["hr_rest_hz"]) - (float(p["hr_sleep_drop_hz"]) if is_sleeping else 0.0)) * (q10_metab ** 0.55)
         hr_target = _clamp(
             hr_base
             + float(p["hr_oa_gain_hz"]) * oa_drive
             + float(p["hr_crz_gain_hz"]) * crz_drive
             + float(p["hr_loco_gain_hz"]) * loco_drive
             + float(p["hr_circadian_gain_hz"]) * arousal_d,
-            float(p["hr_min_hz"]),
-            float(p["hr_max_hz"]),
+            float(p["hr_min_hz"]) * 0.65,
+            float(p["hr_max_hz"]) * 1.45,
         )
         self._heart_rate_hz = self._q_hr * self._heart_rate_hz + (1.0 - self._q_hr) * hr_target
         self._cardiac_phase_rad = (

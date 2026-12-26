@@ -286,30 +286,56 @@ class FlyNet:
         self,
         *,
         is_sleeping: bool = False,
+        arousal_shock: float = 0.0,
         dishabituate_signal: float = 0.0,
         sugar_input: float = 0.0,
         water_input: float = 0.0,
+        caloric_density: float | None = None,
+        amino_acid_input: float = 0.0,
+        salt_mM_input: float = 0.0,
+        ambient_temp_c: float = 23.0,
+        humidity_rel: float = 0.55,
         light_level: float = 0.5,
         v_fwd: float = 0.0,
         v_lat: float = 0.0,
     ) -> torch.Tensor:
-        """Advance 3D Dendrites + Viscera/Circadian + 32 Peptides + Glia/Sleep + CNS + Plasticity by 1 ms."""
+        """Advance 3D Dendrites + Viscera/Circadian + 32 Peptides + Glia/Sleep/SHY + CNS + Plasticity by 1 ms."""
         if self.dendrites is not None:
             self.dendrites.step_1ms(self.engine, return_metrics=False)
+
+        eff_sleeping = bool(
+            is_sleeping or (self.glia is not None and self.glia.autonomous_sleeping and arousal_shock < 0.35)
+        )
         if self.viscera is not None:
             self.viscera.step_1ms(
                 self.engine,
                 sugar_input=sugar_input,
                 water_input=water_input,
+                caloric_density=caloric_density,
+                amino_acid_input=amino_acid_input,
+                salt_mM_input=salt_mM_input,
+                ambient_temp_c=ambient_temp_c,
+                humidity_rel=humidity_rel,
                 light_level=light_level,
-                is_sleeping=is_sleeping,
+                is_sleeping=eff_sleeping,
+                peptides=self.peptides,
                 return_metrics=False,
                 sync_interval_ms=10,
             )
         if self.peptides is not None:
             self.peptides.step_1ms(self.engine, return_metrics=False)
         if self.glia is not None:
-            self.glia.step_1ms(self.engine, is_sleeping=is_sleeping, return_metrics=False)
+            zt_now = self.viscera.circadian_hour if self.viscera is not None else 2.0
+            e_res = self.viscera.energy_reserve if self.viscera is not None else 0.55
+            self.glia.step_1ms(
+                self.engine,
+                is_sleeping=is_sleeping,
+                arousal_shock=arousal_shock,
+                circadian_hour=zt_now,
+                energy_reserve=e_res,
+                return_metrics=False,
+            )
+            eff_sleeping = bool(is_sleeping or self.glia.autonomous_sleeping)
 
         if self.hh_solver is not None:
             spikes = self.hh_solver.step_1ms_with_substeps(self.engine, mb_plasticity=self.mb)
@@ -324,6 +350,15 @@ class FlyNet:
                 v_lat=v_lat,
                 return_metrics=False,
             )
+
+        # Synaptic Homeostasis Hypothesis (SHY; Bushey, Tononi & Cirelli Science 2011) slow-wave downscaling!
+        if eff_sleeping and self.glia is not None and self.glia.delta_wave_power > 1e-4:
+            dt_s_1 = self.config.dt_ms * 1e-3
+            dp = self.glia.delta_wave_power
+            if self.mb is not None:
+                self.mb.apply_shy_sleep_downscaling(dp, dt_s_1)
+            if self.pan_plasticity is not None:
+                self.pan_plasticity.apply_shy_sleep_downscaling(dp, dt_s_1)
         return spikes
 
     @torch.no_grad()
@@ -403,6 +438,8 @@ class FlyNet:
             sample_rate_hz=self.config.audio_sample_rate_hz,
         )
 
+        tact_max = float(np.max(np.asarray(s.tactile))) if s.tactile is not None else 0.0
+        arousal_shock = float(max(s.heat_nociception, 0.75 * s.bitter, 0.85 * tact_max))
         salience_dishab = float(
             max(s.sugar, s.water, s.bitter, s.amino_acid, s.heat_nociception, 1.0 if s.salt_mM > 200.0 else 0.0)
         )
@@ -463,9 +500,15 @@ class FlyNet:
             light_lvl = float(np.mean(self.ocelli_port.last_lum_lcr)) if s.vision is not None or s.ocelli is not None else 0.35
             spikes = self._step_core_1ms(
                 is_sleeping=False,
+                arousal_shock=arousal_shock,
                 dishabituate_signal=salience_dishab,
                 sugar_input=float(s.sugar),
                 water_input=float(s.water),
+                caloric_density=s.caloric_density,
+                amino_acid_input=float(s.amino_acid),
+                salt_mM_input=float(s.salt_mM),
+                ambient_temp_c=float(s.temperature_c),
+                humidity_rel=float(s.humidity_rel),
                 light_level=light_lvl,
                 v_fwd=self._last_v_fwd,
                 v_lat=self._last_v_lat,
@@ -714,6 +757,8 @@ class FlyNet:
             v_sd = self.viscera.state_dict()
             arrays["visc_meta__num_neurons"] = np.array([int(v_sd["num_neurons"])], dtype=np.int64)
             arrays["visc_t__state_vec"] = v_sd["state_vec"].detach().cpu().numpy()
+            if "cached_neural_batch" in v_sd:
+                arrays["visc_t__cached_neural_batch"] = v_sd["cached_neural_batch"].detach().cpu().numpy()
 
         if self.peptides is not None:
             p_sd = self.peptides.state_dict()
@@ -814,6 +859,8 @@ class FlyNet:
                     "num_neurons": int(z["visc_meta__num_neurons"][0]),
                     "state_vec": torch.from_numpy(z["visc_t__state_vec"]),
                 }
+                if "visc_t__cached_neural_batch" in z.files:
+                    visc_sd["cached_neural_batch"] = torch.from_numpy(z["visc_t__cached_neural_batch"])
                 self.viscera.load_state_dict(visc_sd)
 
             if self.peptides is not None and "pep_meta__num_neurons" in z.files:

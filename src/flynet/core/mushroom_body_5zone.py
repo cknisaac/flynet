@@ -180,11 +180,13 @@ def _fused_mb_5zone_edge_cascade(
 
     w_soft = torch.clamp(edge_w - w_min_soft, min=0.0) / w_max
     w_head = torch.clamp(w_max - edge_w, min=0.0) / w_max
-    orb_free = torch.clamp(1.0 - edge_orb2, min=0.0)
+    orb_free = torch.clamp(1.0 - edge_orb2 / 0.80, min=0.0)
     arm_free = torch.clamp(1.0 - 0.85 * edge_arm, min=0.0)
+    us_active = torch.clamp((c_da_raw - 0.15) * 5.0, 0.0, 1.0)
+    plast_gate = torch.maximum(orb_free, us_active)
 
-    ltd = -k_ltd * pka * w_soft * dt
-    ltp = k_ltp * c_cam_e * gq_exc * w_head * dt
+    ltd = -k_ltd * pka * w_soft * plast_gate * dt
+    ltp = k_ltp * c_cam_e * gq_exc * w_head * plast_gate * dt
     # Yamada, Davidson & Hige (J. Physiol. 2024): NO -> sGC -> cGMP slow presynaptic LTP STRICTLY requires KC activity!
     cgmp_ltp = k_cgmp_ltp * cgmp_e * r_cam_e * w_head * orb_free * dt
     # Labile STM active forgetting via DAMB -> Rac1 (spares ARM-stabilized & Orb2-locked synapses!)
@@ -767,7 +769,7 @@ class MushroomBody5Zone(nn.Module):
         if self._frozen or self.n_edges == 0 or delta_power <= 1e-5:
             return
         k_shy = float(self.params["k_shy_sleep_s"]) * float(delta_power) * float(dt_s)
-        orb_free = (1.0 - self.edge_orb2).clamp_min(0.0)
+        orb_free = (1.0 - self.edge_orb2 / 0.80).clamp_min(0.0)
         self.edge_w.add_((self.w_init - self.edge_w) * (k_shy * orb_free)).clamp_(0.0, self.w_max)
         self._refresh_multipliers_()
         if self._engine is not None:

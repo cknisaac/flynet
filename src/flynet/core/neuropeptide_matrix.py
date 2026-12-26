@@ -58,20 +58,20 @@ class NeuropeptideSpec:
 PEPTIDE_CATALOG_32: Final[tuple[NeuropeptideSpec, ...]] = (
     NeuropeptideSpec(
         peptide_id=0, name="sNPF", receptor="sNPF-R", g_protein="G_i/G_o",
-        default_sign=1, tau_decay_s=3.5, tau_ca_dcv_ms=120.0,
-        ca_thresh_hz=6.5, ca_k_half_hz=12.0, k_release_s=1.40, kd_receptor=0.35,
-        role="ORN presynaptic sensitization, KC facilitation, IPC & sleep gating",
+        default_sign=1, tau_decay_s=3.5, tau_ca_dcv_ms=90.0,
+        ca_thresh_hz=5.5, ca_k_half_hz=10.0, k_release_s=1.40, kd_receptor=0.35,
+        role="ORN presynaptic sensitization (sparing aversive DA2/V), KC facilitation, IPC & sleep gating",
     ),
     NeuropeptideSpec(
         peptide_id=1, name="dNPF", receptor="NPFR", g_protein="G_i",
-        default_sign=-1, tau_decay_s=15.0, tau_ca_dcv_ms=120.0,
-        ca_thresh_hz=6.5, ca_k_half_hz=12.0, k_release_s=1.25, kd_receptor=0.35,
+        default_sign=-1, tau_decay_s=15.0, tau_ca_dcv_ms=135.0,
+        ca_thresh_hz=7.0, ca_k_half_hz=13.0, k_release_s=1.25, kd_receptor=0.35,
         role="Reward/hunger state, inhibits PPL1 aversive brake, promotes male courtship & feeding",
     ),
     NeuropeptideSpec(
         peptide_id=2, name="PDF", receptor="PDFR", g_protein="G_s",
-        default_sign=1, tau_decay_s=12.0, tau_ca_dcv_ms=120.0,
-        ca_thresh_hz=6.5, ca_k_half_hz=12.0, k_release_s=1.30, kd_receptor=0.35,
+        default_sign=1, tau_decay_s=12.0, tau_ca_dcv_ms=150.0,
+        ca_thresh_hz=7.5, ca_k_half_hz=14.0, k_release_s=1.30, kd_receptor=0.35,
         role="cAMP circadian morning arousal on LNd/DN1/ExR and locomotor wakefulness",
     ),
     NeuropeptideSpec(
@@ -136,8 +136,8 @@ PEPTIDE_CATALOG_32: Final[tuple[NeuropeptideSpec, ...]] = (
     ),
     NeuropeptideSpec(
         peptide_id=13, name="Proctolin", receptor="Proc-R", g_protein="G_q",
-        default_sign=1, tau_decay_s=4.0, tau_ca_dcv_ms=120.0,
-        ca_thresh_hz=6.5, ca_k_half_hz=12.0, k_release_s=1.40, kd_receptor=0.35,
+        default_sign=1, tau_decay_s=4.0, tau_ca_dcv_ms=85.0,
+        ca_thresh_hz=5.0, ca_k_half_hz=9.5, k_release_s=1.40, kd_receptor=0.35,
         role="Slow leg Motor Neuron cotransmitter boosting tonic posture & slow MN gain",
     ),
     NeuropeptideSpec(
@@ -214,32 +214,32 @@ PEPTIDE_CATALOG_32: Final[tuple[NeuropeptideSpec, ...]] = (
     ),
     NeuropeptideSpec(
         peptide_id=26, name="amn", receptor="PACAP-R/rut", g_protein="G_s",
-        default_sign=1, tau_decay_s=6.0, tau_ca_dcv_ms=120.0,
-        ca_thresh_hz=6.5, ca_k_half_hz=12.0, k_release_s=1.40, kd_receptor=0.35,
+        default_sign=1, tau_decay_s=6.0, tau_ca_dcv_ms=95.0,
+        ca_thresh_hz=4.5, ca_k_half_hz=9.0, k_release_s=1.40, kd_receptor=0.35,
         role="amnesiac PACAP-like DPM G_s cAMP Mushroom Body memory consolidation",
     ),
     NeuropeptideSpec(
         peptide_id=27, name="dILP2", receptor="InR", g_protein="RTK_InR",
-        default_sign=-1, tau_decay_s=50.0, tau_ca_dcv_ms=120.0,
-        ca_thresh_hz=6.5, ca_k_half_hz=12.0, k_release_s=1.10, kd_receptor=0.35,
+        default_sign=-1, tau_decay_s=50.0, tau_ca_dcv_ms=190.0,
+        ca_thresh_hz=9.0, ca_k_half_hz=16.0, k_release_s=1.10, kd_receptor=0.35,
         role="Insulin-like peptide 2 satiety gating on ORNs, SEZ & DANs",
     ),
     NeuropeptideSpec(
         peptide_id=28, name="dILP3", receptor="InR", g_protein="RTK_InR",
-        default_sign=-1, tau_decay_s=45.0, tau_ca_dcv_ms=120.0,
-        ca_thresh_hz=6.5, ca_k_half_hz=12.0, k_release_s=1.10, kd_receptor=0.35,
+        default_sign=-1, tau_decay_s=45.0, tau_ca_dcv_ms=190.0,
+        ca_thresh_hz=9.0, ca_k_half_hz=16.0, k_release_s=1.10, kd_receptor=0.35,
         role="Insulin-like peptide 3 glycemic/osmosensory satiety gating on ORNs, SEZ & DANs",
     ),
     NeuropeptideSpec(
         peptide_id=29, name="dILP5", receptor="InR", g_protein="RTK_InR",
-        default_sign=-1, tau_decay_s=60.0, tau_ca_dcv_ms=120.0,
-        ca_thresh_hz=6.5, ca_k_half_hz=12.0, k_release_s=1.10, kd_receptor=0.35,
+        default_sign=-1, tau_decay_s=60.0, tau_ca_dcv_ms=200.0,
+        ca_thresh_hz=9.5, ca_k_half_hz=17.0, k_release_s=1.10, kd_receptor=0.35,
         role="Insulin-like peptide 5 chronic nutritional satiety gating on ORNs, SEZ & DANs",
     ),
     NeuropeptideSpec(
         peptide_id=30, name="AKH", receptor="AkhR", g_protein="G_q",
-        default_sign=1, tau_decay_s=40.0, tau_ca_dcv_ms=120.0,
-        ca_thresh_hz=6.5, ca_k_half_hz=12.0, k_release_s=1.15, kd_receptor=0.35,
+        default_sign=1, tau_decay_s=40.0, tau_ca_dcv_ms=180.0,
+        ca_thresh_hz=8.5, ca_k_half_hz=15.5, k_release_s=1.15, kd_receptor=0.35,
         role="Adipokinetic hormone starvation hyperactivity & foraging locomotion boost",
     ),
     NeuropeptideSpec(
@@ -647,6 +647,10 @@ class NeuropeptideGPCRMatrix:
         idx_mn_inter = np.where((mn_leg >= 0) & (mn_tier == 1))[0].astype(np.int64)
 
         idx_pc1 = np.array([i for i, ct in enumerate(cts) if _PC1_RE.match(ct)], dtype=np.int64)
+        idx_lc10 = np.array([i for i, ct in enumerate(cts) if ct.startswith("LC10")], dtype=np.int64)
+        idx_orn_snpf = np.array([i for i in idx_orn if cts[int(i)] not in ("ORN_DA2", "ORN_V")], dtype=np.int64)
+        self._pc1_idx_t = torch.from_numpy(idx_pc1).to(device=self.device, dtype=torch.long)
+        self._lc10_idx_t = torch.from_numpy(idx_lc10).to(device=self.device, dtype=torch.long)
         idx_dfb = np.array([i for i, ct in enumerate(cts) if _DFB_RE.match(ct)], dtype=np.int64)
         idx_clock = np.array([i for i, ct in enumerate(cts) if _CLOCK_LND_DN1_RE.match(ct)], dtype=np.int64)
         idx_alpn = np.array([i for i, ct in enumerate(cts) if _ALPN_RE.match(ct)], dtype=np.int64)
@@ -677,40 +681,41 @@ class NeuropeptideGPCRMatrix:
         # IPC targets (IPC on fast_75k+, SEZ/ENS neurosecretory proxy on lite_6k)
         idx_ipc_or_sez = idx_ipc if len(idx_ipc) > 0 else (idx_ens if len(idx_ens) > 0 else idx_sez)
 
-        # Homologous fallback sources per peptide when primary endocrine types are absent (e.g. lite_6k)
+        # Homologous neuroendocrine fallback sources when primary types are absent
+        endo_all = np.unique(np.concatenate([idx_cb_endo, idx_vnc_endo, idx_ens]))
         fallback_sources: dict[str, np.ndarray] = {
             "sNPF": _slice_Deterministic(idx_kc, 0.0, 0.15, 64),
             "dNPF": _slice_Deterministic(idx_pam, 0.0, 0.12, 24),
-            "PDF": np.unique(np.concatenate([idx_exr, _slice_Deterministic(idx_vpn, 0.0, 0.04, 16)])),
-            "AstA": np.unique(np.concatenate([idx_dn_halt, _slice_Deterministic(idx_sez, 0.0, 0.15, 16)])),
-            "AstC": _slice_Deterministic(idx_noci, 0.0, 0.30, 16),
-            "MIP": _slice_Deterministic(idx_pfl, 0.0, 0.35, 16),
-            "SIFa": _slice_Deterministic(idx_pfl, 0.35, 0.70, 16),
+            "PDF": idx_clock if len(idx_clock) > 0 else idx_exr,
+            "AstA": np.unique(np.concatenate([idx_dn_halt, _slice_Deterministic(endo_all, 0.0, 0.15, 16)])),
+            "AstC": idx_clock if len(idx_clock) > 0 else _slice_Deterministic(endo_all, 0.15, 0.30, 16),
+            "MIP": _slice_Deterministic(endo_all, 0.0, 0.25, 16),
+            "SIFa": _slice_Deterministic(endo_all, 0.25, 0.50, 16),
             "Tk": _slice_Deterministic(idx_pc1 if len(idx_pc1) > 0 else idx_frudsx, 0.0, 0.25, 24),
-            "DH44": np.unique(np.concatenate([idx_ens, _slice_Deterministic(idx_pen, 0.0, 0.35, 16)])),
-            "DH31": _slice_Deterministic(idx_vp, 0.0, 0.25, 16),
-            "Crz": _slice_Deterministic(idx_pc1 if len(idx_pc1) > 0 else idx_frudsx, 0.25, 0.45, 20),
-            "Lk": np.unique(np.concatenate([idx_ens, _slice_Deterministic(idx_sez, 0.15, 0.30, 12)])),
-            "Ms": _slice_Deterministic(idx_ens, 0.0, 0.50, 16),
+            "DH44": idx_cb_endo if len(idx_cb_endo) > 0 else idx_ens,
+            "DH31": idx_clock if len(idx_clock) > 0 else _slice_Deterministic(idx_vp, 0.0, 0.25, 16),
+            "Crz": idx_cb_endo if len(idx_cb_endo) > 0 else _slice_Deterministic(idx_pc1, 0.25, 0.45, 20),
+            "Lk": idx_cb_endo if len(idx_cb_endo) > 0 else idx_ens,
+            "Ms": idx_ens if len(idx_ens) > 0 else _slice_Deterministic(endo_all, 0.50, 0.70, 16),
             "Proctolin": np.unique(np.concatenate([idx_delta7, _slice_Deterministic(idx_mn_slow, 0.0, 0.25, 32)])),
             "CCAP": _slice_Deterministic(idx_dn_wing, 0.0, 0.50, 16),
-            "CAPA": _slice_Deterministic(idx_grn_water, 0.0, 0.25, 16),
-            "FMRFa": np.unique(np.concatenate([idx_dn_esc, _slice_Deterministic(idx_pen, 0.35, 0.70, 12)])),
-            "DSK": _slice_Deterministic(idx_grn_bitter, 0.0, 0.40, 16),
-            "CCHa1": _slice_Deterministic(idx_orn, 0.0, 0.10, 20),
-            "CCHa2": np.unique(np.concatenate([idx_ens, _slice_Deterministic(idx_grn_sweet, 0.0, 0.25, 12)])),
-            "CNMa": _slice_Deterministic(idx_grn_sweet, 0.25, 0.55, 16),
+            "CAPA": idx_vnc_endo if len(idx_vnc_endo) > 0 else _slice_Deterministic(endo_all, 0.70, 0.85, 16),
+            "FMRFa": np.unique(np.concatenate([idx_dn_esc, idx_vnc_endo])),
+            "DSK": _slice_Deterministic(endo_all, 0.30, 0.50, 16),
+            "CCHa1": idx_clock if len(idx_clock) > 0 else _slice_Deterministic(endo_all, 0.10, 0.25, 16),
+            "CCHa2": idx_ens if len(idx_ens) > 0 else _slice_Deterministic(endo_all, 0.50, 0.65, 16),
+            "CNMa": idx_clock if len(idx_clock) > 0 else _slice_Deterministic(endo_all, 0.65, 0.80, 16),
             "NTL": _slice_Deterministic(idx_pc1 if len(idx_pc1) > 0 else idx_frudsx, 0.45, 0.70, 20),
             "Orcokinin": _slice_Deterministic(idx_dn_fwd, 0.0, 1.0, 16),
-            "ITP": _slice_Deterministic(idx_grn_water, 0.25, 0.55, 16),
+            "ITP": idx_clock if len(idx_clock) > 0 else _slice_Deterministic(endo_all, 0.80, 1.0, 16),
             "Burs": np.unique(np.concatenate([idx_vnc_eff, _slice_Deterministic(idx_mn_inter, 0.0, 0.25, 16)])),
             "ETH": np.unique(np.concatenate([idx_vnc_endo, idx_dn_groom])),
             "amn": idx_dpm if len(idx_dpm) > 0 else _slice_Deterministic(idx_kc, 0.50, 0.60, 16),
-            "dILP2": _slice_Deterministic(idx_sez, 0.30, 0.50, 16),
-            "dILP3": _slice_Deterministic(idx_sez, 0.50, 0.70, 16),
-            "dILP5": _slice_Deterministic(idx_sez, 0.70, 0.90, 16),
+            "dILP2": idx_cb_endo if len(idx_cb_endo) > 0 else _slice_Deterministic(idx_sez, 0.30, 0.50, 16),
+            "dILP3": idx_cb_endo if len(idx_cb_endo) > 0 else _slice_Deterministic(idx_sez, 0.50, 0.70, 16),
+            "dILP5": idx_cb_endo if len(idx_cb_endo) > 0 else _slice_Deterministic(idx_sez, 0.70, 0.90, 16),
             "AKH": np.unique(np.concatenate([idx_ens, _slice_Deterministic(idx_cb_endo, 0.0, 0.30, 16)])),
-            "CAP2b_PK": np.unique(np.concatenate([_slice_Deterministic(idx_sez, 0.0, 0.20, 16), _slice_Deterministic(idx_grn_bitter, 0.40, 0.80, 12)])),
+            "CAP2b_PK": _slice_Deterministic(idx_cb_endo if len(idx_cb_endo) > 0 else idx_sez, 0.0, 0.35, 16),
         }
 
         max_src = int(self.params["max_src_per_peptide"])
@@ -756,7 +761,7 @@ class NeuropeptideGPCRMatrix:
 
         target_recipes: dict[str, list[tuple[np.ndarray, float]]] = {
             "sNPF": [
-                (idx_orn, +0.90),          # Presynaptic ORN hunger sensitization
+                (idx_orn_snpf, +0.90),     # Presynaptic ORN hunger sensitization (sparing aversive DA2/V!)
                 (idx_kc, +0.45),           # MB KC neuromodulatory tone
                 (idx_ipc_or_sez, -0.60),   # IPC / sleep-circuit G_i gating
             ],
@@ -971,29 +976,39 @@ class NeuropeptideGPCRMatrix:
         edge_u: list[int] = []
         edge_p: list[int] = []
         edge_w: list[float] = []
+        edge_th: list[float] = []
+        edge_kh2: list[float] = []
+        src_tau_acc = np.zeros(self.num_source_neurons, dtype=np.float64)
+        src_tau_cnt = np.zeros(self.num_source_neurons, dtype=np.float64)
         for spec in self.catalog:
             arr = self.src_indices[spec.name]
             inv_k = 1.0 / float(max(1, len(arr)))
             for g in arr:
-                edge_u.append(src_global_to_local[int(g)])
+                u_loc = src_global_to_local[int(g)]
+                edge_u.append(u_loc)
                 edge_p.append(spec.peptide_id)
                 edge_w.append(inv_k)
+                edge_th.append(float(spec.ca_thresh_hz))
+                edge_kh2.append(float(spec.ca_k_half_hz) ** 2)
+                src_tau_acc[u_loc] += float(spec.tau_ca_dcv_ms)
+                src_tau_cnt[u_loc] += 1.0
 
         self._edge_src_u = torch.tensor(edge_u, dtype=torch.long, device=dev)
         self._edge_src_p = torch.tensor(edge_p, dtype=torch.long, device=dev)
         self._edge_src_w = torch.tensor(edge_w, dtype=torch.float32, device=dev)
+        self._edge_ca_thresh = torch.tensor(edge_th, dtype=torch.float32, device=dev)
+        self._edge_ca_kh2 = torch.tensor(edge_kh2, dtype=torch.float32, device=dev)
 
-        # 2. Per-peptide kinetic parameter tensors (32,)
+        # 2. Per-source & per-peptide DCV kinetic parameter tensors (eliminating hardcoded `catalog[0]` bug!)
         dt_ms = self.dt_ms
         dt_upd_s = (self.dt_ms * float(self.update_interval_ms)) / 1000.0
 
-        tau_ca_ms = float(self.catalog[0].tau_ca_dcv_ms)
-        self._q_ca = math.exp(-dt_ms / tau_ca_ms)
-        self._alpha_ca_spike = (1.0 - self._q_ca) * (1000.0 / dt_ms)
-        self._alpha_ca_graded = (1.0 - self._q_ca) * float(self.params["graded_rate_scale_hz"])
-
-        self._ca_thresh_hz = float(self.catalog[0].ca_thresh_hz)
-        self._ca_k_half_sq = float(self.catalog[0].ca_k_half_hz) ** 2
+        src_tau_ms_np = np.where(src_tau_cnt > 0, src_tau_acc / np.maximum(src_tau_cnt, 1.0), 120.0).astype(np.float32)
+        q_ca_src = torch.exp(-dt_ms / torch.from_numpy(src_tau_ms_np).to(device=dev).clamp_min(5.0))
+        self._q_ca_src = q_ca_src
+        self._alpha_ca_src_spike = (1.0 - q_ca_src[: self._n_src_spike]) * (1000.0 / dt_ms)
+        self._alpha_ca_src_graded = (1.0 - q_ca_src[self._n_src_spike :]) * float(self.params["graded_rate_scale_hz"])
+        self._q_p1_arousal = math.exp(-self.dt_ms / 45_000.0)  # 45 s persistent P1/pC1 courtship arousal state (Hindmarsh Sten 2021)
 
         tau_decay_s = torch.tensor([s.tau_decay_s for s in self.catalog], dtype=torch.float32, device=dev)
         self._q_pep_upd = torch.exp(-dt_upd_s / torch.clamp(tau_decay_s, min=0.1))
@@ -1087,6 +1102,7 @@ class NeuropeptideGPCRMatrix:
         self.r_occ = torch.zeros(NUM_NEUROPEPTIDES, dtype=torch.float32, device=dev)
         self.ca_src_hz = torch.zeros(m_src, dtype=torch.float32, device=dev)
         self.pep_release_rate = torch.zeros(NUM_NEUROPEPTIDES, dtype=torch.float32, device=dev)
+        self.p1_courtship_state = torch.zeros(1, dtype=torch.float32, device=dev)
 
         # Scratch & compact target GPCR buffers
         self._src_hill_buf = torch.zeros(m_src, dtype=torch.float32, device=dev)
@@ -1359,6 +1375,7 @@ class NeuropeptideGPCRMatrix:
         self.r_occ.zero_()
         self.ca_src_hz.zero_()
         self.pep_release_rate.zero_()
+        self.p1_courtship_state.zero_()
         self._cached_dg_exc.zero_()
         self._cached_dg_inh.zero_()
         self._cached_g_girk.zero_()
@@ -1392,32 +1409,41 @@ class NeuropeptideGPCRMatrix:
         """
         eng = self.engine if engine is None else engine
 
-        # 1. Presynaptic DCV Ca2+ firing-rate integration on compact [spiking | graded] sources
-        self.ca_src_hz.mul_(self._q_ca)
+        # 1. Presynaptic per-peptide DCV Ca2+ firing-rate integration on compact [spiking | graded] sources
+        self.ca_src_hz.mul_(self._q_ca_src)
         n_sp = self._n_src_spike
         if n_sp > 0:
-            self.ca_src_hz[:n_sp].add_(
+            self.ca_src_hz[:n_sp].addcmul_(
                 eng.last_spikes.index_select(0, self._src_spike_idx),
-                alpha=self._alpha_ca_spike,
+                self._alpha_ca_src_spike,
             )
         if self._n_src_graded > 0:
-            self.ca_src_hz[n_sp:].add_(
+            self.ca_src_hz[n_sp:].addcmul_(
                 eng.graded_release.index_select(0, self._src_graded_idx),
-                alpha=self._alpha_ca_graded,
+                self._alpha_ca_src_graded,
             )
+
+        # Persistent 45 s P1/pC1 internal courtship arousal state gating LC10 visual pursuit (Hindmarsh Sten 2021)
+        self.p1_courtship_state.mul_(self._q_p1_arousal)
+        if self._pc1_idx_t.numel() > 0:
+            pc1_sp = eng.last_spikes.index_select(0, self._pc1_idx_t).mean()
+            dsk_occ = self.r_occ[PEPTIDE_NAME_TO_ID["DSK"]]
+            self.p1_courtship_state.add_(0.045 * pc1_sp).sub_(0.0004 * dsk_occ).clamp_(0.0, 1.0)
+        if self._lc10_idx_t.numel() > 0:
+            eng.add_external_conductance(self._lc10_idx_t, g_exc_nS=0.38 * self.p1_courtship_state)
 
         self._step_counter += 1
         self._sim_time_ms += self.dt_ms
 
-        # 2. Periodic O(32 + M_tgt) DCV cooperativity release, peptidase decay & GPCR projection
+        # 2. Periodic O(32 + M_tgt) per-peptide DCV cooperativity release, peptidase decay & GPCR projection
         if (self._step_counter % self.update_interval_ms) == 0:
-            # Hill (n = 2) thresholded burst-frequency cooperativity
-            excess = (self.ca_src_hz - self._ca_thresh_hz).clamp_min_(0.0)
-            excess_sq = excess * excess
-            self._src_hill_buf.copy_(excess_sq / (self._ca_k_half_sq + excess_sq))
+            ca_e = self.ca_src_hz.index_select(0, self._edge_src_u)
+            excess_e = (ca_e - self._edge_ca_thresh).clamp_min_(0.0)
+            ex_sq = excess_e * excess_e
+            edge_hill = ex_sq / (self._edge_ca_kh2 + ex_sq)
 
             self.pep_release_rate.zero_()
-            edge_contrib = self._src_hill_buf.index_select(0, self._edge_src_u) * self._edge_src_w
+            edge_contrib = edge_hill * self._edge_src_w
             self.pep_release_rate.scatter_add_(0, self._edge_src_p, edge_contrib)
 
             c_max = float(self.params["c_max"])
@@ -1461,6 +1487,7 @@ class NeuropeptideGPCRMatrix:
             "r_occ": self.r_occ.detach().cpu().clone(),
             "ca_src_hz": self.ca_src_hz.detach().cpu().clone(),
             "pep_release_rate": self.pep_release_rate.detach().cpu().clone(),
+            "p1_courtship_state": self.p1_courtship_state.detach().cpu().clone(),
             "cached_i_girk_tgt": self._cached_i_girk_tgt.detach().cpu().clone(),
         }
 
@@ -1482,6 +1509,10 @@ class NeuropeptideGPCRMatrix:
         self.r_occ.copy_(state["r_occ"].to(device=dev, dtype=torch.float32))
         self.ca_src_hz.copy_(state["ca_src_hz"].to(device=dev, dtype=torch.float32))
         self.pep_release_rate.copy_(state["pep_release_rate"].to(device=dev, dtype=torch.float32))
+        if "p1_courtship_state" in state:
+            self.p1_courtship_state.copy_(state["p1_courtship_state"].to(device=dev, dtype=torch.float32))
+        else:
+            self.p1_courtship_state.zero_()
         self._step_counter = int(state["step_counter"])
         self._sim_time_ms = float(state["sim_time_ms"])
         saved_girk = (
