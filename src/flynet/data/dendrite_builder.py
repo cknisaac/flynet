@@ -1,40 +1,47 @@
 """Janelia MaleCNS v1.0 3D SWC Hub Skeleton & Whole-CNS ROI Multi-Branch Dendrite Compiler.
 
-Downloads and compiles real 3D biophysical multi-branch dendritic geometry across
-all 164,587 traced neurons of the Janelia MaleCNS v1.0 connectome:
+Downloads and compiles real 3D biophysical hierarchical 2-level (`B = 8`) multi-branch
+dendritic geometry across all 164,587 traced neurons of the Janelia MaleCNS v1.0 connectome:
 
   A. Whole-CNS body synaptic/arbor statistics (`body-stats-male-cns-v1.0-minconf-0.5.feather`)
      combined with all 25.56M directed EM synaptic edges (`connectome-weights`) to
-     parameterize `B = 4` anatomical pathway dendritic arbors for every neuron.
+     parameterize neuropil-stratified 2-level (`4P + 4D` default; optional `2P + 6D`)
+     dendritic arbors for all non-SWC neurons.
   B. Real 3D `.swc` micron-scale skeletons from Janelia DVID public GCS exports for
-     the ~2,900+ major CNS integrator hubs:
+     all 2,998 major CNS integrator hubs on disk (union of hub selection + `swc_hubs/*.swc`):
        - All 1,314 Descending Neurons (`superclass == "descending_neuron"`)
        - All 97 Mushroom Body Output Neurons (`MBON*`)
        - All 387 6-leg Motor Neurons (`mn_leg_id >= 0`) + `MN9` + `TTMn`
        - Central Complex & steering hubs (`EPG`, `Delta7`, `PEN`, `PFL1/2/3`,
          `ER*`, `ExR*`, top 250 `LAL*`, `pC1*`, `pIP10`, `aPN1`)
        - Representative ~300 `VPN` & `T4/T5` visual motion neurons
-  C. Strahler-order subtree decomposition & Rall equivalent cylindrical cable reduction
-     (`R_i = 150 Ohm*cm`, `C_m = 1.0 uF/cm^2`, `8 nm -> um` exact voxel scaling)
-     producing compact compressed `.npz` caches for all 3 FlyNet presets:
+  C. Strahler-order subtree decomposition, MaleCNS 32-voxel twig quantization correction
+     (`0.256 -> 0.16 um`), passive soma-bulb downweighting without clipping thick `DNp01`
+     trunks, and un-overdivided 2-level Rall cylindrical cable reduction
+     (`R_i = 150 Ohm*cm`, `R_m = 20 kOhm*cm^2`, `C_m = 1.0 uF/cm^2`, `8 nm -> um`)
+     producing compact compressed Schema v2 `.npz` caches for all 3 FlyNet presets:
        - `data/malecns_v1/flynet_3d_dendrites_lite_6k.npz`
        - `data/malecns_v1/flynet_3d_dendrites_fast_75k.npz`
        - `data/malecns_v1/flynet_3d_dendrites_full_malecns.npz`
 
-Canonical `B = 4` Segregated Pathway Branch Mapping (`pre_branch_id` in `0..3`):
-  - Branch 0: Visual (`OL / AOTU / SLP / LO / ME / LA / VPN / T4-T5 / OCG`)
-  - Branch 1: Memory, Olfactory & Compass (`MB / AL / LH / CX / KC / MBON / ORN / ALPN`)
-  - Branch 2: Auditory, Mechanosensory, Gustatory & SEZ (`AMMC / WED / SEZ / JO / GRN / LAL`)
-  - Branch 3: Ascending, Proprioceptive & VNC (`VNC / AN / Leg SN / VNC IN / DN`)
+Canonical `B = 8` Hierarchical `4P + 4D` Tree (`branch_parent_id = [-1,-1,-1,-1, 0,1,2,3]`):
+  - Level 1 Proximal Shafts (`b = 0..3`, attached to primary neurite trunk `V_d`):
+      0 = Visual_Prox, 1 = MB_AL_CX_Prox, 2 = Aud_SEZ_LAL_Prox, 3 = VNC_AN_Prox
+  - Level 2 Distal Tufts (`b = 4..7`, child `p + 4` attached to proximal parent `p`):
+      4 = Visual_Dist, 5 = MB_AL_CX_Dist, 6 = Aud_SEZ_LAL_Dist, 7 = VNC_AN_Dist
+  - Presynaptic canonical pathway assignment (`pre_branch_id` / `pre_to_branch_id` in `0..3`):
+      0 = Visual, 1 = MB/AL/CX, 2 = Aud/SEZ/LAL, 3 = VNC/AN
 
 CLI usage:
     python -m flynet.data.dendrite_builder --all
     python -m flynet.data.dendrite_builder --download-stats --download-swc --build
+    python -m flynet.data.dendrite_builder --build --topology 4p4d
 """
 from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import heapq
 import json
 import math
 import time
@@ -68,15 +75,45 @@ SWC_URL_TEMPLATE: Final[str] = (
     "api/node/:v1.0/segmentation_skeletons/key/{body_id}_swc"
 )
 
-DENDRITE_CACHE_SCHEMA_VERSION: Final[int] = 1
-NUM_BRANCHES: Final[int] = 4
+DENDRITE_CACHE_SCHEMA_VERSION: Final[int] = 2
+NUM_PATHWAYS: Final[int] = 4
+NUM_BRANCHES: Final[int] = 8
+DEFAULT_TOPOLOGY: Final[str] = "4p4d"
+VALID_TOPOLOGIES: Final[tuple[str, ...]] = ("4p4d", "2p6d")
 
-BRANCH_NAMES: Final[tuple[str, ...]] = (
+BRANCH_PARENT_ID_4P4D: Final[tuple[int, ...]] = (-1, -1, -1, -1, 0, 1, 2, 3)
+BRANCH_PARENT_ID_2P6D: Final[tuple[int, ...]] = (-1, -1, 0, 0, 0, 1, 1, 1)
+
+PATHWAY_NAMES: Final[tuple[str, ...]] = (
     "Visual_OL_AOTU_SLP",          # 0
     "Memory_Olfactory_MB_AL_LH",   # 1
     "Auditory_Mech_AMMC_WED_SEZ",  # 2
     "Ascending_Proprio_VNC_AN",    # 3
 )
+
+BRANCH_NAMES_4P4D: Final[tuple[str, ...]] = (
+    "Visual_Prox",       # 0 (P0 -> Trunk)
+    "MB_AL_CX_Prox",     # 1 (P1 -> Trunk)
+    "Aud_SEZ_LAL_Prox",  # 2 (P2 -> Trunk)
+    "VNC_AN_Prox",       # 3 (P3 -> Trunk)
+    "Visual_Dist",       # 4 (D0 -> P0)
+    "MB_AL_CX_Dist",     # 5 (D1 -> P1)
+    "Aud_SEZ_LAL_Dist",  # 6 (D2 -> P2)
+    "VNC_AN_Dist",       # 7 (D3 -> P3)
+)
+
+BRANCH_NAMES_2P6D: Final[tuple[str, ...]] = (
+    "Sensory_MB_Prox",     # 0 (P0 -> Trunk)
+    "Motor_VNC_SEZ_Prox",  # 1 (P1 -> Trunk)
+    "Visual_Dist_A",       # 2 (D0 -> P0)
+    "MB_AL_CX_Dist_B",     # 3 (D1 -> P0)
+    "Sensory_Dist_C",      # 4 (D2 -> P0)
+    "Aud_SEZ_LAL_Dist_A",  # 5 (D3 -> P1)
+    "VNC_AN_Dist_B",       # 6 (D4 -> P1)
+    "Motor_Dist_C",        # 7 (D5 -> P1)
+)
+
+BRANCH_NAMES: Final[tuple[str, ...]] = BRANCH_NAMES_4P4D
 
 # MaleCNS v1.0 isotropic 8 nm voxels -> micrometers (um)
 VOXEL_TO_UM: Final[float] = 0.008
@@ -85,16 +122,135 @@ VOXEL_TO_UM: Final[float] = 0.008
 R_I_OHM_CM: Final[float] = 150.0
 R_I_GOHM_UM: Final[float] = R_I_OHM_CM * 1e-5  # 150 * 1e4 Ohm*um * 1e-9 GOhm/Ohm = 1.5e-3 GOhm*um
 
+# Specific membrane resistivity R_m = 20 kOhm*cm^2 = 2.0e3 GOhm*um^2
+R_M_KOHM_CM2: Final[float] = 20.0
+R_M_GOHM_UM2: Final[float] = R_M_KOHM_CM2 * 1e2
+
 # Specific membrane capacitance C_m = 1.0 uF/cm^2 = 0.01 pF/um^2
 C_M_UF_PER_CM2: Final[float] = 1.0
 C_M_PF_PER_UM2: Final[float] = C_M_UF_PER_CM2 * 0.01
 
+# MaleCNS 32-voxel quantization artifact correction (32 * 0.008 = 0.256 um -> 0.16 um true twig radius)
+MALECNS_QUANT_RADIUS_UM: Final[float] = 0.256
+MALECNS_QUANT_TOL_UM: Final[float] = 0.015
+TERMINAL_TWIG_RADIUS_UM: Final[float] = 0.16
+SOMA_BULB_RADIUS_UM: Final[float] = 1.85
+
+# Radial proximal (0..35%) vs distal (35..100%) capacitance partition & impedance tapering
+PROXIMAL_AREA_FRAC: Final[float] = 0.35
+DISTAL_AREA_FRAC: Final[float] = 0.65
+DIST_PARALLEL_DIVISOR: Final[float] = 1.25
+DIST_FALLBACK_TAPER_RATIO: Final[float] = 0.42
+
 # Physical bounds for parsed cylindrical SWC segments & reduced branch parameters
 MIN_RADIUS_UM: Final[float] = 0.08
 MAX_RADIUS_UM: Final[float] = 10.0
-MIN_BRANCH_CAP_FRAC: Final[float] = 0.06
+MIN_BRANCH_CAP_FRAC: Final[float] = 0.025
+MIN_BRANCH_CAP_FRAC_4B: Final[float] = 0.06
+MIN_G_AX_PROX_NS: Final[float] = 0.25
+MAX_G_AX_PROX_NS: Final[float] = 12.0
+MIN_G_AX_DIST_NS: Final[float] = 0.12
+MAX_G_AX_DIST_NS: Final[float] = 5.5
 MIN_G_AX_NS: Final[float] = 0.12
 MAX_G_AX_NS: Final[float] = 12.0
+
+
+def branch_parent_id_for_topology(topology: str = DEFAULT_TOPOLOGY) -> np.ndarray:
+    """Return `int8 (8,)` parent-index map (`-1` attaches to primary trunk `V_d`)."""
+    topo = str(topology).lower()
+    if topo == "4p4d":
+        return np.asarray(BRANCH_PARENT_ID_4P4D, dtype=np.int8)
+    if topo == "2p6d":
+        return np.asarray(BRANCH_PARENT_ID_2P6D, dtype=np.int8)
+    raise ValueError(f"Unsupported dendrite topology '{topology}'; expected one of {VALID_TOPOLOGIES}")
+
+
+def branch_names_for_topology(topology: str = DEFAULT_TOPOLOGY) -> tuple[str, ...]:
+    """Return canonical compartment names for `topology` (`4p4d` or `2p6d`)."""
+    topo = str(topology).lower()
+    if topo == "4p4d":
+        return BRANCH_NAMES_4P4D
+    if topo == "2p6d":
+        return BRANCH_NAMES_2P6D
+    raise ValueError(f"Unsupported dendrite topology '{topology}'; expected one of {VALID_TOPOLOGIES}")
+
+
+def _normalize_cap_frac_with_floor(
+    arr: np.ndarray,
+    min_frac: float = MIN_BRANCH_CAP_FRAC,
+) -> np.ndarray:
+    """Normalize positive branch capacitance weights along the last axis so every entry
+    satisfies `f >= min_frac` and every row sums exactly to `1.0` (waterfilling projection).
+    """
+    x = np.asarray(arr, dtype=np.float64)
+    was_1d = x.ndim == 1
+    if was_1d:
+        x = x[None, :]
+    n_rows, n_cols = x.shape
+    eff_floor = min(float(min_frac), 0.99 / max(1, n_cols))
+
+    # Replace any non-finite or negative entries with uniform mass
+    x = np.where(np.isfinite(x) & (x > 0.0), x, 0.0)
+    row_sums = np.sum(x, axis=1, keepdims=True)
+    zero_rows = row_sums[:, 0] <= 1e-12
+    if np.any(zero_rows):
+        x[zero_rows] = 1.0
+        row_sums = np.sum(x, axis=1, keepdims=True)
+    f = x / row_sums
+
+    # Exact simplex projection with lower bound `eff_floor`: converges in <= n_cols steps
+    pinned = np.zeros_like(f, dtype=bool)
+    for _ in range(n_cols):
+        below = (~pinned) & (f < eff_floor)
+        if not np.any(below):
+            break
+        pinned |= below
+        f[pinned] = eff_floor
+        n_pin = np.sum(pinned, axis=1, keepdims=True)
+        rem_mass = np.maximum(1.0 - n_pin * eff_floor, 0.0)
+        free_sum = np.sum(np.where(pinned, 0.0, f), axis=1, keepdims=True)
+        free_ok = (~pinned) & (free_sum > 1e-12)
+        f = np.where(free_ok, f * (rem_mass / np.where(free_sum > 1e-12, free_sum, 1.0)), f)
+
+    # Final exact row renormalization
+    f = np.maximum(f, eff_floor)
+    f = f / np.sum(f, axis=1, keepdims=True)
+    return f[0] if was_1d else f
+
+
+def discover_available_swc_paths(
+    swc_dir: Path,
+    full_body_ids: np.ndarray,
+    hub_bids: np.ndarray | None = None,
+) -> list[tuple[int, Path]]:
+    """Return sorted `(body_id, path)` pairs for EVERY valid `.swc` skeleton on disk.
+
+    Fixes the v1.2 dropped-21-SWC bug by globbing ALL `swc_dir.glob("*.swc")`, unioning
+    their integer stems with `hub_bids`, and intersecting with `full_body_ids` so all
+    `2,998 / 2,998` real skeletons are parsed and cached.
+    """
+    valid_bids = set(int(b) for b in full_body_ids)
+    discovered: dict[int, Path] = {}
+
+    if swc_dir.exists():
+        for p in swc_dir.glob("*.swc"):
+            try:
+                bid = int(p.stem)
+            except ValueError:
+                continue
+            if bid in valid_bids and p.is_file() and p.stat().st_size > 32:
+                discovered[bid] = p
+
+    if hub_bids is not None:
+        for raw_bid in hub_bids:
+            bid = int(raw_bid)
+            if bid in discovered or bid not in valid_bids:
+                continue
+            p = swc_dir / f"{bid}.swc"
+            if p.is_file() and p.stat().st_size > 32:
+                discovered[bid] = p
+
+    return [(bid, discovered[bid]) for bid in sorted(discovered)]
 
 
 def dendrite_cache_path(preset: PresetName, data_dir: Path | str | None = None) -> Path:
@@ -449,65 +605,44 @@ def parse_swc_file(path: Path) -> tuple[np.ndarray, np.ndarray, np.ndarray] | No
     return xyz_um, rad_um, par_idx
 
 
-def reduce_swc_to_rall_branches(
-    path: Path,
-    num_branches: int = NUM_BRANCHES,
+def _compute_swc_cable_geometry(
+    xyz_um: np.ndarray,
+    rad_um: np.ndarray,
+    par_idx: np.ndarray,
 ) -> dict[str, Any] | None:
-    """Reduce a real 3D `.swc` skeleton to `B = 4` Rall equivalent dendritic branches.
+    """Compute Strahler order first, then de-quantized cylindrical cable geometry and
+    axial path resistances (`R_i = 150 Ohm*cm`, `R_m = 20 kOhm*cm^2`, `C_m = 1.0 uF/cm^2`).
 
-    Computes exact cylindrical segment geometry (`R_i = 150 Ohm*cm`, `C_m = 1.0 uF/cm^2`),
-    topological Strahler orders, recursive primary-subtree partitioning off the trunk,
-    per-branch capacitance fractions `f_C`, electrotonic axial coupling conductances
-    `g_ax_nS`, and area-weighted 3D centroids `(x, y, z)` in `um`.
+    Applies:
+      - MaleCNS 32-voxel quantization floor correction (`|r_bar - 0.256| < 0.015 um`
+        on fine twigs `strahler == 1` and non-trunk branches `strahler < max_strahler`
+        -> `r_eff = 0.16 um`).
+      - Passive unipolar soma-bulb downweighting (`r_bar > 1.85 um` AND
+        `(strahler <= 2 or root_terminal)`) without clipping thick `DNp01` / `LPTC`
+        proximal dendritic trunks.
     """
-    parsed = parse_swc_file(path)
-    if parsed is None:
-        return None
-
-    xyz_um, rad_um, par_idx = parsed
     m = len(par_idx)
+    par_arr = par_idx.copy()
 
-    # Build children adjacency list
+    # 1. Build children adjacency list & roots
     children: list[list[int]] = [[] for _ in range(m)]
     roots: list[int] = []
     for i in range(m):
-        p = int(par_idx[i])
+        p = int(par_arr[i])
         if p >= 0:
             children[p].append(i)
         else:
             roots.append(i)
     if not roots:
         roots = [0]
-        par_idx[0] = -1
+        par_arr[0] = -1
 
-    # Cylindrical segment length, surface area, and axial resistance (GOhm)
-    seg_len = np.zeros(m, dtype=np.float64)
-    seg_area = np.zeros(m, dtype=np.float64)
-    seg_rax = np.zeros(m, dtype=np.float64)
-
-    valid = par_idx >= 0
-    if np.any(valid):
-        p_v = par_idx[valid]
-        diff = xyz_um[valid] - xyz_um[p_v]
-        L = np.sqrt(np.sum(diff * diff, axis=1))
-        r_bar = 0.5 * (rad_um[valid] + rad_um[p_v])
-        seg_len[valid] = L
-        # Exclude passive unipolar soma-bulb spheres (r > 1.85 um; modeled explicitly by c_soma/g_cbf!)
-        soma_bulb = r_bar > 1.85
-        seg_area[valid] = np.where(soma_bulb, 0.05, 1.0) * (2.0 * math.pi * r_bar * L)
-        # R_ax = R_i * L / (pi * r^2) [GOhm]
-        seg_rax[valid] = (R_I_GOHM_UM * L) / (math.pi * r_bar * r_bar)
-
-    # Tiny epsilon weight on root nodes (passive soma sphere is modeled by c_soma, not dendritic branches)
-    for rt in roots:
-        r_rt = min(float(rad_um[rt]), 0.75)
-        seg_area[rt] = max(seg_area[rt], 4.0 * math.pi * r_rt * r_rt)
-
-    # Topological post-order traversal across all connected components
+    # 2. Top-down DFS traversal for topological order, component IDs, and root-terminal depth
     order_top: list[int] = []
     visited = np.zeros(m, dtype=bool)
     comp_id = np.full(m, -1, dtype=np.int32)
-    r_path_root = np.zeros(m, dtype=np.float64)
+    hops_from_root = np.zeros(m, dtype=np.int32)
+    dist_from_root_um = np.zeros(m, dtype=np.float64)
 
     for c_idx, rt in enumerate(roots):
         stack = [rt]
@@ -516,105 +651,196 @@ def reduce_swc_to_rall_branches(
         while stack:
             u = stack.pop()
             order_top.append(u)
-            ru = r_path_root[u]
+            hu = int(hops_from_root[u])
+            du = float(dist_from_root_um[u])
             for ch in children[u]:
                 if not visited[ch]:
                     visited[ch] = True
                     comp_id[ch] = c_idx
-                    r_path_root[ch] = ru + seg_rax[ch]
+                    hops_from_root[ch] = hu + 1
+                    d_vec = xyz_um[ch] - xyz_um[u]
+                    dist_from_root_um[ch] = du + float(math.sqrt(float(np.dot(d_vec, d_vec))))
                     stack.append(ch)
 
-    # Handle any unreachable cyclic nodes (rare corrupted SWCs)
+    # Break any unreachable cyclic nodes (rare corrupted SWCs)
     if len(order_top) < m:
         for i in range(m):
             if not visited[i]:
                 visited[i] = True
-                par_idx[i] = -1
+                par_arr[i] = -1
+                roots.append(i)
                 order_top.append(i)
 
-    # Bottom-up Strahler order & cumulative subtree surface area
+    # 3. Compute topological Strahler order FIRST (bottom-up)
     strahler = np.ones(m, dtype=np.int16)
-    sub_area = seg_area.copy()
     for u in reversed(order_top):
         chs = children[u]
         if not chs:
             continue
         max_s = 0
         cnt_max = 0
-        a_sum = seg_area[u]
         for ch in chs:
-            a_sum += sub_area[ch]
             sc_ch = int(strahler[ch])
             if sc_ch > max_s:
                 max_s = sc_ch
                 cnt_max = 1
             elif sc_ch == max_s:
                 cnt_max += 1
-        sub_area[u] = a_sum
         strahler[u] = max_s + 1 if cnt_max >= 2 else max_s
+
+    max_strahler = int(np.max(strahler))
+
+    # 4. Cylindrical segment geometry with Strahler-1 / fine-twig quantization correction & soma-bulb fix
+    seg_len = np.zeros(m, dtype=np.float64)
+    seg_area = np.zeros(m, dtype=np.float64)
+    seg_rax = np.zeros(m, dtype=np.float64)
+    is_soma_bulb = np.zeros(m, dtype=bool)
+
+    valid = par_arr >= 0
+    if np.any(valid):
+        p_v = par_arr[valid]
+        diff = xyz_um[valid] - xyz_um[p_v]
+        L = np.sqrt(np.sum(diff * diff, axis=1))
+        r_bar = 0.5 * (rad_um[valid] + rad_um[p_v])
+
+        # MaleCNS 32-voxel quantization floor correction (`0.256 -> 0.16 um`) on terminal twigs
+        # (`strahler == 1`) and fine non-trunk twigs (`strahler < max_strahler`), preserving
+        # primary trunks (`strahler == max_strahler`) and all thicker segments (`r_bar >= 0.271 um`).
+        quant_mask = np.abs(r_bar - MALECNS_QUANT_RADIUS_UM) < MALECNS_QUANT_TOL_UM
+        fine_twig = (strahler[valid] == 1) | (strahler[valid] < max(2, max_strahler))
+        r_eff = np.where(fine_twig & quant_mask, TERMINAL_TWIG_RADIUS_UM, r_bar)
+
+        # Downweight passive unipolar soma bulbs (modeled by c_soma/g_cbf) without clipping
+        # thick DNp01 / LPTC proximal trunks (`strahler >= 3` well away from the root bulb).
+        root_terminal = (hops_from_root[valid] <= 16) & (dist_from_root_um[valid] <= 30.0)
+        soma_bulb = (r_bar > SOMA_BULB_RADIUS_UM) & ((strahler[valid] <= 2) | root_terminal)
+        is_soma_bulb[valid] = soma_bulb
+
+        seg_len[valid] = L
+        seg_area[valid] = np.where(soma_bulb, 0.05, 1.0) * (2.0 * math.pi * r_eff * L)
+        # Axial resistance R_ax = R_i * L / (pi * r_eff^2) [GOhm]
+        seg_rax[valid] = (R_I_GOHM_UM * L) / (math.pi * r_eff * r_eff)
+
+    # Tiny epsilon weight on root nodes (passive soma sphere is modeled separately by c_soma)
+    for rt in roots:
+        r_rt = min(float(rad_um[rt]), 0.75)
+        seg_area[rt] = max(seg_area[rt], 4.0 * math.pi * r_rt * r_rt)
 
     total_area = float(np.sum(seg_area))
     total_len = float(np.sum(seg_len))
-    max_strahler = int(np.max(strahler))
     if total_area <= 1e-6:
         return None
 
-    # Identify primary tree root (largest-area connected component)
-    best_root = max(roots, key=lambda r: float(sub_area[r]))
+    # 5. Cumulative electrotonic path resistance from root (top-down) & subtree area (bottom-up)
+    r_path_root = np.zeros(m, dtype=np.float64)
+    for u in order_top:
+        ru = r_path_root[u]
+        for ch in children[u]:
+            r_path_root[ch] = ru + seg_rax[ch]
 
-    # Partition tree into `B` major primary dendritic subtrees by iteratively splitting
-    # the highest-area cluster at its primary bifurcation node (highest min-child area).
-    # Track branch membership via node sets.
-    def _subtree_nodes(root_u: int) -> list[int]:
-        out: list[int] = []
-        st = [root_u]
-        while st:
-            cur = st.pop()
-            out.append(cur)
-            st.extend(children[cur])
-        return out
+    sub_area = seg_area.copy()
+    for u in reversed(order_top):
+        a_sum = seg_area[u]
+        for ch in children[u]:
+            a_sum += sub_area[ch]
+        sub_area[u] = a_sum
 
-    # Start with each connected component as a cluster (dominant component first)
-    clusters: list[tuple[int, np.ndarray]] = []
-    for rt in sorted(roots, key=lambda r: -float(sub_area[r])):
-        nds = np.asarray(_subtree_nodes(rt), dtype=np.int32)
-        if len(nds) > 0:
-            clusters.append((rt, nds))
+    # 6. Exact shortest axial resistance from every node to the primary neurite trunk backbone
+    #    (`strahler >= max_strahler - 1`, excluding soma bulbs), eliminating passive CBF offset.
+    trunk_mask = (strahler >= max(1, max_strahler - 1)) & (~is_soma_bulb)
+    if not np.any(trunk_mask):
+        trunk_mask = strahler >= max(1, max_strahler - 1)
+    trunk_nodes = np.where(trunk_mask)[0]
+    r_trunk_anchor = float(np.median(r_path_root[trunk_nodes])) if len(trunk_nodes) > 0 else 0.0
 
-    # Keep top `num_branches` components if > num_branches disconnected components exist
-    while len(clusters) > num_branches:
-        # Merge smallest cluster into the spatially nearest larger cluster
-        clusters.sort(key=lambda c: float(np.sum(seg_area[c[1]])))
-        small_rt, small_nds = clusters.pop(0)
+    adj: list[list[tuple[int, float]]] = [[] for _ in range(m)]
+    for i in range(m):
+        p = int(par_arr[i])
+        if p >= 0:
+            w_r = float(seg_rax[i])
+            adj[i].append((p, w_r))
+            adj[p].append((i, w_r))
+
+    dist_to_trunk = np.full(m, np.inf, dtype=np.float64)
+    pq: list[tuple[float, int]] = []
+    for u in trunk_nodes:
+        ui = int(u)
+        dist_to_trunk[ui] = 0.0
+        pq.append((0.0, ui))
+    heapq.heapify(pq)
+    while pq:
+        du, u = heapq.heappop(pq)
+        if du > dist_to_trunk[u]:
+            continue
+        for v, w_r in adj[u]:
+            nd = du + w_r
+            if nd < dist_to_trunk[v]:
+                dist_to_trunk[v] = nd
+                heapq.heappush(pq, (nd, v))
+    dist_to_trunk[~np.isfinite(dist_to_trunk)] = 0.0
+
+    return {
+        "par_idx": par_arr,
+        "children": children,
+        "roots": roots,
+        "order_top": order_top,
+        "strahler": strahler,
+        "max_strahler": max_strahler,
+        "seg_len": seg_len,
+        "seg_area": seg_area,
+        "seg_rax": seg_rax,
+        "r_path_root": r_path_root,
+        "sub_area": sub_area,
+        "dist_to_trunk": dist_to_trunk,
+        "r_trunk_anchor": r_trunk_anchor,
+        "total_len": total_len,
+        "total_area": total_area,
+    }
+
+
+def _partition_clusters_balanced(
+    clusters: list[tuple[int, np.ndarray]],
+    target_k: int,
+    *,
+    m: int,
+    children: list[list[int]],
+    par_idx: np.ndarray,
+    order_top: list[int],
+    seg_area: np.ndarray,
+    xyz_um: np.ndarray,
+) -> list[tuple[int, np.ndarray]]:
+    """Merge or iteratively bisect tree node clusters into exactly `target_k` balanced subtrees."""
+    out = list(clusters)
+
+    # Merge smallest disconnected clusters into spatially nearest larger cluster if > target_k
+    while len(out) > target_k:
+        out.sort(key=lambda c: float(np.sum(seg_area[c[1]])))
+        _, small_nds = out.pop(0)
         small_c = np.average(xyz_um[small_nds], axis=0, weights=np.maximum(seg_area[small_nds], 1e-6))
         best_j = 0
         best_d = float("inf")
-        for j, (_, nds_j) in enumerate(clusters):
+        for j, (_, nds_j) in enumerate(out):
             cj = np.average(xyz_um[nds_j], axis=0, weights=np.maximum(seg_area[nds_j], 1e-6))
             d = float(np.linalg.norm(small_c - cj))
             if d < best_d:
                 best_d = d
                 best_j = j
-        rt_j, nds_j = clusters[best_j]
-        clusters[best_j] = (rt_j, np.concatenate([nds_j, small_nds]))
+        rt_j, nds_j = out[best_j]
+        out[best_j] = (rt_j, np.concatenate([nds_j, small_nds]))
 
-    # Iteratively split largest cluster at its best primary dendritic bifurcation
+    # Iteratively split largest cluster at its best balanced bifurcation (with PCA fallback)
     split_guard = 0
-    while len(clusters) < num_branches and split_guard < 12:
+    while len(out) < target_k and split_guard < max(12, 4 * target_k):
         split_guard += 1
-        # Pick largest cluster with >= 4 nodes
         cand_idx = max(
-            range(len(clusters)),
-            key=lambda j: float(np.sum(seg_area[clusters[j][1]])) if len(clusters[j][1]) >= 4 else -1.0,
+            range(len(out)),
+            key=lambda j: float(np.sum(seg_area[out[j][1]])) if len(out[j][1]) >= 4 else -1.0,
         )
-        rt_c, nds_c = clusters[cand_idx]
+        rt_c, nds_c = out[cand_idx]
         if len(nds_c) < 4:
             break
 
         c_total_a = float(np.sum(seg_area[nds_c]))
-        # Exact bottom-up area within this cluster
-        best_cut_node = -1
-        best_balance = 0.0
         in_c = np.zeros(m, dtype=bool)
         in_c[nds_c] = True
         local_sub_a = np.zeros(m, dtype=np.float64)
@@ -627,13 +853,14 @@ def reduce_swc_to_rall_branches(
                     a_loc += local_sub_a[ch]
             local_sub_a[u] = a_loc
 
+        best_cut_node = -1
+        best_balance = 0.0
         for u in nds_c:
             u_i = int(u)
             if u_i == rt_c:
                 continue
             a_u = float(local_sub_a[u_i])
             bal = min(a_u, c_total_a - a_u)
-            # Small preference for true bifurcation daughters (Strahler primary branches)
             p_u = int(par_idx[u_i])
             n_sib = sum(1 for ch in children[p_u] if in_c[ch]) if p_u >= 0 else 1
             score = bal * (1.15 if n_sib >= 2 else 0.90)
@@ -642,11 +869,10 @@ def reduce_swc_to_rall_branches(
                 best_cut_node = u_i
 
         if best_cut_node < 0:
-            # Spatial PCA bisection fallback if skeleton is an unbranched neurite
             pts = xyz_um[nds_c]
             ctr = pts.mean(axis=0)
             cov = np.cov((pts - ctr).T) if len(pts) > 2 else np.eye(3)
-            eigvals, eigvecs = np.linalg.eigh(cov)
+            _, eigvecs = np.linalg.eigh(cov)
             proj = (pts - ctr) @ eigvecs[:, -1]
             med = float(np.median(proj))
             left = nds_c[proj <= med]
@@ -654,10 +880,9 @@ def reduce_swc_to_rall_branches(
             if len(left) == 0 or len(right) == 0:
                 half = len(nds_c) // 2
                 left, right = nds_c[:half], nds_c[half:]
-            clusters[cand_idx] = (int(left[0]), left)
-            clusters.append((int(right[0]), right))
+            out[cand_idx] = (int(left[0]), left)
+            out.append((int(right[0]), right))
         else:
-            # Extract `best_cut_node` subtree restricted to `in_c`
             sub_list: list[int] = []
             st = [best_cut_node]
             while st:
@@ -672,61 +897,353 @@ def reduce_swc_to_rall_branches(
             rem_arr = nds_c[~sub_mask[nds_c]]
             if len(rem_arr) == 0 or len(sub_arr) == 0:
                 break
-            clusters[cand_idx] = (rt_c, rem_arr)
-            clusters.append((best_cut_node, sub_arr))
+            out[cand_idx] = (rt_c, rem_arr)
+            out.append((best_cut_node, sub_arr))
 
-    # Ensure exact `num_branches` clusters (pad by splitting largest if needed)
-    while len(clusters) < num_branches:
-        cand_idx = max(range(len(clusters)), key=lambda j: len(clusters[j][1]))
-        rt_c, nds_c = clusters[cand_idx]
+    # Guarantee exact `target_k` clusters even for tiny/degenerate skeletons
+    while len(out) < target_k:
+        cand_idx = max(range(len(out)), key=lambda j: len(out[j][1]))
+        rt_c, nds_c = out[cand_idx]
         if len(nds_c) >= 2:
             half = len(nds_c) // 2
-            clusters[cand_idx] = (rt_c, nds_c[:half])
-            clusters.append((int(nds_c[half]), nds_c[half:]))
+            out[cand_idx] = (rt_c, nds_c[:half])
+            out.append((int(nds_c[half]), nds_c[half:]))
         else:
-            clusters.append((rt_c, nds_c.copy()))
+            out.append((rt_c, nds_c.copy()))
 
-    # Compute trunk anchor resistance (median R_path of highest-Strahler primary trunk)
-    trunk_mask = strahler >= max(1, max_strahler - 1)
-    r_trunk_anchor = float(np.median(r_path_root[trunk_mask])) if np.any(trunk_mask) else 0.0
+    return out[:target_k]
 
-    cap_raw = np.zeros(num_branches, dtype=np.float64)
-    g_ax_nS = np.zeros(num_branches, dtype=np.float64)
-    centroids_um = np.zeros((num_branches, 3), dtype=np.float64)
 
-    for b, (rt_b, nds_b) in enumerate(clusters[:num_branches]):
-        w_a = np.maximum(seg_area[nds_b], 1e-6)
-        a_b = float(np.sum(w_a))
-        cap_raw[b] = a_b
-        centroids_um[b] = np.average(xyz_um[nds_b], axis=0, weights=w_a)
+def _align_primary_order(
+    primary_centroids: np.ndarray,
+    pathway_centroid_4: np.ndarray,
+    pathway_syn_4: np.ndarray | None = None,
+) -> np.ndarray:
+    """Compute optimal Hungarian column permutation aligning `K_p` SWC primary subtrees
+    to canonical EM pathway centroids (`K_p = 4` for `4p4d`, `K_p = 2` for `2p6d`).
+    """
+    k_p = len(primary_centroids)
+    if pathway_syn_4 is None:
+        w_syn4 = np.ones(NUM_PATHWAYS, dtype=np.float64)
+    else:
+        w_syn4 = np.maximum(np.asarray(pathway_syn_4, dtype=np.float64), 1.0)
 
-        # Electrotonic axial resistance from branch trunk attachment (and trunk anchor)
-        # to area-weighted synaptic arbor of branch b (in GOhm -> g_ax = 1 / R_eff in nS!)
-        r_attach = float(r_path_root[rt_b])
-        dr_internal = np.abs(r_path_root[nds_b] - r_attach)
-        r_branch_int = float(np.average(dr_internal, weights=w_a))
-        r_to_trunk = abs(r_attach - r_trunk_anchor)
-        # Rall parallel equivalent reduction: parallel daughter branches reduce effective
-        # series resistance compared to a single unbranched wire by ~sqrt(n_tips) / Strahler factor
-        branch_strahler = float(np.max(strahler[nds_b])) if len(nds_b) > 0 else 1.0
-        parallel_factor = max(1.0, 0.75 * branch_strahler)
-        r_eff_gohm = (r_to_trunk + 0.55 * r_branch_int) / parallel_factor
-        # Floor effective resistance using physical 10 um primary neurite neck (r = 0.5 um -> 0.019 GOhm)
-        r_eff_gohm = max(r_eff_gohm, 1.0 / MAX_G_AX_NS)
-        g_ax_nS[b] = float(np.clip(1.0 / r_eff_gohm, MIN_G_AX_NS, MAX_G_AX_NS))
+    if k_p == NUM_PATHWAYS:
+        target_c = np.asarray(pathway_centroid_4, dtype=np.float64)
+        w_target = w_syn4
+    elif k_p == 2:
+        c4 = np.asarray(pathway_centroid_4, dtype=np.float64)
+        w0 = w_syn4[0] + w_syn4[1]
+        w1 = w_syn4[2] + w_syn4[3]
+        c0 = (w_syn4[0] * c4[0] + w_syn4[1] * c4[1]) / max(w0, 1e-6)
+        c1 = (w_syn4[2] * c4[2] + w_syn4[3] * c4[3]) / max(w1, 1e-6)
+        target_c = np.stack([c0, c1], axis=0)
+        w_target = np.array([w0, w1], dtype=np.float64)
+    else:
+        return np.arange(k_p, dtype=np.int64)
 
-    # Normalize capacitance fractions with smooth floor so every branch is well-conditioned
-    f_c = cap_raw / max(float(np.sum(cap_raw)), 1e-9)
-    f_c = np.maximum(f_c, MIN_BRANCH_CAP_FRAC)
-    f_c = f_c / float(np.sum(f_c))
+    w_norm = w_target / max(float(np.sum(w_target)), 1e-6)
+    cost = np.zeros((k_p, k_p), dtype=np.float64)
+    for b in range(k_p):
+        for k in range(k_p):
+            d = float(np.linalg.norm(target_c[b] - primary_centroids[k]))
+            cost[b, k] = d * (0.35 + 1.65 * w_norm[b])
+    _, col_ind = linear_sum_assignment(cost)
+    return col_ind.astype(np.int64)
+
+
+def reduce_swc_to_2level_branches(
+    path: Path,
+    *,
+    topology: str = DEFAULT_TOPOLOGY,
+    pathway_syn_4: np.ndarray | None = None,
+    pathway_centroid_4: np.ndarray | None = None,
+) -> dict[str, Any] | None:
+    """Reduce a real 3D `.swc` skeleton to a hierarchical 2-level `B = 8` Rall cable tree.
+
+    Supports:
+      - `topology="4p4d"` (default): 4 proximal pathway shafts (`b=0..3`, parent `-1`)
+        + 4 distal pathway tufts (`b=4..7`, parent `b - 4`),
+        `branch_parent_id = [-1, -1, -1, -1, 0, 1, 2, 3]`.
+      - `topology="2p6d"`: 2 proximal macro-shafts (`b=0..1`, parent `-1`)
+        + 6 distal sub-tufts (`b=2..4 -> P0`, `b=5..7 -> P1`),
+        `branch_parent_id = [-1, -1, 0, 0, 0, 1, 1, 1]`.
+
+    Algorithm:
+      - Computes Strahler order first, corrects MaleCNS 32-voxel quantization floor
+        (`0.256 -> 0.16 um`), and downweights passive soma bulbs (`r > 1.85 um`) without
+        clipping thick `DNp01`/`LPTC` proximal trunks.
+      - Step A: Balanced area/bifurcation cut into `K_p` primary subtrees, optionally
+        Hungarian-aligned (`linear_sum_assignment`) to canonical EM pathway centroids.
+      - Step B: Within each primary subtree `p`, sorts nodes by electrotonic path
+        resistance `dR_path(u) = |R_root(u) - R_root(root_p)|` and splits at the
+        area-weighted 35th percentile into proximal shaft `P_p` (`0..35%`) and
+        distal tuft `D_p` (`35..100%`; split into 3 sub-tufts for `2p6d`).
+      - Step C: Un-overdivided Rall axial conductances:
+          `R_eff_prox = max(R_to_trunk_p + R_bar_Pp, 1 / 12.0)` -> `g_ax_prox = 1 / R_eff_prox`
+          `R_eff_dist = max((R_bar_Dp - R_bar_Pp) / 1.25, 1 / 5.5)` -> `g_ax_dist = 1 / R_eff_dist`
+    """
+    topo = str(topology).lower()
+    if topo not in VALID_TOPOLOGIES:
+        raise ValueError(f"Unsupported topology '{topology}'; expected one of {VALID_TOPOLOGIES}")
+    parent_id = branch_parent_id_for_topology(topo)
+    k_primary = 4 if topo == "4p4d" else 2
+    dist_per_primary = 1 if topo == "4p4d" else 3
+
+    parsed = parse_swc_file(path)
+    if parsed is None:
+        return None
+    xyz_um, rad_um, par_in = parsed
+    geom = _compute_swc_cable_geometry(xyz_um, rad_um, par_in)
+    if geom is None:
+        return None
+
+    m = len(par_in)
+    par_idx = geom["par_idx"]
+    children = geom["children"]
+    roots = geom["roots"]
+    order_top = geom["order_top"]
+    seg_area = geom["seg_area"]
+    r_path_root = geom["r_path_root"]
+    sub_area = geom["sub_area"]
+    dist_to_trunk = geom["dist_to_trunk"]
+
+    def _subtree_nodes(root_u: int) -> list[int]:
+        out_n: list[int] = []
+        st = [root_u]
+        while st:
+            cur = st.pop()
+            out_n.append(cur)
+            st.extend(children[cur])
+        return out_n
+
+    # Step A: Balanced area/bifurcation partition into `K_p` primary subtrees
+    init_clusters: list[tuple[int, np.ndarray]] = []
+    for rt in sorted(roots, key=lambda r: -float(sub_area[r])):
+        nds = np.asarray(_subtree_nodes(rt), dtype=np.int32)
+        if len(nds) > 0:
+            init_clusters.append((rt, nds))
+
+    prim_clusters = _partition_clusters_balanced(
+        init_clusters,
+        k_primary,
+        m=m,
+        children=children,
+        par_idx=par_idx,
+        order_top=order_top,
+        seg_area=seg_area,
+        xyz_um=xyz_um,
+    )
+
+    primary_centroids = np.zeros((k_primary, 3), dtype=np.float64)
+    for p_idx, (_, nds_p) in enumerate(prim_clusters):
+        w_p = np.maximum(seg_area[nds_p], 1e-6)
+        primary_centroids[p_idx] = np.average(xyz_um[nds_p], axis=0, weights=w_p)
+
+    # Hungarian alignment to canonical EM pathway centroids when supplied
+    if pathway_centroid_4 is not None:
+        col_ind = _align_primary_order(primary_centroids, pathway_centroid_4, pathway_syn_4)
+        prim_clusters = [prim_clusters[int(c)] for c in col_ind]
+        primary_centroids = primary_centroids[col_ind]
+
+    # Step B & Step C: Radial 35%/65% proximal-distal split + un-overdivided Rall conductances
+    cap_raw = np.zeros(NUM_BRANCHES, dtype=np.float64)
+    g_ax_nS = np.zeros(NUM_BRANCHES, dtype=np.float64)
+    centroids_um = np.zeros((NUM_BRANCHES, 3), dtype=np.float64)
+
+    for p_idx, (rt_p, nds_p) in enumerate(prim_clusters):
+        w_p = np.maximum(seg_area[nds_p], 1e-6)
+        # Anchor each primary subtree at its trunk-entry node (for clusters cut off the trunk,
+        # entry_u == rt_p; for the root cluster, this excludes the passive cell-body fiber stalk).
+        entry_u = int(nds_p[int(np.argmin(dist_to_trunk[nds_p]))])
+        r_attach = float(r_path_root[entry_u])
+        r_to_trunk_p = float(dist_to_trunk[entry_u])
+
+        dr_path = np.abs(r_path_root[nds_p] - r_attach)
+        ord_i = np.argsort(dr_path, kind="mergesort")
+        nds_s = nds_p[ord_i]
+        dr_s = dr_path[ord_i]
+        w_s = w_p[ord_i]
+
+        if len(nds_s) >= 2:
+            cum_w = np.cumsum(w_s) / float(np.sum(w_s))
+            split_i = int(np.searchsorted(cum_w, PROXIMAL_AREA_FRAC, side="right"))
+            split_i = max(1, min(split_i, len(nds_s) - 1))
+            prox_nds = nds_s[:split_i]
+            prox_dr = dr_s[:split_i]
+            prox_w = w_s[:split_i]
+            dist_nds = nds_s[split_i:]
+            dist_dr = dr_s[split_i:]
+            dist_w = w_s[split_i:]
+            cap_prox = float(np.sum(prox_w))
+        else:
+            prox_nds = nds_s
+            prox_dr = dr_s
+            prox_w = w_s
+            dist_nds = nds_s
+            dist_dr = dr_s
+            dist_w = w_s
+            cap_prox = PROXIMAL_AREA_FRAC * float(np.sum(w_s))
+
+        r_bar_pp = float(np.average(prox_dr, weights=prox_w))
+        r_eff_prox = max(r_to_trunk_p + r_bar_pp, 1.0 / MAX_G_AX_PROX_NS)
+        cap_raw[p_idx] = cap_prox
+        g_ax_nS[p_idx] = float(np.clip(1.0 / r_eff_prox, MIN_G_AX_PROX_NS, MAX_G_AX_PROX_NS))
+        centroids_um[p_idx] = np.average(xyz_um[prox_nds], axis=0, weights=prox_w)
+
+        if dist_per_primary == 1:
+            d_slot = p_idx + 4
+            r_bar_dp = float(np.average(dist_dr, weights=dist_w))
+            r_eff_dist = max(max(r_bar_dp - r_bar_pp, 0.0) / DIST_PARALLEL_DIVISOR, 1.0 / MAX_G_AX_DIST_NS)
+            cap_raw[d_slot] = float(np.sum(dist_w)) if len(nds_s) >= 2 else DISTAL_AREA_FRAC * float(np.sum(w_s))
+            g_ax_nS[d_slot] = float(np.clip(1.0 / r_eff_dist, MIN_G_AX_DIST_NS, MAX_G_AX_DIST_NS))
+            centroids_um[d_slot] = np.average(xyz_um[dist_nds], axis=0, weights=dist_w)
+        else:
+            # 2P + 6D: partition distal tuft `dist_nds` into 3 distal sub-tufts under parent `p_idx`
+            dist_sub = _partition_clusters_balanced(
+                [(int(dist_nds[0]), dist_nds)],
+                dist_per_primary,
+                m=m,
+                children=children,
+                par_idx=par_idx,
+                order_top=order_top,
+                seg_area=seg_area,
+                xyz_um=xyz_um,
+            )
+            for k_sub, (_, sub_nds) in enumerate(dist_sub):
+                d_slot = k_primary + p_idx * dist_per_primary + k_sub
+                w_sub = np.maximum(seg_area[sub_nds], 1e-6)
+                dr_sub = np.abs(r_path_root[sub_nds] - r_attach)
+                r_bar_dp = float(np.average(dr_sub, weights=w_sub))
+                r_eff_dist = max(max(r_bar_dp - r_bar_pp, 0.0) / DIST_PARALLEL_DIVISOR, 1.0 / MAX_G_AX_DIST_NS)
+                cap_raw[d_slot] = float(np.sum(w_sub)) if len(nds_s) >= 2 else (DISTAL_AREA_FRAC / dist_per_primary) * float(np.sum(w_s))
+                g_ax_nS[d_slot] = float(np.clip(1.0 / r_eff_dist, MIN_G_AX_DIST_NS, MAX_G_AX_DIST_NS))
+                centroids_um[d_slot] = np.average(xyz_um[sub_nds], axis=0, weights=w_sub)
+
+    f_c = _normalize_cap_frac_with_floor(cap_raw, min_frac=MIN_BRANCH_CAP_FRAC)
 
     return {
         "cap_frac": f_c.astype(np.float32),
         "g_ax_nS": g_ax_nS.astype(np.float32),
         "centroid_um": centroids_um.astype(np.float32),
-        "total_len_um": float(total_len),
-        "total_area_um2": float(total_area),
-        "max_strahler": int(min(255, max_strahler)),
+        "primary_centroid_um": primary_centroids.astype(np.float32),
+        "branch_parent_id": parent_id,
+        "topology": topo,
+        "n_branches": NUM_BRANCHES,
+        "n_primary_branches": k_primary,
+        "total_len_um": float(geom["total_len"]),
+        "total_area_um2": float(geom["total_area"]),
+        "max_strahler": int(min(255, int(geom["max_strahler"]))),
+    }
+
+
+def reduce_swc_to_4_branches(path: Path) -> dict[str, Any] | None:
+    """Backward-compatible wrapper reducing a 3D `.swc` skeleton to `B = 4` Rall branches.
+
+    Applies v1.3 Strahler-1 quantization correction & soma-bulb handling, then collapses
+    each of the 4 canonical `(P_p, D_p)` branch pairs into a single equivalent branch.
+    """
+    res8 = reduce_swc_to_2level_branches(path, topology="4p4d")
+    if res8 is None:
+        return None
+    cap8 = res8["cap_frac"].astype(np.float64)
+    g8 = res8["g_ax_nS"].astype(np.float64)
+    c8 = res8["centroid_um"].astype(np.float64)
+
+    cap4 = _normalize_cap_frac_with_floor(cap8[:4] + cap8[4:], min_frac=MIN_BRANCH_CAP_FRAC_4B)
+    # Effective series-parallel equivalent conductance from trunk to combined (P_p, D_p) arbor
+    g_series = (g8[:4] * g8[4:]) / np.maximum(g8[:4] + g8[4:], 1e-6)
+    g4 = np.clip(0.35 * g8[:4] + 0.65 * g_series, MIN_G_AX_NS, MAX_G_AX_NS)
+    w_p = cap8[:4, None]
+    w_d = cap8[4:, None]
+    cent4 = (w_p * c8[:4] + w_d * c8[4:]) / np.maximum(w_p + w_d, 1e-9)
+
+    return {
+        "cap_frac": cap4.astype(np.float32),
+        "g_ax_nS": g4.astype(np.float32),
+        "centroid_um": cent4.astype(np.float32),
+        "total_len_um": float(res8["total_len_um"]),
+        "total_area_um2": float(res8["total_area_um2"]),
+        "max_strahler": int(res8["max_strahler"]),
+    }
+
+
+def reduce_swc_to_rall_branches(
+    path: Path,
+    num_branches: int = NUM_BRANCHES,
+    *,
+    topology: str = DEFAULT_TOPOLOGY,
+) -> dict[str, Any] | None:
+    """Reduce a real 3D `.swc` skeleton to Rall equivalent dendritic branches.
+
+    Dispatches to `reduce_swc_to_2level_branches` for `num_branches == 8` (v1.3 default)
+    and `reduce_swc_to_4_branches` for `num_branches == 4` (v1.2 backward compatibility).
+    """
+    if num_branches == 8:
+        return reduce_swc_to_2level_branches(path, topology=topology)
+    if num_branches == 4:
+        return reduce_swc_to_4_branches(path)
+
+    parsed = parse_swc_file(path)
+    if parsed is None:
+        return None
+    xyz_um, rad_um, par_in = parsed
+    geom = _compute_swc_cable_geometry(xyz_um, rad_um, par_in)
+    if geom is None:
+        return None
+
+    m = len(par_in)
+    children = geom["children"]
+    roots = geom["roots"]
+    seg_area = geom["seg_area"]
+    r_path_root = geom["r_path_root"]
+    sub_area = geom["sub_area"]
+    dist_to_trunk = geom["dist_to_trunk"]
+
+    def _subtree_nodes(root_u: int) -> list[int]:
+        out_n: list[int] = []
+        st = [root_u]
+        while st:
+            cur = st.pop()
+            out_n.append(cur)
+            st.extend(children[cur])
+        return out_n
+
+    init_clusters = [
+        (rt, np.asarray(_subtree_nodes(rt), dtype=np.int32))
+        for rt in sorted(roots, key=lambda r: -float(sub_area[r]))
+    ]
+    clusters = _partition_clusters_balanced(
+        [c for c in init_clusters if len(c[1]) > 0],
+        int(num_branches),
+        m=m,
+        children=children,
+        par_idx=geom["par_idx"],
+        order_top=geom["order_top"],
+        seg_area=seg_area,
+        xyz_um=xyz_um,
+    )
+
+    cap_raw = np.zeros(num_branches, dtype=np.float64)
+    g_ax_nS = np.zeros(num_branches, dtype=np.float64)
+    centroids_um = np.zeros((num_branches, 3), dtype=np.float64)
+    for b, (_, nds_b) in enumerate(clusters):
+        w_a = np.maximum(seg_area[nds_b], 1e-6)
+        cap_raw[b] = float(np.sum(w_a))
+        centroids_um[b] = np.average(xyz_um[nds_b], axis=0, weights=w_a)
+        entry_u = int(nds_b[int(np.argmin(dist_to_trunk[nds_b]))])
+        dr_int = np.abs(r_path_root[nds_b] - r_path_root[entry_u])
+        r_eff = max(float(dist_to_trunk[entry_u]) + float(np.average(dr_int, weights=w_a)), 1.0 / MAX_G_AX_NS)
+        g_ax_nS[b] = float(np.clip(1.0 / r_eff, MIN_G_AX_NS, MAX_G_AX_NS))
+
+    f_c = _normalize_cap_frac_with_floor(cap_raw, min_frac=MIN_BRANCH_CAP_FRAC)
+    return {
+        "cap_frac": f_c.astype(np.float32),
+        "g_ax_nS": g_ax_nS.astype(np.float32),
+        "centroid_um": centroids_um.astype(np.float32),
+        "total_len_um": float(geom["total_len"]),
+        "total_area_um2": float(geom["total_area"]),
+        "max_strahler": int(min(255, int(geom["max_strahler"]))),
     }
 
 
@@ -918,11 +1435,11 @@ def _compute_whole_cns_pathway_arbors(
     diff = pos_um[i_pre] - pos_um[i_post]
     edge_dist = np.sqrt(np.sum(diff * diff, axis=1, dtype=np.float64))
 
-    syn_in = np.zeros((n, NUM_BRANCHES), dtype=np.float64)
-    cent_in = np.zeros((n, NUM_BRANCHES, 3), dtype=np.float64)
-    dist_in = np.zeros((n, NUM_BRANCHES), dtype=np.float64)
+    syn_in = np.zeros((n, NUM_PATHWAYS), dtype=np.float64)
+    cent_in = np.zeros((n, NUM_PATHWAYS, 3), dtype=np.float64)
+    dist_in = np.zeros((n, NUM_PATHWAYS), dtype=np.float64)
 
-    for b in range(NUM_BRANCHES):
+    for b in range(NUM_PATHWAYS):
         mb = edge_b == b
         if not np.any(mb):
             continue
@@ -945,7 +1462,7 @@ def _compute_whole_cns_pathway_arbors(
         dtype=np.float64,
     )
     has_syn = syn_in > 0.0
-    for b in range(NUM_BRANCHES):
+    for b in range(NUM_PATHWAYS):
         m_b = has_syn[:, b]
         cent_in[m_b, b, :] /= syn_in[m_b, b, None]
         dist_in[m_b, b] /= syn_in[m_b, b]
@@ -965,38 +1482,163 @@ def _align_swc_branches_to_pathways(
     syn_in_4: np.ndarray,
     cent_in_4: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Match the 4 extracted SWC primary subtrees to canonical pathway slots `0..3`
-    via optimal Hungarian 4x4 assignment on 3D centroid distance.
+    """Match extracted SWC branches (`B=8` 2-level or legacy `B=4`) to canonical pathway
+    slots via optimal Hungarian centroid assignment, preserving parent-child pairing.
     """
-    swc_c = swc_res["centroid_um"].astype(np.float64)  # (4, 3)
-    # Cost matrix: distance from pathway b input centroid to SWC subtree k centroid
-    cost = np.zeros((NUM_BRANCHES, NUM_BRANCHES), dtype=np.float64)
-    w_syn = np.maximum(syn_in_4.astype(np.float64), 1.0)
-    w_norm = w_syn / float(np.sum(w_syn))
-    for b in range(NUM_BRANCHES):
-        for k in range(NUM_BRANCHES):
-            d = float(np.linalg.norm(cent_in_4[b] - swc_c[k]))
-            # Weight distance by pathway synaptic prominence so dominant pathways lock onto nearest subtree
-            cost[b, k] = d * (0.35 + 1.65 * w_norm[b])
+    n_b = len(swc_res["cap_frac"])
+    if n_b == NUM_PATHWAYS:
+        swc_c = swc_res["centroid_um"].astype(np.float64)
+        col_ind = _align_primary_order(swc_c, cent_in_4, syn_in_4)
+        return (
+            swc_res["cap_frac"][col_ind].copy(),
+            swc_res["g_ax_nS"][col_ind].copy(),
+            swc_res["centroid_um"][col_ind].copy(),
+        )
 
-    _, col_ind = linear_sum_assignment(cost)
-    cap_f = swc_res["cap_frac"][col_ind].copy()
-    g_ax = swc_res["g_ax_nS"][col_ind].copy()
-    cent = swc_res["centroid_um"][col_ind].copy()
-    return cap_f, g_ax, cent
+    topo = str(swc_res.get("topology", DEFAULT_TOPOLOGY)).lower()
+    if "primary_centroid_um" in swc_res:
+        prim_c = swc_res["primary_centroid_um"].astype(np.float64)
+    elif topo == "4p4d":
+        prim_c = swc_res["centroid_um"][4:8].astype(np.float64)
+    else:
+        prim_c = swc_res["centroid_um"][:2].astype(np.float64)
+
+    col_ind = _align_primary_order(prim_c, cent_in_4, syn_in_4)
+    if topo == "4p4d":
+        perm = np.concatenate([col_ind, col_ind + 4])
+    elif topo == "2p6d":
+        c0, c1 = int(col_ind[0]), int(col_ind[1])
+        perm = np.array(
+            [c0, c1, 2 + 3 * c0, 3 + 3 * c0, 4 + 3 * c0, 2 + 3 * c1, 3 + 3 * c1, 4 + 3 * c1],
+            dtype=np.int64,
+        )
+    else:
+        perm = np.arange(n_b, dtype=np.int64)
+
+    return (
+        swc_res["cap_frac"][perm].copy(),
+        swc_res["g_ax_nS"][perm].copy(),
+        swc_res["centroid_um"][perm].copy(),
+    )
+
+
+def _build_non_swc_fallback_2level(
+    *,
+    syn_in_full: np.ndarray,
+    cent_in_full: np.ndarray,
+    dist_in_full: np.ndarray,
+    pos_um: np.ndarray,
+    post_cnt_full: np.ndarray,
+    g_ld_full: np.ndarray,
+    swc_med_g_prox: float,
+    topology: str = DEFAULT_TOPOLOGY,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Compute neuropil-stratified 8-branch fallback tables for non-SWC neurons.
+
+    Splits each of the 4 canonical pathway capacitance fractions `f_C_path` into proximal
+    `0.35 * f_C_path` (`b = 0..3`) and distal `0.65 * f_C_path` (`b = 4..7`), floored at
+    `0.025` and renormalized to `1.0`. Calibrates `g_ax_prox` to the real SWC median
+    (`~8.5 nS` scaled by arbor size, soma-to-pre distance, and `g_ld`) and `g_ax_dist`
+    to match the `~2.2-2.4x` proximal-to-distal impedance tapering of real SWCs.
+    """
+    topo = str(topology).lower()
+    branch_syn_sum = np.maximum(np.sum(syn_in_full, axis=1, keepdims=True), 1.0)
+    branch_syn_frac_full = (syn_in_full / branch_syn_sum).astype(np.float32)
+
+    cap_raw_4 = syn_in_full.astype(np.float64) + 0.12 * branch_syn_sum.astype(np.float64)
+    f_c_path = cap_raw_4 / np.maximum(np.sum(cap_raw_4, axis=1, keepdims=True), 1e-6)
+
+    g_ld_64 = g_ld_full.astype(np.float64)
+    arbor_size_scale = np.clip((np.log1p(post_cnt_full.astype(np.float64)) / math.log1p(600.0)) ** 0.55, 0.55, 2.2)
+    dist_clipped = np.clip(dist_in_full.astype(np.float64), 12.0, 260.0)
+    g_ld_scale = np.clip(g_ld_64[:, None] / 0.65, 0.55, 2.5)
+
+    g_ax_prox_4 = np.clip(
+        float(swc_med_g_prox)
+        * arbor_size_scale[:, None]
+        * (50.0 / dist_clipped) ** 0.55
+        * g_ld_scale,
+        MIN_G_AX_PROX_NS,
+        MAX_G_AX_PROX_NS,
+    )
+    g_ax_dist_4 = np.clip(
+        DIST_FALLBACK_TAPER_RATIO * g_ax_prox_4 * (50.0 / dist_clipped) ** 0.25,
+        MIN_G_AX_DIST_NS,
+        MAX_G_AX_DIST_NS,
+    )
+
+    pos_64 = pos_um.astype(np.float64)
+    cent_64 = cent_in_full.astype(np.float64)
+    cent_prox_4 = 0.65 * pos_64[:, None, :] + 0.35 * cent_64
+
+    if topo == "4p4d":
+        cap_8 = np.concatenate(
+            [PROXIMAL_AREA_FRAC * f_c_path, DISTAL_AREA_FRAC * f_c_path],
+            axis=1,
+        )
+        cap_frac_full = _normalize_cap_frac_with_floor(cap_8, min_frac=MIN_BRANCH_CAP_FRAC).astype(np.float32)
+        g_ax_full = np.concatenate([g_ax_prox_4, g_ax_dist_4], axis=1).astype(np.float32)
+        centroid_full = np.concatenate([cent_prox_4, cent_64], axis=1).astype(np.float32)
+    elif topo == "2p6d":
+        # Group pathways (0, 1) -> P0 and (2, 3) -> P1 with 3 distal tufts per primary shaft
+        f0 = f_c_path[:, 0] + f_c_path[:, 1]
+        f1 = f_c_path[:, 2] + f_c_path[:, 3]
+        cap_8 = np.stack(
+            [
+                PROXIMAL_AREA_FRAC * f0,
+                PROXIMAL_AREA_FRAC * f1,
+                DISTAL_AREA_FRAC * (0.40 * f_c_path[:, 0] + 0.10 * f0),
+                DISTAL_AREA_FRAC * (0.40 * f_c_path[:, 1] + 0.10 * f0),
+                DISTAL_AREA_FRAC * (0.40 * f0),
+                DISTAL_AREA_FRAC * (0.40 * f_c_path[:, 2] + 0.10 * f1),
+                DISTAL_AREA_FRAC * (0.40 * f_c_path[:, 3] + 0.10 * f1),
+                DISTAL_AREA_FRAC * (0.40 * f1),
+            ],
+            axis=1,
+        )
+        cap_frac_full = _normalize_cap_frac_with_floor(cap_8, min_frac=MIN_BRANCH_CAP_FRAC).astype(np.float32)
+        gp0 = 0.5 * (g_ax_prox_4[:, 0] + g_ax_prox_4[:, 1])
+        gp1 = 0.5 * (g_ax_prox_4[:, 2] + g_ax_prox_4[:, 3])
+        gd0 = 0.5 * (g_ax_dist_4[:, 0] + g_ax_dist_4[:, 1])
+        gd1 = 0.5 * (g_ax_dist_4[:, 2] + g_ax_dist_4[:, 3])
+        g_ax_full = np.stack(
+            [gp0, gp1, g_ax_dist_4[:, 0], g_ax_dist_4[:, 1], gd0, g_ax_dist_4[:, 2], g_ax_dist_4[:, 3], gd1],
+            axis=1,
+        ).astype(np.float32)
+        cp0 = 0.5 * (cent_prox_4[:, 0] + cent_prox_4[:, 1])
+        cp1 = 0.5 * (cent_prox_4[:, 2] + cent_prox_4[:, 3])
+        cd0 = 0.5 * (cent_64[:, 0] + cent_64[:, 1])
+        cd1 = 0.5 * (cent_64[:, 2] + cent_64[:, 3])
+        centroid_full = np.stack(
+            [cp0, cp1, cent_64[:, 0], cent_64[:, 1], cd0, cent_64[:, 2], cent_64[:, 3], cd1],
+            axis=1,
+        ).astype(np.float32)
+    else:
+        raise ValueError(f"Unsupported topology '{topology}'; expected one of {VALID_TOPOLOGIES}")
+
+    return cap_frac_full, g_ax_full, centroid_full, branch_syn_frac_full
 
 
 def build_dendrite_caches(
     data_dir: Path | str | None = None,
     *,
     presets: tuple[PresetName, ...] = VALID_PRESETS,
+    topology: str = DEFAULT_TOPOLOGY,
     download_stats: bool = True,
     download_swc: bool = True,
     max_workers: int = 32,
     force_download: bool = False,
     quiet: bool = False,
 ) -> dict[str, Any]:
-    """Download real MaleCNS geometry and compile 3D multi-branch caches for all presets."""
+    """Download real MaleCNS geometry and compile Schema v2 8-branch caches for all presets."""
+    topo = str(topology).lower()
+    if topo not in VALID_TOPOLOGIES:
+        raise ValueError(f"Unsupported topology '{topology}'; expected one of {VALID_TOPOLOGIES}")
+    parent_id_arr = branch_parent_id_for_topology(topo)
+    branch_names_arr = np.asarray(branch_names_for_topology(topo), dtype="<U32")
+    pathway_names_arr = np.asarray(PATHWAY_NAMES, dtype="<U32")
+    n_primary = 4 if topo == "4p4d" else 2
+
     t_all = time.perf_counter()
     d = resolve_data_dir(data_dir)
     d.mkdir(parents=True, exist_ok=True)
@@ -1030,7 +1672,7 @@ def build_dendrite_caches(
         else None
     )
 
-    # 3. Select & download real 3D `.swc` skeletons for ~2,900+ major integrator hubs
+    # 3. Select & download real 3D `.swc` skeletons for major integrator hubs
     hub_bids, hub_counts = select_swc_hub_body_ids(full_tables, lite_body_ids=lite_bids)
     swc_dl_stats = {"targeted": int(len(hub_bids)), "cached": 0, "downloaded": 0, "missing_404": 0, "errors": 0}
     if download_swc:
@@ -1042,7 +1684,7 @@ def build_dendrite_caches(
             quiet=quiet,
         )
 
-    # 4. Deterministic presynaptic pathway branch assignment (0..3) across all 164,587 neurons
+    # 4. Deterministic presynaptic pathway assignment (0..3) across all 164,587 neurons
     pre_branch_full = assign_presynaptic_branch_ids(
         superclasses=full_tables["superclasses"],
         cell_types=full_tables["cell_types"],
@@ -1052,7 +1694,6 @@ def build_dendrite_caches(
 
     # 5. Align `body-stats` (`post`, `pre`, `synweight`) + aggregate all 25.56M EM synapses into 4 arbors
     post_cnt_full, pre_cnt_full, synw_full = _load_body_stats_aligned(d, full_body_ids, quiet=quiet)
-    # Fill any unmatched cells with preset synapse sums
     miss_stats = post_cnt_full <= 0.0
     post_cnt_full[miss_stats] = np.maximum(full_tables["in_syn"][miss_stats], 1.0)
     pre_cnt_full[miss_stats] = np.maximum(full_tables["out_syn"][miss_stats], 0.0)
@@ -1061,15 +1702,15 @@ def build_dendrite_caches(
         d, full_body_ids, pre_branch_full, full_tables["pos_um"], quiet=quiet
     )
 
-    # 6. Parse all downloaded `.swc` skeletons in parallel via ThreadPoolExecutor (numpy releases GIL)
+    # 6. Glob ALL `swc_hubs/*.swc` unioned with `hub_bids` intersected with `full_body_ids` (2,998/2,998!)
     swc_dir = d / "swc_hubs"
-    swc_paths = [(int(bid), swc_dir / f"{int(bid)}.swc") for bid in hub_bids if (swc_dir / f"{int(bid)}.swc").exists()]
+    swc_paths = discover_available_swc_paths(swc_dir, full_body_ids, hub_bids=hub_bids)
     t_parse = time.perf_counter()
     parsed_swc: dict[int, dict[str, Any]] = {}
 
     def _parse_job(item: tuple[int, Path]) -> tuple[int, dict[str, Any] | None]:
         bid, p = item
-        return bid, reduce_swc_to_rall_branches(p, num_branches=NUM_BRANCHES)
+        return bid, reduce_swc_to_2level_branches(p, topology=topo)
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=min(16, max_workers)) as pool:
         for bid, res in pool.map(_parse_job, swc_paths):
@@ -1079,52 +1720,40 @@ def build_dendrite_caches(
     if not quiet:
         print(
             f"[flynet.dendrites] Parsed {len(parsed_swc):,}/{len(swc_paths):,} real 3D .swc hub skeletons "
-            f"in {time.perf_counter() - t_parse:.2f}s"
+            f"({topo}, B={NUM_BRANCHES}) in {time.perf_counter() - t_parse:.2f}s"
         )
 
-    # 7. Calibrate ROI-based Rall cable parameterization for non-SWC neurons using real SWC median
+    # 7. Calibrate neuropil-stratified 8-branch fallback for non-SWC neurons using real SWC medians
     if parsed_swc:
-        swc_g_vals = np.concatenate([r["g_ax_nS"] for r in parsed_swc.values()])
-        swc_med_g_ax = float(np.median(swc_g_vals))
+        swc_gp_vals = np.concatenate([r["g_ax_nS"][:n_primary] for r in parsed_swc.values()])
+        swc_gd_vals = np.concatenate([r["g_ax_nS"][n_primary:] for r in parsed_swc.values()])
+        swc_med_g_prox = float(np.median(swc_gp_vals))
+        swc_med_g_dist = float(np.median(swc_gd_vals))
+        swc_med_g_ax = float(np.median(np.concatenate([swc_gp_vals, swc_gd_vals])))
     else:
-        swc_med_g_ax = 1.80
+        swc_med_g_prox = 8.50
+        swc_med_g_dist = 3.80
+        swc_med_g_ax = 5.50
 
-    # Initialize whole-CNS arrays from `body-stats` + 4-pathway EM arbor distributions
-    branch_syn_sum = np.maximum(np.sum(syn_in_full, axis=1, keepdims=True), 1.0)
-    branch_syn_frac_full = (syn_in_full / branch_syn_sum).astype(np.float32)
-
-    # Capacitance fraction f_{C,b}: weighted blend of EM pathway input distribution + smooth baseline
-    cap_raw = syn_in_full + 0.12 * branch_syn_sum
-    cap_frac_full = (cap_raw / np.maximum(np.sum(cap_raw, axis=1, keepdims=True), 1e-6)).astype(np.float32)
-    cap_frac_full = np.maximum(cap_frac_full, MIN_BRANCH_CAP_FRAC)
-    cap_frac_full /= np.sum(cap_frac_full, axis=1, keepdims=True)
-
-    # Electrotonic axial coupling conductance g_{ax,b} (nS) for non-SWC neurons:
-    # Scales with arbor conductance (post PSD count & FlyCellAtlas g_ld) and inversely with
-    # 3D electrotonic path distance `dist_in_full` (longer distal arbors -> tighter isolation!).
-    g_ld_full = full_tables["g_ld"].astype(np.float32)
-    arbor_size_scale = np.clip((np.log1p(post_cnt_full) / math.log1p(600.0)) ** 0.55, 0.55, 2.2)
-    dist_clipped = np.clip(dist_in_full, 12.0, 260.0)
-    # Reference 50 um branch length gives ~swc_med_g_ax * arbor_scale
-    g_ax_full = (
-        swc_med_g_ax
-        * arbor_size_scale[:, None]
-        * (50.0 / dist_clipped) ** 0.65
-        * (0.65 + 0.70 * cap_frac_full * NUM_BRANCHES / 2.0)
+    cap_frac_full, g_ax_full, centroid_full, branch_syn_frac_full = _build_non_swc_fallback_2level(
+        syn_in_full=syn_in_full,
+        cent_in_full=cent_in_full,
+        dist_in_full=dist_in_full,
+        pos_um=full_tables["pos_um"],
+        post_cnt_full=post_cnt_full,
+        g_ld_full=full_tables["g_ld"],
+        swc_med_g_prox=swc_med_g_prox,
+        topology=topo,
     )
-    # Anchor mildly to FlyCellAtlas dendritic leak scale so small KCs & giant DNs stay in physical RC range
-    g_ax_full = np.clip(g_ax_full * np.clip(g_ld_full[:, None] / 0.65, 0.55, 2.5), MIN_G_AX_NS, MAX_G_AX_NS).astype(np.float32)
 
-    centroid_full = cent_in_full.astype(np.float32)
     has_swc_full = np.zeros(n_full, dtype=np.uint8)
     has_roi_full = (np.sum(syn_in_full > 0.0, axis=1) > 0).astype(np.uint8)
-    # Every neuron with body-stats PSDs also counts as ROI-branched
     has_roi_full[post_cnt_full > 0.0] = 1
     swc_len_full = np.zeros(n_full, dtype=np.float32)
     swc_area_full = np.zeros(n_full, dtype=np.float32)
     swc_strahler_full = np.zeros(n_full, dtype=np.uint8)
 
-    # Overlay exact real 3D `.swc` Rall equivalent cable parameters onto all parsed hub neurons!
+    # Overlay exact real 3D `.swc` 2-level Rall cable parameters onto all parsed hub neurons!
     bid_to_full_idx = {int(b): i for i, b in enumerate(full_body_ids)}
     for bid, res in parsed_swc.items():
         idx = bid_to_full_idx.get(bid, -1)
@@ -1141,7 +1770,7 @@ def build_dendrite_caches(
         swc_area_full[idx] = float(res["total_area_um2"])
         swc_strahler_full[idx] = int(res["max_strahler"])
 
-    # 8. Slice & save compact compressed `.npz` caches for every requested preset
+    # 8. Slice & save compact compressed Schema v2 `.npz` caches for every requested preset
     preset_reports: dict[str, Any] = {}
     for preset in presets:
         p_npz, _ = preset_cache_paths(preset, d)
@@ -1153,13 +1782,20 @@ def build_dendrite_caches(
         p_idx = np.array([bid_to_full_idx[int(b)] for b in p_bids], dtype=np.int32)
 
         out_p = dendrite_cache_path(preset, d)
+        pre_b_p = pre_branch_full[p_idx]
         np.savez_compressed(
             str(out_p),
             schema_version=np.array([DENDRITE_CACHE_SCHEMA_VERSION], dtype=np.int32),
             n_neurons=np.array([len(p_bids)], dtype=np.int32),
             n_branches=np.array([NUM_BRANCHES], dtype=np.int32),
+            n_primary_branches=np.array([n_primary], dtype=np.int32),
+            topology=np.array([topo], dtype="<U8"),
+            branch_parent_id=parent_id_arr,
+            branch_names=branch_names_arr,
+            pathway_names=pathway_names_arr,
             body_ids=p_bids,
-            pre_branch_id=pre_branch_full[p_idx],
+            pre_branch_id=pre_b_p,
+            pre_to_branch_id=pre_b_p,
             branch_cap_frac=cap_frac_full[p_idx],
             branch_g_ax_nS=g_ax_full[p_idx],
             branch_centroid_um=centroid_full[p_idx],
@@ -1175,26 +1811,38 @@ def build_dendrite_caches(
         size_mb = out_p.stat().st_size / (1024 * 1024)
         n_swc_p = int(has_swc_full[p_idx].sum())
         n_roi_p = int(has_roi_full[p_idx].sum())
-        mean_g_p = float(g_ax_full[p_idx].mean())
+        g_p = g_ax_full[p_idx]
+        mean_gp = float(g_p[:, :n_primary].mean())
+        mean_gd = float(g_p[:, n_primary:].mean())
         preset_reports[preset] = {
             "path": str(out_p),
             "size_mb": round(size_mb, 3),
+            "topology": topo,
+            "n_branches": NUM_BRANCHES,
             "n_neurons": int(len(p_bids)),
             "n_swc_hubs": n_swc_p,
             "n_roi_branched": n_roi_p,
-            "mean_g_ax_nS": round(mean_g_p, 4),
+            "mean_g_ax_prox_nS": round(mean_gp, 4),
+            "mean_g_ax_dist_nS": round(mean_gd, 4),
+            "mean_g_ax_nS": round(float(g_p.mean()), 4),
         }
         if not quiet:
             print(
-                f"[flynet.dendrites] Saved {out_p.name} ({size_mb:.2f} MB): "
+                f"[flynet.dendrites] Saved {out_p.name} ({size_mb:.2f} MB, v{DENDRITE_CACHE_SCHEMA_VERSION} {topo}): "
                 f"{len(p_bids):,} neurons, {n_swc_p:,} real .swc hubs, "
-                f"{n_roi_p:,} ROI-branched, mean g_ax={mean_g_p:.3f} nS"
+                f"{n_roi_p:,} ROI-branched, mean g_prox={mean_gp:.2f} / g_dist={mean_gd:.2f} nS"
             )
 
     summary = {
+        "schema_version": DENDRITE_CACHE_SCHEMA_VERSION,
+        "topology": topo,
+        "n_branches": NUM_BRANCHES,
         "hub_selection_counts": hub_counts,
         "swc_download_stats": swc_dl_stats,
+        "n_swc_discovered_total": int(len(swc_paths)),
         "n_swc_parsed_total": int(len(parsed_swc)),
+        "swc_median_g_ax_prox_nS": round(swc_med_g_prox, 4),
+        "swc_median_g_ax_dist_nS": round(swc_med_g_dist, 4),
         "swc_median_g_ax_nS": round(swc_med_g_ax, 4),
         "presets": preset_reports,
         "total_seconds": round(time.perf_counter() - t_all, 2),
@@ -1202,19 +1850,130 @@ def build_dendrite_caches(
     return summary
 
 
+def _upgrade_v1_dendrite_tables(
+    tables: dict[str, np.ndarray],
+    *,
+    topology: str = DEFAULT_TOPOLOGY,
+) -> dict[str, np.ndarray]:
+    """Upgrade a legacy `schema_version == 1` (`B = 4`) dendrite table dict on the fly
+    into a valid `schema_version == 2` (`B = 8`) hierarchical 2-level table dict.
+
+    Splits each `B = 4` branch `35% / 65%` into proximal/distal compartments with
+    `g_dist = 0.42 * g_prox` and `branch_parent_id = [-1, -1, -1, -1, 0, 1, 2, 3]`
+    (or `[-1, -1, 0, 0, 0, 1, 1, 1]` when `topology="2p6d"`).
+    """
+    topo = str(topology).lower()
+    if topo not in VALID_TOPOLOGIES:
+        raise ValueError(f"Unsupported topology '{topology}'; expected one of {VALID_TOPOLOGIES}")
+
+    out = dict(tables)
+    cap_4 = np.asarray(tables["branch_cap_frac"], dtype=np.float64)
+    g_4 = np.asarray(tables["branch_g_ax_nS"], dtype=np.float64)
+    cent_4 = np.asarray(tables["branch_centroid_um"], dtype=np.float64)
+
+    if cap_4.ndim == 2 and cap_4.shape[1] == NUM_PATHWAYS:
+        g_prox_4 = np.clip(g_4, MIN_G_AX_PROX_NS, MAX_G_AX_PROX_NS)
+        g_dist_4 = np.clip(DIST_FALLBACK_TAPER_RATIO * g_prox_4, MIN_G_AX_DIST_NS, MAX_G_AX_DIST_NS)
+        trunk_est = np.mean(cent_4, axis=1, keepdims=True)
+        cent_prox_4 = 0.65 * trunk_est + 0.35 * cent_4
+
+        if topo == "4p4d":
+            cap_8 = np.concatenate(
+                [PROXIMAL_AREA_FRAC * cap_4, DISTAL_AREA_FRAC * cap_4],
+                axis=1,
+            )
+            g_8 = np.concatenate([g_prox_4, g_dist_4], axis=1)
+            cent_8 = np.concatenate([cent_prox_4, cent_4], axis=1)
+        else:
+            f0 = cap_4[:, 0] + cap_4[:, 1]
+            f1 = cap_4[:, 2] + cap_4[:, 3]
+            cap_8 = np.stack(
+                [
+                    PROXIMAL_AREA_FRAC * f0,
+                    PROXIMAL_AREA_FRAC * f1,
+                    DISTAL_AREA_FRAC * (0.40 * cap_4[:, 0] + 0.10 * f0),
+                    DISTAL_AREA_FRAC * (0.40 * cap_4[:, 1] + 0.10 * f0),
+                    DISTAL_AREA_FRAC * (0.40 * f0),
+                    DISTAL_AREA_FRAC * (0.40 * cap_4[:, 2] + 0.10 * f1),
+                    DISTAL_AREA_FRAC * (0.40 * cap_4[:, 3] + 0.10 * f1),
+                    DISTAL_AREA_FRAC * (0.40 * f1),
+                ],
+                axis=1,
+            )
+            gp0 = 0.5 * (g_prox_4[:, 0] + g_prox_4[:, 1])
+            gp1 = 0.5 * (g_prox_4[:, 2] + g_prox_4[:, 3])
+            gd0 = 0.5 * (g_dist_4[:, 0] + g_dist_4[:, 1])
+            gd1 = 0.5 * (g_dist_4[:, 2] + g_dist_4[:, 3])
+            g_8 = np.stack(
+                [gp0, gp1, g_dist_4[:, 0], g_dist_4[:, 1], gd0, g_dist_4[:, 2], g_dist_4[:, 3], gd1],
+                axis=1,
+            )
+            cp0 = 0.5 * (cent_prox_4[:, 0] + cent_prox_4[:, 1])
+            cp1 = 0.5 * (cent_prox_4[:, 2] + cent_prox_4[:, 3])
+            cd0 = 0.5 * (cent_4[:, 0] + cent_4[:, 1])
+            cd1 = 0.5 * (cent_4[:, 2] + cent_4[:, 3])
+            cent_8 = np.stack(
+                [cp0, cp1, cent_4[:, 0], cent_4[:, 1], cd0, cent_4[:, 2], cent_4[:, 3], cd1],
+                axis=1,
+            )
+
+        out["branch_cap_frac"] = _normalize_cap_frac_with_floor(cap_8, min_frac=MIN_BRANCH_CAP_FRAC).astype(np.float32)
+        out["branch_g_ax_nS"] = g_8.astype(np.float32)
+        out["branch_centroid_um"] = cent_8.astype(np.float32)
+
+    n_primary = 4 if topo == "4p4d" else 2
+    out["schema_version"] = np.array([DENDRITE_CACHE_SCHEMA_VERSION], dtype=np.int32)
+    out["n_branches"] = np.array([NUM_BRANCHES], dtype=np.int32)
+    out["n_primary_branches"] = np.array([n_primary], dtype=np.int32)
+    out["topology"] = np.array([topo], dtype="<U8")
+    out["branch_parent_id"] = branch_parent_id_for_topology(topo)
+    out["branch_names"] = np.asarray(branch_names_for_topology(topo), dtype="<U32")
+    out["pathway_names"] = np.asarray(PATHWAY_NAMES, dtype="<U32")
+    if "pre_to_branch_id" not in out and "pre_branch_id" in out:
+        out["pre_to_branch_id"] = out["pre_branch_id"].astype(np.uint8, copy=False)
+    return out
+
+
+def _raw_dendrite_build_inputs_available(data_dir: Path) -> bool:
+    """Return True if raw `full_malecns` preset + `connectome-weights` exist for cache rebuild."""
+    full_npz_p, _ = preset_cache_paths("full_malecns", data_dir)
+    w_path = data_dir / MALECNS_FILES["weights"]
+    return full_npz_p.exists() and w_path.exists()
+
+
 def load_dendrite_tables(
     preset: PresetName,
     data_dir: Path | str | None = None,
     *,
     auto_build: bool = False,
+    force_rebuild: bool = False,
+    topology: str = DEFAULT_TOPOLOGY,
 ) -> dict[str, np.ndarray]:
-    """Load compiled `flynet_3d_dendrites_<preset>.npz` tables for `MultiBranchDendriticTree`."""
-    p = dendrite_cache_path(preset, data_dir)
-    if not p.exists():
+    """Load compiled `flynet_3d_dendrites_<preset>.npz` tables for `MultiBranchDendriticTree`.
+
+    - Rebuilds on disk when `force_rebuild=True` or when `auto_build=True` and the cache
+      is missing or has `schema_version < 2` (when raw MaleCNS inputs are present).
+    - Cleanly auto-upgrades any legacy `schema_version == 1` (`B = 4`) cache on the fly
+      into `schema_version == 2` (`B = 8`) when loaded without rebuilding.
+    """
+    d = resolve_data_dir(data_dir)
+    p = dendrite_cache_path(preset, d)
+
+    if force_rebuild:
+        build_dendrite_caches(
+            data_dir=d,
+            presets=(preset,),
+            topology=topology,
+            download_stats=False,
+            download_swc=False,
+            quiet=True,
+        )
+    elif not p.exists():
         if auto_build:
             build_dendrite_caches(
-                data_dir=data_dir,
+                data_dir=d,
                 presets=(preset,),
+                topology=topology,
                 download_stats=False,
                 download_swc=False,
                 quiet=True,
@@ -1224,14 +1983,43 @@ def load_dendrite_tables(
                 f"Missing compiled 3D dendrite cache: {p}\n"
                 "Run `python -m flynet.data.dendrite_builder --all` to download and build."
             )
-    npz = np.load(str(p), allow_pickle=False)
-    return {k: npz[k] for k in npz.files}
+
+    with np.load(str(p), allow_pickle=False) as npz:
+        tables = {k: npz[k] for k in npz.files}
+
+    ver = int(tables["schema_version"][0]) if "schema_version" in tables else 1
+    if ver < DENDRITE_CACHE_SCHEMA_VERSION:
+        if auto_build and _raw_dendrite_build_inputs_available(d):
+            build_dendrite_caches(
+                data_dir=d,
+                presets=(preset,),
+                topology=topology,
+                download_stats=False,
+                download_swc=False,
+                quiet=True,
+            )
+            with np.load(str(p), allow_pickle=False) as npz:
+                tables = {k: npz[k] for k in npz.files}
+        else:
+            tables = _upgrade_v1_dendrite_tables(tables, topology=topology)
+
+    # Ensure Schema v2 metadata keys are always populated
+    if "branch_parent_id" not in tables:
+        tables["branch_parent_id"] = branch_parent_id_for_topology(topology)
+    if "pre_to_branch_id" not in tables and "pre_branch_id" in tables:
+        tables["pre_to_branch_id"] = tables["pre_branch_id"].astype(np.uint8, copy=False)
+    if "pathway_names" not in tables:
+        tables["pathway_names"] = np.asarray(PATHWAY_NAMES, dtype="<U32")
+    if "branch_names" not in tables:
+        topo_loaded = str(tables["topology"][0]) if "topology" in tables else topology
+        tables["branch_names"] = np.asarray(branch_names_for_topology(topo_loaded), dtype="<U32")
+    return tables
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="flynet-dendrites",
-        description="Download Janelia MaleCNS v1.0 3D .swc hub skeletons + body-stats and compile multi-branch dendrite caches.",
+        description="Download Janelia MaleCNS v1.0 3D .swc hub skeletons + body-stats and compile Schema v2 8-branch dendrite caches.",
     )
     parser.add_argument("--data-dir", type=str, default=None, help="Target MaleCNS data directory")
     parser.add_argument("--all", action="store_true", help="Download body-stats + SWC hubs and compile all 3 presets")
@@ -1239,6 +2027,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--download-swc", action="store_true", help="Download ~3,000 real .swc hub skeletons")
     parser.add_argument("--build", action="store_true", help="Compile flynet_3d_dendrites_<preset>.npz caches")
     parser.add_argument("--preset", type=str, choices=list(VALID_PRESETS), default=None, help="Compile a single preset")
+    parser.add_argument(
+        "--topology",
+        type=str,
+        choices=list(VALID_TOPOLOGIES),
+        default=DEFAULT_TOPOLOGY,
+        help="Hierarchical 2-level branch topology: 4p4d (default) or 2p6d",
+    )
     parser.add_argument("--workers", type=int, default=32, help="Download worker threads (default: 32)")
     parser.add_argument("--force", action="store_true", help="Force re-download of cached files")
     args = parser.parse_args(argv)
@@ -1250,6 +2045,7 @@ def main(argv: list[str] | None = None) -> int:
     summary = build_dendrite_caches(
         data_dir=args.data_dir,
         presets=presets,
+        topology=args.topology,
         download_stats=(args.all or args.download_stats),
         download_swc=(args.all or args.download_swc),
         max_workers=args.workers,

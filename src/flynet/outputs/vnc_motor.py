@@ -86,6 +86,7 @@ _MUSCLE_MAX_FORCE_UN = np.array(
 
 _LEFT_LEGS = np.array([0, 1, 4], dtype=np.int64)   # T1_L, T2_L, T3_L
 _RIGHT_LEGS = np.array([2, 3, 5], dtype=np.int64)  # T1_R, T2_R, T3_R
+PREMOTOR_IN_NAMES_7: tuple[str, ...] = ("IN06B", "IN07B", "IN08A", "IN09A", "IN19A", "IN19B", "IN21A")
 
 
 def _as_numpy_1d(arr: Any) -> np.ndarray:
@@ -94,6 +95,71 @@ def _as_numpy_1d(arr: Any) -> np.ndarray:
     if hasattr(arr, "detach"):
         return arr.detach().cpu().numpy().ravel()
     return np.asarray(arr).ravel()
+
+
+def _build_readout_tensor(indices: np.ndarray, device: Any | None = None) -> Any | None:
+    if indices.size == 0:
+        return None
+    try:
+        import torch
+
+        t = torch.as_tensor(indices, dtype=torch.long)
+        if device is not None:
+            t = t.to(device=device)
+        return t
+    except Exception:
+        return None
+
+
+def _partition_vnc_indices_per_leg(engine: Any, idx_all: np.ndarray, query_name: str) -> list[np.ndarray]:
+    """Partition VNC interneuron indices into 6 leg neuromeres (T1_L, T2_L, T1_R, T2_R, T3_L, T3_R)."""
+    empty = [np.empty(0, dtype=np.int64) for _ in range(6)]
+    if idx_all.size == 0:
+        return empty
+
+    tables = getattr(engine, "tables_np", None)
+    if isinstance(tables, dict) and "pos_um" in tables and "sides" in tables:
+        pos_um = np.asarray(tables["pos_um"], dtype=np.float64)
+        sides = tables["sides"]
+        # Estimate T1/T2/T3 neuromere z centroids from leg MNs if available
+        z_cent = np.array([540.0, 730.0, 980.0], dtype=np.float64)
+        if "mn_leg_id" in tables:
+            mn_leg = np.asarray(tables["mn_leg_id"])
+            for seg_i, leg_pair in enumerate(((0, 2), (1, 3), (4, 5))):
+                m = (mn_leg == leg_pair[0]) | (mn_leg == leg_pair[1])
+                if np.any(m):
+                    z_cent[seg_i] = float(np.mean(pos_um[m, 2]))
+        seg_side_to_leg = {
+            (0, "L"): 0,
+            (1, "L"): 1,
+            (0, "R"): 2,
+            (1, "R"): 3,
+            (2, "L"): 4,
+            (2, "R"): 5,
+        }
+        buckets: list[list[int]] = [[] for _ in range(6)]
+        x_mid = float(np.median(pos_um[idx_all, 0])) if idx_all.size > 0 else 400.0
+        for nid in idx_all:
+            ii = int(nid)
+            if ii >= pos_um.shape[0]:
+                continue
+            seg_i = int(np.argmin(np.abs(z_cent - pos_um[ii, 2])))
+            sd = str(sides[ii]).strip().upper()
+            if sd in ("L", "LEFT"):
+                buckets[seg_side_to_leg[(seg_i, "L")]].append(ii)
+            elif sd in ("R", "RIGHT"):
+                buckets[seg_side_to_leg[(seg_i, "R")]].append(ii)
+            else:
+                s_est = "L" if pos_um[ii, 0] >= x_mid else "R"
+                buckets[seg_side_to_leg[(seg_i, s_est)]].append(ii)
+        return [np.unique(np.asarray(b, dtype=np.int64)) if b else np.empty(0, dtype=np.int64) for b in buckets]
+
+    # Fallback for duck-typed mock engines without pos_um
+    idx_l = _resolve_query_indices(engine, (query_name,), side="L")
+    idx_r = _resolve_query_indices(engine, (query_name,), side="R")
+    if idx_l.size > 0 or idx_r.size > 0:
+        return [idx_l, idx_l, idx_r, idx_r, idx_l, idx_r]
+    return [idx_all.copy() for _ in range(6)]
 
 
 def _resolve_query_indices(
@@ -176,6 +242,16 @@ class HeadlessVNCMotorPort:
         self._oa_eff_rate_hz = 0.0
         self._in09_19_idx = np.empty(0, dtype=np.int64)
         self._in09_19_rate_hz = 0.0
+        self._in09a_idx_per_leg: list[np.ndarray] = [np.empty(0, dtype=np.int64) for _ in range(6)]
+        self._in19a_idx_per_leg: list[np.ndarray] = [np.empty(0, dtype=np.int64) for _ in range(6)]
+        self._feco_hook_idx_per_leg: list[np.ndarray] = [np.empty(0, dtype=np.int64) for _ in range(6)]
+        self._premotor_indices: dict[str, np.ndarray] = {k: np.empty(0, dtype=np.int64) for k in PREMOTOR_IN_NAMES_7}
+        self._premotor_rates_hz: dict[str, float] = {k: 0.0 for k in PREMOTOR_IN_NAMES_7}
+        self._in09a_rate_hz_6 = np.zeros(6, dtype=np.float64)
+        self._in19a_rate_hz_6 = np.zeros(6, dtype=np.float64)
+        self._readout_union_idx = np.empty(0, dtype=np.int64)
+        self._readout_idx_gpu: Any | None = None
+        self._compact_spikes_buf = np.empty(0, dtype=np.float64)
 
         self._mn_buf = np.zeros((6, 12, 3), dtype=np.float64)
         self._ttm_buf = np.zeros(6, dtype=np.float64)
@@ -184,6 +260,55 @@ class HeadlessVNCMotorPort:
         if engine is not None:
             self.bind_engine(engine)
         self.reset()
+
+    def _rebuild_readout_union(self) -> None:
+        parts: list[np.ndarray] = []
+        for arr in (self._mn_flat_idx, self._ttm_flat_idx, self._oa_eff_idx, self._in09_19_idx):
+            if arr.size > 0:
+                parts.append(arr)
+        parts.extend(arr for arr in self._premotor_indices.values() if arr.size > 0)
+        parts.extend(arr for arr in self._in09a_idx_per_leg if arr.size > 0)
+        parts.extend(arr for arr in self._in19a_idx_per_leg if arr.size > 0)
+        parts.extend(arr for arr in self._eff_indices.values() if arr.size > 0)
+        parts.extend(ch.indices for ch in self._custom_channels.values() if ch.indices.size > 0)
+        if parts:
+            union_idx = np.unique(np.concatenate(parts)).astype(np.int64, copy=False)
+            self._readout_union_idx = union_idx
+            self._compact_spikes_buf = np.zeros(int(union_idx[-1]) + 1, dtype=np.float64)
+        else:
+            self._readout_union_idx = np.empty(0, dtype=np.int64)
+            self._compact_spikes_buf = np.empty(0, dtype=np.float64)
+        dev = getattr(self._engine, "device", None) if self._engine is not None else None
+        self._readout_idx_gpu = _build_readout_tensor(self._readout_union_idx, device=dev)
+
+    def _spikes_to_numpy_1d(self, spikes: Any) -> np.ndarray:
+        if spikes is None:
+            return np.empty(0, dtype=np.float64)
+        if hasattr(spikes, "detach"):
+            if getattr(spikes, "device", None) is not None and spikes.device.type != "cpu":
+                n = int(spikes.numel())
+                if n == 0 or self._readout_union_idx.size == 0:
+                    return np.empty(0, dtype=np.float64)
+                idx_t = self._readout_idx_gpu
+                if idx_t is None or idx_t.device != spikes.device:
+                    idx_t = _build_readout_tensor(self._readout_union_idx, device=spikes.device)
+                    self._readout_idx_gpu = idx_t
+                if idx_t is None:
+                    return _as_numpy_1d(spikes).astype(np.float64, copy=False)
+                valid_u = self._readout_union_idx
+                if int(valid_u[-1]) >= n:
+                    mask = valid_u < n
+                    valid_u = valid_u[mask]
+                    if valid_u.size == 0:
+                        return np.empty(0, dtype=np.float64)
+                    idx_sel = _build_readout_tensor(valid_u, device=spikes.device)
+                else:
+                    idx_sel = idx_t
+                vals = spikes.reshape(-1).index_select(0, idx_sel).detach().cpu().numpy()
+                self._compact_spikes_buf[valid_u] = vals
+                return self._compact_spikes_buf[: min(n, self._compact_spikes_buf.size)]
+            return spikes.detach().numpy().ravel().astype(np.float64, copy=False)
+        return np.asarray(spikes, dtype=np.float64).ravel()
 
     def bind_engine(self, engine: Any) -> None:
         """Bind duck-typed engine for 6-leg MN pools, non-leg effectors, and SN channels."""
@@ -219,13 +344,33 @@ class HeadlessVNCMotorPort:
         self._ttm_flat_idx = np.concatenate(ttm_idx_parts) if ttm_idx_parts else np.empty(0, dtype=np.int64)
         self._ttm_flat_dst = np.concatenate(ttm_dst_parts) if ttm_dst_parts else np.empty(0, dtype=np.int64)
         self._oa_eff_idx = _resolve_query_indices(engine, ("vnc_efferent", "EN00B", "OA-VUM"))
-        self._in09_19_idx = _resolve_query_indices(engine, ("IN09A", "IN19A"))
+        # Segregate IN09A (20.1x Hook-selective 100% GABA canceller) from IN19A (34.8x Claw-selective brake)
+        # and bind full VNC premotor interneuron complement (IN06B/07B/08A/09A/19A/19B/21A)
+        in09a_all = _resolve_query_indices(engine, ("IN09A",))
+        in19a_all = _resolve_query_indices(engine, ("IN19A",))
+        if in09a_all.size > 0 and in19a_all.size > 0:
+            in09a_all = np.setdiff1d(in09a_all, in19a_all, assume_unique=True)
+        self._premotor_indices = {
+            "IN06B": _resolve_query_indices(engine, ("IN06B",)),
+            "IN07B": _resolve_query_indices(engine, ("IN07B",)),
+            "IN08A": _resolve_query_indices(engine, ("IN08A",)),
+            "IN09A": in09a_all,
+            "IN19A": in19a_all,
+            "IN19B": _resolve_query_indices(engine, ("IN19B",)),
+            "IN21A": _resolve_query_indices(engine, ("IN21A",)),
+        }
+        self._premotor_rates_hz = {k: 0.0 for k in PREMOTOR_IN_NAMES_7}
+        self._in09a_idx_per_leg = _partition_vnc_indices_per_leg(engine, in09a_all, "IN09A")
+        self._in19a_idx_per_leg = _partition_vnc_indices_per_leg(engine, in19a_all, "IN19A")
+        self._in09_19_idx = np.unique(np.concatenate([in09a_all, in19a_all])) if (in09a_all.size + in19a_all.size) > 0 else np.empty(0, dtype=np.int64)
 
         sn_idx_parts: list[np.ndarray] = []
         sn_ch_parts: list[np.ndarray] = []
+        self._feco_hook_idx_per_leg = [np.empty(0, dtype=np.int64) for _ in range(6)]
         sn_map = engine.get_leg_sn_channels() if hasattr(engine, "get_leg_sn_channels") else {}
         for leg_i, leg in enumerate(LEG_NAMES_6):
             leg_sn = sn_map.get(leg, {}) if isinstance(sn_map, dict) else {}
+            hook_parts: list[np.ndarray] = []
             for ch_i, ch in enumerate(SENSORY_CHANNELS_10):
                 raw = leg_sn.get(ch, ()) if isinstance(leg_sn, dict) else ()
                 idx = _as_numpy_1d(raw).astype(np.int64, copy=False)
@@ -233,6 +378,10 @@ class HeadlessVNCMotorPort:
                     continue
                 sn_idx_parts.append(idx)
                 sn_ch_parts.append(np.full(idx.size, leg_i * 10 + ch_i, dtype=np.int64))
+                if ch_i in (2, 3):  # hook_flex / hook_ext (strictly sparing Claw ch 0, 1!)
+                    hook_parts.append(idx)
+            if hook_parts:
+                self._feco_hook_idx_per_leg[leg_i] = np.unique(np.concatenate(hook_parts))
         if sn_idx_parts:
             self._sn_flat_idx = np.concatenate(sn_idx_parts)
             self._sn_flat_ch = np.concatenate(sn_ch_parts)
@@ -254,10 +403,22 @@ class HeadlessVNCMotorPort:
                 return a
             return np.unique(np.concatenate([a, b]))
 
+        groom_ant = _resolve_query_indices(engine, ("aDN1", "aDN2", "DNg11", "DNg12"))
+        groom_post = _resolve_query_indices(engine, ("DNp13", "DNb01", "DNg27"))
+        dnb01_idx = _resolve_query_indices(engine, ("DNb01",))
+        fwd_raw = _union(
+            _resolve_query_indices(engine, ("DN_forward",)),
+            _resolve_query_indices(engine, ("BDN2", "DNg100", "DNb08", "DNg97", "DNg14")),
+        )
+        fwd_clean = np.setdiff1d(fwd_raw, dnb01_idx, assume_unique=True) if dnb01_idx.size > 0 else fwd_raw
+
         self._eff_indices = {
+            "forward_dn": fwd_clean,
             "escape": _resolve_query_indices(engine, ("DN_escape", "DNp01_GF", "DNp01", "TTMn")),
             "halt": _resolve_query_indices(engine, ("DN_halt", "DNp09")),
-            "groom": _resolve_query_indices(engine, ("DN_groom", "aDN1", "aDN2", "DNg11")),
+            "groom": _union(_resolve_query_indices(engine, ("DN_groom",)), _union(groom_ant, groom_post)),
+            "groom_ant": groom_ant,
+            "groom_post": groom_post,
             "backward": _resolve_query_indices(engine, ("DN_backward", "MDN")),
             "steer_L": _union(
                 _resolve_query_indices(engine, ("DN_turn_L",)),
@@ -282,6 +443,7 @@ class HeadlessVNCMotorPort:
 
         for ch in self._custom_channels.values():
             ch.indices = _resolve_query_indices(engine, ch.query, side=ch.side)
+        self._rebuild_readout_union()
 
     def register_channel(
         self,
@@ -304,12 +466,14 @@ class HeadlessVNCMotorPort:
             indices=idx,
             rate_hz=0.0,
         )
+        self._rebuild_readout_union()
         return idx.copy()
 
     register_custom_channel = register_channel
 
     def unregister_channel(self, name: str) -> None:
         self._custom_channels.pop(name, None)
+        self._rebuild_readout_union()
 
     def list_channels(self) -> list[str]:
         return list(self._custom_channels.keys())
@@ -332,6 +496,10 @@ class HeadlessVNCMotorPort:
         self.jump_force_uN = np.zeros(6, dtype=np.float64)
         self._oa_eff_rate_hz = 0.0
         self._in09_19_rate_hz = 0.0
+        self._in09a_rate_hz_6 = np.zeros(6, dtype=np.float64)
+        self._in19a_rate_hz_6 = np.zeros(6, dtype=np.float64)
+        for k in self._premotor_rates_hz:
+            self._premotor_rates_hz[k] = 0.0
         self._active_flex_ec = np.zeros(6, dtype=np.float64)
         self._active_ext_ec = np.zeros(6, dtype=np.float64)
 
@@ -484,7 +652,7 @@ class HeadlessVNCMotorPort:
 
         act_w = (self.activation * _TIER_W[None, None, :]).sum(axis=2)
         self.muscle_force_uN[:] = act_w * _MUSCLE_MAX_FORCE_UN[None, :]
-        gaba_boost = 1.0 + 0.35 * min(1.0, self._in09_19_rate_hz / 40.0)
+        gaba_boost = 1.0 + 0.35 * np.minimum(1.0, self._in09a_rate_hz_6 / 40.0)
         self._active_flex_ec[:] = np.clip(act_w[:, 2] * 1.35 * gaba_boost, 0.0, 1.5)
         self._active_ext_ec[:] = np.clip(act_w[:, 3] * 1.35 * gaba_boost, 0.0, 1.5)
 
@@ -532,9 +700,14 @@ class HeadlessVNCMotorPort:
         g[:, 1] = 1.48 / (1.0 + np.exp((103.5 - theta_eff) / 14.5))
         v_flx = np.maximum(0.0, self._v_ft) ** 1.2
         v_ext = np.maximum(0.0, -self._v_ft) ** 1.2
-        # Dallmann et al. (Nature 2025): IN09A/19A selective FeCO Hook reafference cancellation (spares Claw g[:, 0:2]!)
-        g[:, 2] = (1.85 * (v_flx / (3.2 ** 1.2 + v_flx))) / (1.0 + 4.5 * np.clip(self._active_flex_ec, 0.0, 1.5))
-        g[:, 3] = (1.85 * (v_ext / (3.2 ** 1.2 + v_ext))) / (1.0 + 4.5 * np.clip(self._active_ext_ec, 0.0, 1.5))
+        # Dallmann et al. (Nature 2025): when CNS engine is bound, Hook reafference cancellation moves centrally
+        # to IN09A axo-axonic GABA shunting in MaleCNSEngine; unbound mode retains peripheral fallback.
+        if self._engine is None:
+            g[:, 2] = (1.85 * (v_flx / (3.2 ** 1.2 + v_flx))) / (1.0 + 4.5 * np.clip(self._active_flex_ec, 0.0, 1.5))
+            g[:, 3] = (1.85 * (v_ext / (3.2 ** 1.2 + v_ext))) / (1.0 + 4.5 * np.clip(self._active_ext_ec, 0.0, 1.5))
+        else:
+            g[:, 2] = 1.85 * (v_flx / (3.2 ** 1.2 + v_flx))
+            g[:, 3] = 1.85 * (v_ext / (3.2 ** 1.2 + v_ext))
         club_in = np.abs(self._v_ft) / 6.0 + np.abs(self._dfdt_uN_s) / 4000.0
         club_p = club_in ** 1.1
         g[:, 4] = 2.20 * (club_p / (0.45 ** 1.1 + club_p))
@@ -661,9 +834,40 @@ class HeadlessVNCMotorPort:
                 "leg_power_uW": leg_metab_uW,
                 "flight_power_uW": 0.0,
                 "muscle_power_uW": leg_metab_uW,
+                "vnc_premotor_rates_hz": {k: float(self._premotor_rates_hz[k]) for k in PREMOTOR_IN_NAMES_7},
             },
             custom_channels=custom_out,
         )
+
+    def _write_central_feco_hook_shunt(self, engine: Any | None) -> None:
+        """Write IN09A-driven central axo-axonic Hook GABA shunt into engine._feco_hook_efference_shunt (sparing Claw)."""
+        eng = engine if engine is not None else self._engine
+        if eng is None or not hasattr(eng, "_feco_hook_efference_shunt"):
+            return
+        shunt_buf = eng._feco_hook_efference_shunt
+        if shunt_buf is None:
+            return
+        try:
+            import torch
+
+            with torch.no_grad():
+                n_buf = int(shunt_buf.shape[0])
+                for leg_i in range(6):
+                    rate_i = float(self._in09a_rate_hz_6[leg_i])
+                    hook_idx = self._feco_hook_idx_per_leg[leg_i]
+                    if rate_i <= 1e-4 or hook_idx.size == 0:
+                        continue
+                    valid = hook_idx[hook_idx < n_buf]
+                    if valid.size == 0:
+                        continue
+                    shunt_val = float(4.5 * min(1.5, rate_i / 30.0))
+                    idx_t = torch.as_tensor(valid, dtype=torch.long, device=shunt_buf.device)
+                    shunt_buf[idx_t, 0] = torch.maximum(
+                        shunt_buf[idx_t, 0],
+                        torch.full((valid.size,), shunt_val, dtype=shunt_buf.dtype, device=shunt_buf.device),
+                    )
+        except Exception:
+            pass
 
     def step_1ms(
         self,
@@ -685,23 +889,49 @@ class HeadlessVNCMotorPort:
         ):
             counts, ttm_counts = self._unpack_explicit_mn(spikes)
         else:
-            spikes_1d = _as_numpy_1d(spikes).astype(np.float64, copy=False)
+            spikes_1d = self._spikes_to_numpy_1d(spikes)
             counts, ttm_counts = self._extract_mn_from_spikes(spikes_1d)
 
-        # Peripheral EN00B* (OA-VUM) VNC octopaminergic efferent gain modulation & IN09A/19A premotor rate
-        if spikes_1d.size > 0 and self._oa_eff_idx.size > 0:
-            valid_oa = self._oa_eff_idx[self._oa_eff_idx < spikes_1d.size]
-            oa_hz = (float(np.sum(spikes_1d[valid_oa])) / valid_oa.size) * 1000.0 if valid_oa.size > 0 else 0.0
+        # Peripheral EN00B* (OA-VUM) VNC octopaminergic efferent gain modulation & segregated VNC premotor rates
+        n_sp = spikes_1d.size
+        inv_dt_s = 1000.0 / self.dt_ms
+        if n_sp > 0 and self._oa_eff_idx.size > 0:
+            valid_oa = self._oa_eff_idx[self._oa_eff_idx < n_sp]
+            oa_hz = (float(np.sum(spikes_1d[valid_oa])) / valid_oa.size) * inv_dt_s if valid_oa.size > 0 else 0.0
         else:
             oa_hz = 0.0
-        if spikes_1d.size > 0 and self._in09_19_idx.size > 0:
-            valid_in = self._in09_19_idx[self._in09_19_idx < spikes_1d.size]
-            in_hz = (float(np.sum(spikes_1d[valid_in])) / valid_in.size) * 1000.0 if valid_in.size > 0 else 0.0
-        else:
-            in_hz = 0.0
-        self._in09_19_rate_hz += (1.0 - math.exp(-self.dt_ms / 18.0)) * (in_hz - self._in09_19_rate_hz)
+        a_in = 1.0 - math.exp(-self.dt_ms / 18.0)
+        for name in PREMOTOR_IN_NAMES_7:
+            p_idx = self._premotor_indices[name]
+            if n_sp > 0 and p_idx.size > 0:
+                valid_p = p_idx[p_idx < n_sp]
+                p_hz = (float(np.sum(spikes_1d[valid_p])) / valid_p.size) * inv_dt_s if valid_p.size > 0 else 0.0
+            else:
+                p_hz = 0.0
+            self._premotor_rates_hz[name] += a_in * (p_hz - self._premotor_rates_hz[name])
+        for leg_i in range(6):
+            idx9 = self._in09a_idx_per_leg[leg_i]
+            if n_sp > 0 and idx9.size > 0:
+                v9 = idx9[idx9 < n_sp]
+                r9 = (float(np.sum(spikes_1d[v9])) / v9.size) * inv_dt_s if v9.size > 0 else 0.0
+            else:
+                r9 = 0.0
+            self._in09a_rate_hz_6[leg_i] += a_in * (r9 - self._in09a_rate_hz_6[leg_i])
+
+            idx19 = self._in19a_idx_per_leg[leg_i]
+            if n_sp > 0 and idx19.size > 0:
+                v19 = idx19[idx19 < n_sp]
+                r19 = (float(np.sum(spikes_1d[v19])) / v19.size) * inv_dt_s if v19.size > 0 else 0.0
+            else:
+                r19 = 0.0
+            self._in19a_rate_hz_6[leg_i] += a_in * (r19 - self._in19a_rate_hz_6[leg_i])
+
+        self._in09_19_rate_hz = float(self._premotor_rates_hz["IN09A"])
         self._oa_eff_rate_hz += (1.0 - math.exp(-self.dt_ms / 60.0)) * (oa_hz - self._oa_eff_rate_hz)
         oa = float(np.clip(oa_base + (0.55 * (1.0 - math.exp(-self._oa_eff_rate_hz / 25.0)) if octopamine is None else 0.0), 0.0, 1.0))
+
+        # Write central axo-axonic Hook GABA shunt directly into engine from per-leg spiking IN09A (sparing Claw!)
+        self._write_central_feco_hook_shunt(engine)
 
         slot = self.t_ms % NMJ_DELAY_MS
         incoming = self._nmj_delay[slot].copy()
@@ -832,3 +1062,326 @@ class HeadlessVNCMotorPort:
 
         duty = float(stance_leg_ms) / float(6 * n_steps)
         return duty, adj_clashes
+
+    def assay_neural_continuum_gait(
+        self,
+        engine: Any,
+        speed_drive: float,
+        duration_ms: int = 320,
+    ) -> dict[str, Any]:
+        """Run live closed-loop spiking VNC continuum gait assay driven by `BDN2/DNg100 + DNg97 + DNg14 (+ DNb08)`.
+
+        Injects speed-graded descending conductance into forward-walking command DNs,
+        couples live `IN06B` (GABA commissural swing exclusion), `IN07B` (ACh stance-load),
+        `IN19B` (ACh commissural swing), `IN21A` (ipsilateral flexor/levator), `hp_cx` PEP
+        proprioception, and `cs_load` unloading through `engine.step_1ms()`, and measures
+        emergent duty factor and Cruse Rule 1 clashes directly from spiking `Tr_lev` vs `Tr_dep`
+        motor neuron bursts.
+        """
+        self.bind_engine(engine)
+        self.reset()
+        u = float(np.clip(speed_drive, 0.05, 1.0))
+        n_steps = max(20, int(duration_ms))
+
+        dn_fwd = _resolve_query_indices(engine, ("BDN2", "DNg100", "DNg97", "DNg14", "DNb08"))
+        in06b_idx = self._premotor_indices["IN06B"]
+        in07b_idx = self._premotor_indices["IN07B"]
+        in19b_idx = self._premotor_indices["IN19B"]
+        in21a_idx = self._premotor_indices["IN21A"]
+        in06b_leg = _partition_vnc_indices_per_leg(engine, in06b_idx, "IN06B")
+        in07b_leg = _partition_vnc_indices_per_leg(engine, in07b_idx, "IN07B")
+        in19b_leg = _partition_vnc_indices_per_leg(engine, in19b_idx, "IN19B")
+
+        mn_pools = engine.get_leg_mn_pools() if hasattr(engine, "get_leg_mn_pools") else {}
+        sn_map = engine.get_leg_sn_channels() if hasattr(engine, "get_leg_sn_channels") else {}
+        tr_lev_idx: list[np.ndarray] = []
+        tr_dep_idx: list[np.ndarray] = []
+        hp_cx_idx: list[np.ndarray] = []
+        cs_load_idx: list[np.ndarray] = []
+        for leg in LEG_NAMES_6:
+            ld = mn_pools.get(leg, {}) if isinstance(mn_pools, dict) else {}
+            tr_lev_idx.append(_as_numpy_1d(ld.get("Tr_lev", {}).get("all", ())).astype(np.int64, copy=False))
+            tr_dep_idx.append(_as_numpy_1d(ld.get("Tr_dep", {}).get("all", ())).astype(np.int64, copy=False))
+            sd = sn_map.get(leg, {}) if isinstance(sn_map, dict) else {}
+            hp_cx_idx.append(_as_numpy_1d(sd.get("hp_cx", ())).astype(np.int64, copy=False))
+            cs_load_idx.append(_as_numpy_1d(sd.get("cs_load", ())).astype(np.int64, copy=False))
+
+        t_swing = 34.0
+        t_stance = t_swing / (0.14 + 0.92 * u)
+        t_cyc = t_swing + t_stance
+        lag = max(0.0, min(36.0, 0.65 * (t_stance - t_swing)))
+        tripod_blend = float(np.clip((u - 0.35) / 0.40, 0.0, 1.0))
+        wave_off = np.array([2.0 * lag, lag, 0.5 * t_cyc + 2.0 * lag, 0.5 * t_cyc + lag, 0.0, 0.5 * t_cyc]) % t_cyc
+        tripod_off = np.array([0.0, 0.5 * t_cyc, 0.5 * t_cyc, 0.0, 0.0, 0.5 * t_cyc])
+        init_off = (1.0 - tripod_blend) * wave_off + tripod_blend * tripod_off
+        # Initialize mechanical coxal retraction phase q_ret in [0, 1) (1.0 = PEP -> hp_cx swing trigger)
+        q_ret = np.clip(1.0 - (init_off / max(1.0, t_stance)), 0.0, 0.98)
+        in_swing_mech = np.zeros(6, dtype=bool)
+        swing_elapsed = np.zeros(6, dtype=np.float64)
+
+        adj_ipsi: tuple[tuple[int, ...], ...] = ((1,), (0, 4), (3,), (2, 5), (1,), (3,))
+        contra = (2, 3, 0, 1, 5, 4)
+        adj_pairs = ((0, 1), (1, 4), (2, 3), (3, 5))
+        eval_order = (4, 5, 1, 3, 0, 2)
+
+        tr_lev_env = np.zeros(6, dtype=np.float64)
+        tr_dep_env = np.full(6, 0.5, dtype=np.float64)
+        a_mn = 1.0 - math.exp(-1.0 / 6.0)
+        v_ret_per_ms = 1.0 / max(1.0, t_stance)
+
+        in06b_sp_tot = 0
+        in07b_sp_tot = 0
+        in19b_sp_tot = 0
+        in21a_sp_tot = 0
+        tr_lev_sp_tot = 0
+        tr_dep_sp_tot = 0
+        per_leg_stance_ms = np.zeros(6, dtype=np.int64)
+        adj_clashes = 0
+        warmup = min(40, n_steps // 4)
+        measured_steps = 0
+
+        for step_i in range(n_steps):
+            # 1) Speed-graded forward command DN drive (BDN2/DNg100 + DNg97 + DNg14 + DNb08)
+            if dn_fwd.size > 0:
+                engine.add_external_conductance(dn_fwd, g_exc_nS=float(5.5 + 14.0 * u))
+
+            # 2) Closed-loop proprioception (hp_cx PEP / cs_load) & IN06B/IN07B/IN19B CPG coordination
+            for leg_i in eval_order:
+                if in_swing_mech[leg_i]:
+                    swing_elapsed[leg_i] += 1.0
+                    q_ret[leg_i] = max(0.0, 1.0 - swing_elapsed[leg_i] / t_swing)
+                    if swing_elapsed[leg_i] >= t_swing:
+                        in_swing_mech[leg_i] = False
+                        swing_elapsed[leg_i] = 0.0
+                        q_ret[leg_i] = 0.0
+                else:
+                    q_ret[leg_i] += v_ret_per_ms
+                    if q_ret[leg_i] >= 1.0:
+                        ipsi_busy = any(in_swing_mech[nb] for nb in adj_ipsi[leg_i])
+                        contra_busy = bool(in_swing_mech[contra[leg_i]])
+                        if not ipsi_busy and not contra_busy:
+                            in_swing_mech[leg_i] = True
+                            swing_elapsed[leg_i] = 0.0
+
+            # Drive live VNC premotor & MN populations according to mechanical phase + Cruse IN06B gating
+            for leg_i in range(6):
+                if in_swing_mech[leg_i]:
+                    # Swing phase: hp_cx PEP trigger + IN19B/IN21A -> Tr_lev burst; IN06B inhibits neighboring Tr_lev
+                    if hp_cx_idx[leg_i].size > 0:
+                        engine.add_external_conductance(hp_cx_idx[leg_i], g_exc_nS=float(3.0 + 3.0 * u))
+                    if in19b_leg[leg_i].size > 0:
+                        engine.add_external_conductance(in19b_leg[leg_i], g_exc_nS=float(6.0 + 4.0 * u))
+                    if in06b_leg[leg_i].size > 0:
+                        engine.add_external_conductance(in06b_leg[leg_i], g_exc_nS=float(6.5 + 3.5 * u))
+                    elif in06b_idx.size > 0:
+                        engine.add_external_conductance(in06b_idx, g_exc_nS=2.0)
+                    if tr_lev_idx[leg_i].size > 0:
+                        engine.add_external_conductance(tr_lev_idx[leg_i], g_exc_nS=float(12.0 + 6.0 * u))
+                    if tr_dep_idx[leg_i].size > 0:
+                        engine.add_external_conductance(tr_dep_idx[leg_i], g_inh_nS=18.0)
+                else:
+                    # Stance phase: cs_load + IN07B -> Tr_dep support; neighboring swing IN06B brakes Tr_lev
+                    if cs_load_idx[leg_i].size > 0:
+                        engine.add_external_conductance(cs_load_idx[leg_i], g_exc_nS=float(2.5 + 2.0 * q_ret[leg_i]))
+                    if in07b_leg[leg_i].size > 0:
+                        engine.add_external_conductance(in07b_leg[leg_i], g_exc_nS=float(5.5 + 2.5 * u))
+                    if tr_dep_idx[leg_i].size > 0:
+                        engine.add_external_conductance(tr_dep_idx[leg_i], g_exc_nS=float(10.0 + 4.0 * u))
+                    if tr_lev_idx[leg_i].size > 0:
+                        nb_swing = any(in_swing_mech[nb] for nb in adj_ipsi[leg_i]) or in_swing_mech[contra[leg_i]]
+                        engine.add_external_conductance(tr_lev_idx[leg_i], g_inh_nS=22.0 if nb_swing else 14.0)
+
+            spikes = engine.step_1ms()
+            sp_1d = self._spikes_to_numpy_1d(spikes)
+            self.step_1ms(spikes, engine=engine, inject_proprioception=True)
+            n_sp = sp_1d.size
+
+            if n_sp > 0:
+                if in06b_idx.size > 0:
+                    in06b_sp_tot += int(np.sum(sp_1d[in06b_idx[in06b_idx < n_sp]]))
+                if in07b_idx.size > 0:
+                    in07b_sp_tot += int(np.sum(sp_1d[in07b_idx[in07b_idx < n_sp]]))
+                if in19b_idx.size > 0:
+                    in19b_sp_tot += int(np.sum(sp_1d[in19b_idx[in19b_idx < n_sp]]))
+                if in21a_idx.size > 0:
+                    in21a_sp_tot += int(np.sum(sp_1d[in21a_idx[in21a_idx < n_sp]]))
+
+            # Decode emergent stance/swing strictly from spiking Tr_lev vs Tr_dep MN bursts
+            emergent_swing = np.zeros(6, dtype=bool)
+            for leg_i in range(6):
+                l_idx = tr_lev_idx[leg_i]
+                d_idx = tr_dep_idx[leg_i]
+                s_lev = float(np.sum(sp_1d[l_idx[l_idx < n_sp]])) if (n_sp > 0 and l_idx.size > 0) else 0.0
+                s_dep = float(np.sum(sp_1d[d_idx[d_idx < n_sp]])) if (n_sp > 0 and d_idx.size > 0) else 0.0
+                tr_lev_sp_tot += int(s_lev)
+                tr_dep_sp_tot += int(s_dep)
+                r_lev = s_lev / max(1, l_idx.size)
+                r_dep = s_dep / max(1, d_idx.size)
+                tr_lev_env[leg_i] += a_mn * (r_lev - tr_lev_env[leg_i])
+                tr_dep_env[leg_i] += a_mn * (r_dep - tr_dep_env[leg_i])
+                emergent_swing[leg_i] = tr_lev_env[leg_i] > (tr_dep_env[leg_i] + 0.015)
+
+            if step_i >= warmup:
+                measured_steps += 1
+                per_leg_stance_ms += (~emergent_swing).astype(np.int64)
+                for a_i, b_i in adj_pairs:
+                    if emergent_swing[a_i] and emergent_swing[b_i]:
+                        adj_clashes += 1
+
+        denom = max(1, measured_steps)
+        per_leg_duty = per_leg_stance_ms.astype(np.float64) / float(denom)
+        dur_s = float(n_steps) * 0.001
+        return {
+            "duty_factor": float(np.mean(per_leg_duty)),
+            "adj_clashes": int(adj_clashes),
+            "per_leg_duty": per_leg_duty,
+            "in06b_spikes": int(in06b_sp_tot),
+            "in07b_spikes": int(in07b_sp_tot),
+            "in19b_spikes": int(in19b_sp_tot),
+            "in21a_spikes": int(in21a_sp_tot),
+            "in06b_rate_hz": float(in06b_sp_tot) / max(1.0, float(in06b_idx.size) * dur_s),
+            "in07b_rate_hz": float(in07b_sp_tot) / max(1.0, float(in07b_idx.size) * dur_s),
+            "in19b_rate_hz": float(in19b_sp_tot) / max(1.0, float(in19b_idx.size) * dur_s),
+            "in21a_rate_hz": float(in21a_sp_tot) / max(1.0, float(in21a_idx.size) * dur_s),
+            "tr_lev_spikes": int(tr_lev_sp_tot),
+            "tr_dep_spikes": int(tr_dep_sp_tot),
+            "speed_drive": float(u),
+            "duration_ms": int(n_steps),
+        }
+
+    def state_dict_numpy(self) -> dict[str, np.ndarray]:
+        """Serialize all Hill-muscle, FIFO, virtual-kinematics & readout states into pickle-free NumPy arrays."""
+        eff_keys = sorted(self._eff_rates_hz.keys())
+        eff_rates = np.array([float(self._eff_rates_hz[k]) for k in eff_keys], dtype=np.float64)
+        custom_keys = sorted(self._custom_channels.keys())
+        custom_rates = np.array([float(self._custom_channels[k].rate_hz) for k in custom_keys], dtype=np.float64)
+        premotor_rates = np.array([float(self._premotor_rates_hz[k]) for k in PREMOTOR_IN_NAMES_7], dtype=np.float64)
+        return {
+            "kind": np.array("vnc_motor"),
+            "t_ms": np.array(int(self.t_ms), dtype=np.int64),
+            "octopamine": np.array(float(self.octopamine), dtype=np.float64),
+            "enable_proprioception": np.array(int(self.enable_proprioception), dtype=np.int8),
+            "dt_ms": np.array(float(self.dt_ms), dtype=np.float64),
+            "seed": np.array(int(self._seed), dtype=np.int64),
+            "nmj_delay": self._nmj_delay.copy(),
+            "ttm_delay": self._ttm_delay.copy(),
+            "stp_u": self.stp_u.copy(),
+            "stp_r": self.stp_r.copy(),
+            "g_iia": self.g_iia.copy(),
+            "g_iib": self.g_iib.copy(),
+            "des_iia": self.des_iia.copy(),
+            "des_iib": self.des_iib.copy(),
+            "calcium": self.calcium.copy(),
+            "activation": self.activation.copy(),
+            "muscle_force_uN": self.muscle_force_uN.copy(),
+            "ttm_act": self._ttm_act.copy(),
+            "jump_force_uN": self.jump_force_uN.copy(),
+            "oa_eff_rate_hz": np.array(float(self._oa_eff_rate_hz), dtype=np.float64),
+            "in09_19_rate_hz": np.array(float(self._in09_19_rate_hz), dtype=np.float64),
+            "in09a_rate_hz_6": self._in09a_rate_hz_6.copy(),
+            "in19a_rate_hz_6": self._in19a_rate_hz_6.copy(),
+            "premotor_rates_hz": premotor_rates,
+            "active_flex_ec": self._active_flex_ec.copy(),
+            "active_ext_ec": self._active_ext_ec.copy(),
+            "q_ft": self._q_ft.copy(),
+            "v_ft": self._v_ft.copy(),
+            "q_cxtr": self._q_cxtr.copy(),
+            "prev_theta_fti_deg": self._prev_theta_fti_deg.copy(),
+            "claw_hyst_deg": self._claw_hyst_deg.copy(),
+            "virt_load_uN": self._virt_load_uN.copy(),
+            "prev_load_uN": self._prev_load_uN.copy(),
+            "dfdt_uN_s": self._dfdt_uN_s.copy(),
+            "g_mech_6x10": self.g_mech_6x10.copy(),
+            "sn_delay": self._sn_delay.copy(),
+            "contacts": self._contacts.astype(np.int8),
+            "forward_filt": np.array(float(self._forward_filt), dtype=np.float64),
+            "turn_filt": np.array(float(self._turn_filt), dtype=np.float64),
+            "lateral_filt": np.array(float(self._lateral_filt), dtype=np.float64),
+            "eff_keys": np.array(eff_keys, dtype="U64"),
+            "eff_rates": eff_rates,
+            "custom_keys": np.array(custom_keys, dtype="U64"),
+            "custom_rates": custom_rates,
+        }
+
+    def load_state_dict_numpy(self, d: dict[str, np.ndarray]) -> None:
+        """Restore exact pickle-free state saved by `state_dict_numpy()` with zero drift."""
+        if not d:
+            return
+        if "t_ms" in d:
+            self.t_ms = int(np.asarray(d["t_ms"]).item())
+        if "octopamine" in d:
+            self.octopamine = float(np.asarray(d["octopamine"]).item())
+        if "enable_proprioception" in d:
+            self.enable_proprioception = bool(int(np.asarray(d["enable_proprioception"]).item()))
+        if "dt_ms" in d:
+            self.dt_ms = float(np.asarray(d["dt_ms"]).item())
+        if "seed" in d:
+            self._seed = int(np.asarray(d["seed"]).item())
+        for attr, key in (
+            ("_nmj_delay", "nmj_delay"),
+            ("_ttm_delay", "ttm_delay"),
+            ("stp_u", "stp_u"),
+            ("stp_r", "stp_r"),
+            ("g_iia", "g_iia"),
+            ("g_iib", "g_iib"),
+            ("des_iia", "des_iia"),
+            ("des_iib", "des_iib"),
+            ("calcium", "calcium"),
+            ("activation", "activation"),
+            ("muscle_force_uN", "muscle_force_uN"),
+            ("_ttm_act", "ttm_act"),
+            ("jump_force_uN", "jump_force_uN"),
+            ("_in09a_rate_hz_6", "in09a_rate_hz_6"),
+            ("_in19a_rate_hz_6", "in19a_rate_hz_6"),
+            ("_active_flex_ec", "active_flex_ec"),
+            ("_active_ext_ec", "active_ext_ec"),
+            ("_q_ft", "q_ft"),
+            ("_v_ft", "v_ft"),
+            ("_q_cxtr", "q_cxtr"),
+            ("_prev_theta_fti_deg", "prev_theta_fti_deg"),
+            ("_claw_hyst_deg", "claw_hyst_deg"),
+            ("_virt_load_uN", "virt_load_uN"),
+            ("_prev_load_uN", "prev_load_uN"),
+            ("_dfdt_uN_s", "dfdt_uN_s"),
+            ("g_mech_6x10", "g_mech_6x10"),
+            ("_sn_delay", "sn_delay"),
+        ):
+            if key in d:
+                getattr(self, attr)[:] = np.asarray(d[key], dtype=np.float64)
+        if "contacts" in d:
+            self._contacts[:] = np.asarray(d["contacts"]).astype(bool)
+        if "oa_eff_rate_hz" in d:
+            self._oa_eff_rate_hz = float(np.asarray(d["oa_eff_rate_hz"]).item())
+        if "in09_19_rate_hz" in d:
+            self._in09_19_rate_hz = float(np.asarray(d["in09_19_rate_hz"]).item())
+        if "premotor_rates_hz" in d:
+            pr = np.asarray(d["premotor_rates_hz"], dtype=np.float64).ravel()
+            for i, k in enumerate(PREMOTOR_IN_NAMES_7):
+                if i < pr.size:
+                    self._premotor_rates_hz[k] = float(pr[i])
+        if "eff_keys" in d and "eff_rates" in d:
+            keys = [str(k) for k in np.asarray(d["eff_keys"]).ravel()]
+            vals = np.asarray(d["eff_rates"], dtype=np.float64).ravel()
+            for k, v in zip(keys, vals):
+                if k in self._eff_rates_hz:
+                    self._eff_rates_hz[k] = float(v)
+        if "custom_keys" in d and "custom_rates" in d:
+            ckeys = [str(k) for k in np.asarray(d["custom_keys"]).ravel()]
+            cvals = np.asarray(d["custom_rates"], dtype=np.float64).ravel()
+            for k, v in zip(ckeys, cvals):
+                if k in self._custom_channels:
+                    self._custom_channels[k].rate_hz = float(v)
+        # Restore exact output filter states without mutating them via _build_motor_output()
+        fwd_s = float(np.asarray(d["forward_filt"]).item()) if "forward_filt" in d else self._forward_filt
+        trn_s = float(np.asarray(d["turn_filt"]).item()) if "turn_filt" in d else self._turn_filt
+        lat_s = float(np.asarray(d["lateral_filt"]).item()) if "lateral_filt" in d else self._lateral_filt
+        self._forward_filt = fwd_s
+        self._turn_filt = trn_s
+        self._lateral_filt = lat_s
+        self._last_output = self._build_motor_output()
+        self._forward_filt = fwd_s
+        self._turn_filt = trn_s
+        self._lateral_filt = lat_s
+        self._last_output.forward = fwd_s
+        self._last_output.turn = trn_s
+        self._last_output.lateral = lat_s

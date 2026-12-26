@@ -42,9 +42,45 @@ import math
 from typing import Any, Mapping, Sequence
 
 import numpy as np
+import torch
 
 from flynet.core.subms_hh_ephaptic import OLFACTORY_SENSILLA_MAP
 from flynet.data.loader import LEG_NAMES_6
+
+
+def _pack_pcg64(rng: np.random.Generator) -> np.ndarray:
+    """Pack NumPy PCG64 generator state into a pickle-free `(6,) uint64` array."""
+    bg = rng.bit_generator.state
+    st = bg["state"]
+    s, inc = int(st["state"]), int(st["inc"])
+    mask = (1 << 64) - 1
+    return np.array(
+        [
+            s & mask,
+            s >> 64,
+            inc & mask,
+            inc >> 64,
+            int(bg["has_uint32"]),
+            int(bg["uinteger"]),
+        ],
+        dtype=np.uint64,
+    )
+
+
+def _unpack_pcg64(rng: np.random.Generator, arr: np.ndarray) -> None:
+    """Restore NumPy PCG64 generator state from a `(6,) uint64` array."""
+    a = np.asarray(arr, dtype=np.uint64).reshape(-1)
+    if a.size < 6:
+        return
+    rng.bit_generator.state = {
+        "bit_generator": "PCG64",
+        "state": {
+            "state": int(a[0]) | (int(a[1]) << 64),
+            "inc": int(a[2]) | (int(a[3]) << 64),
+        },
+        "has_uint32": int(a[4]),
+        "uinteger": int(a[5]),
+    }
 
 # ---------------------------------------------------------------------------
 # Canonical 53 MaleCNS v1.0 Olfactory Glomeruli (VM6l, VM6m, VM6v segregated!)
@@ -314,6 +350,18 @@ class WorldRLConfig:
     ephaptic_kappa_lymph: float = 0.42
     ephaptic_baseline_supp: float = 0.72
 
+    # Filamentous turbulent odor plumes & bilateral inter-antennal delay (Demir 2020; Kadakia 2022)
+    enable_turbulent_plume: bool = False
+    plume_intermittency: float = 0.35
+    plume_whiff_min_ms: float = 8.0
+    plume_whiff_max_ms: float = 400.0
+    plume_blank_min_ms: float = 15.0
+    plume_blank_max_ms: float = 1600.0
+    plume_pareto_alpha: float = 1.5
+    plume_edge_tau_ms: float = 3.0
+    antenna_spacing_mm: float = 0.30
+    enable_bilateral_wind_delay: bool = True
+
     # 7-Population VP Thermo/Hygro (Budelli 2019; Alpert 2020; Marin 2020)
     vp_tau_fast_ms: float = 60.0
     vp_tau_slow_ms: float = 4000.0
@@ -376,6 +424,9 @@ class WorldAndNaturalRLPort:
             [np.zeros(0, dtype=np.int64) for _ in range(53)],
         ]
         self._orn_lr_gain: np.ndarray = np.ones((2, 53), dtype=np.float64)
+        self._orn_flat_idx_gpu: torch.Tensor | None = None
+        self._orn_flat_slot_gpu: torch.Tensor | None = None
+        self._orn_slot_counts: np.ndarray = np.zeros(106, dtype=np.int64)
         self._leg_tactile_sn: list[np.ndarray] = [np.zeros(0, dtype=np.int64) for _ in range(6)]
         self._leg_grn_sn: list[np.ndarray] = [np.zeros(0, dtype=np.int64) for _ in range(6)]
         self._bindings: dict[str, np.ndarray] = {}
@@ -383,6 +434,16 @@ class WorldAndNaturalRLPort:
 
     def reset(self) -> None:
         self._rng = np.random.default_rng(self.seed + 303)
+        # Demir (2020) semi-Markov turbulent filament state & 16 ms bilateral delay ring buffer
+        self._plume_timer_ms: float = 0.0
+        self._plume_in_whiff: bool = False
+        self._plume_amp: float = 1.0
+        self._plume_env: float = 0.0
+        self._odor_ring_pos = np.zeros((16, 53), dtype=np.float64)
+        self._odor_ring_neg = np.zeros((16, 53), dtype=np.float64)
+        self._odor_ring_ptr: int = 0
+        self.last_bilateral_odor_delay_ms: float = 0.0
+
         # Bilateral `(2, 53)` `[Left, Right]` receptor, Orco PKC-S289 sensitization & Weber-Fechner states
         self._r_star = np.stack([self._a0, self._a0], axis=0).copy()
         self._orn_eps_ca = np.zeros((2, 53), dtype=np.float64)
@@ -394,10 +455,13 @@ class WorldAndNaturalRLPort:
         self.last_v_tep_lr = np.ones((2, 53), dtype=np.float64)
         self.last_orn_g_lr = np.zeros((2, 53), dtype=np.float64)
 
-        # Two-filter phasic-tonic thermal & humidity derivatives (Budelli 2019; Alpert 2020)
+        # Two-filter phasic-tonic thermal (arista + sacculus wet-bulb) & humidity derivatives
         self._temp_prev: float | None = None
         self._dt_fast = 0.0
         self._dt_adapt = 0.0
+        self._temp_sac_prev: float | None = None
+        self._dt_sac_fast = 0.0
+        self._dt_sac_adapt = 0.0
         self._rh_prev: float | None = None
         self._drh_fast = 0.0
         self._drh_adapt = 0.0
@@ -422,6 +486,131 @@ class WorldAndNaturalRLPort:
         self._us_sweet_stm = 0.0
         self._us_water_stm = 0.0
         self._us_punish = 0.0
+
+    def state_dict_numpy(self) -> dict[str, np.ndarray]:
+        """Serialize complete olfaction, plume, delay ring, thermo/hygro, gustation, and PCG64 RNG state (`allow_pickle=False`)."""
+        return {
+            "rng_pcg64": _pack_pcg64(self._rng),
+            "plume_state": np.array(
+                [
+                    float(self._plume_timer_ms),
+                    1.0 if self._plume_in_whiff else 0.0,
+                    float(self._plume_amp),
+                    float(self._plume_env),
+                    float(self.last_bilateral_odor_delay_ms),
+                ],
+                dtype=np.float64,
+            ),
+            "odor_ring_pos": self._odor_ring_pos.copy(),
+            "odor_ring_neg": self._odor_ring_neg.copy(),
+            "odor_ring_ptr": np.array([int(self._odor_ring_ptr)], dtype=np.int64),
+            "r_star": self._r_star.copy(),
+            "orn_eps_ca": self._orn_eps_ca.copy(),
+            "p_orco": self._p_orco.copy(),
+            "orn_eps": self._orn_eps.copy(),
+            "orn_a_bar": self._orn_a_bar.copy(),
+            "last_v_tep_lr": self.last_v_tep_lr.copy(),
+            "last_orn_g_lr": self.last_orn_g_lr.copy(),
+            "nompc_state": np.array([float(self._nompc_labellar_adapt), float(self.last_nompc_hard_inh)], dtype=np.float64),
+            "thermo_prev_valid": np.array(
+                [
+                    1 if self._temp_prev is not None else 0,
+                    1 if self._rh_prev is not None else 0,
+                    1 if self._temp_sac_prev is not None else 0,
+                ],
+                dtype=np.int8,
+            ),
+            "thermo_state": np.array(
+                [
+                    0.0 if self._temp_prev is None else float(self._temp_prev),
+                    float(self._dt_fast),
+                    float(self._dt_adapt),
+                    0.0 if self._rh_prev is None else float(self._rh_prev),
+                    float(self._drh_fast),
+                    float(self._drh_adapt),
+                    0.0 if self._temp_sac_prev is None else float(self._temp_sac_prev),
+                    float(self._dt_sac_fast),
+                    float(self._dt_sac_adapt),
+                ],
+                dtype=np.float64,
+            ),
+            "tactile_adapt": self._tactile_adapt.copy(),
+            "gust_us_state": np.array(
+                [
+                    self._sweet_state, self._water_state, self._bitter_state,
+                    self._low_salt_state, self._high_salt_state, self._amino_state,
+                    self._fatty_state, self._sour_state, self._carb_state,
+                    self._pher_f_state, self._pher_m_state, self._noci_state,
+                    self._us_sweet_stm, self._us_water_stm, self._us_punish,
+                ],
+                dtype=np.float64,
+            ),
+        }
+
+    def load_state_dict_numpy(self, d: Mapping[str, np.ndarray]) -> None:
+        """Restore complete world & natural RL state from pickle-free NumPy arrays with exact `0.0` drift."""
+        if "rng_pcg64" in d:
+            _unpack_pcg64(self._rng, d["rng_pcg64"])
+        if "plume_state" in d:
+            ps = np.asarray(d["plume_state"], dtype=np.float64).reshape(-1)
+            if ps.size >= 4:
+                self._plume_timer_ms = float(ps[0])
+                self._plume_in_whiff = bool(ps[1] >= 0.5)
+                self._plume_amp = float(ps[2])
+                self._plume_env = float(ps[3])
+            if ps.size >= 5:
+                self.last_bilateral_odor_delay_ms = float(ps[4])
+        if "odor_ring_pos" in d:
+            self._odor_ring_pos = np.asarray(d["odor_ring_pos"], dtype=np.float64).reshape(16, 53).copy()
+        if "odor_ring_neg" in d:
+            self._odor_ring_neg = np.asarray(d["odor_ring_neg"], dtype=np.float64).reshape(16, 53).copy()
+        if "odor_ring_ptr" in d:
+            self._odor_ring_ptr = int(np.asarray(d["odor_ring_ptr"], dtype=np.int64).reshape(-1)[0]) & 15
+        for attr, key in (
+            ("_r_star", "r_star"),
+            ("_orn_eps_ca", "orn_eps_ca"),
+            ("_p_orco", "p_orco"),
+            ("_orn_eps", "orn_eps"),
+            ("_orn_a_bar", "orn_a_bar"),
+            ("last_v_tep_lr", "last_v_tep_lr"),
+            ("last_orn_g_lr", "last_orn_g_lr"),
+        ):
+            if key in d:
+                setattr(self, attr, np.asarray(d[key], dtype=np.float64).reshape(2, 53).copy())
+        if "nompc_state" in d:
+            ns = np.asarray(d["nompc_state"], dtype=np.float64).reshape(-1)
+            if ns.size >= 2:
+                self._nompc_labellar_adapt = float(ns[0])
+                self.last_nompc_hard_inh = float(ns[1])
+        if "thermo_state" in d:
+            ts = np.asarray(d["thermo_state"], dtype=np.float64).reshape(-1)
+            tv = np.asarray(d["thermo_prev_valid"], dtype=np.int8).reshape(-1) if "thermo_prev_valid" in d else np.zeros(3, dtype=np.int8)
+            if ts.size >= 6:
+                self._temp_prev = float(ts[0]) if (tv.size >= 1 and int(tv[0]) != 0) else None
+                self._dt_fast = float(ts[1])
+                self._dt_adapt = float(ts[2])
+                self._rh_prev = float(ts[3]) if (tv.size >= 2 and int(tv[1]) != 0) else None
+                self._drh_fast = float(ts[4])
+                self._drh_adapt = float(ts[5])
+            if ts.size >= 9:
+                self._temp_sac_prev = float(ts[6]) if (tv.size >= 3 and int(tv[2]) != 0) else None
+                self._dt_sac_fast = float(ts[7])
+                self._dt_sac_adapt = float(ts[8])
+        if "tactile_adapt" in d:
+            self._tactile_adapt = np.asarray(d["tactile_adapt"], dtype=np.float64).reshape(6).copy()
+        if "gust_us_state" in d:
+            gs = np.asarray(d["gust_us_state"], dtype=np.float64).reshape(-1)
+            if gs.size >= 15:
+                (
+                    self._sweet_state, self._water_state, self._bitter_state,
+                    self._low_salt_state, self._high_salt_state, self._amino_state,
+                    self._fatty_state, self._sour_state, self._carb_state,
+                    self._pher_f_state, self._pher_m_state, self._noci_state,
+                    self._us_sweet_stm, self._us_water_stm, self._us_punish,
+                ) = (float(gs[i]) for i in range(15))
+
+    state_dict = state_dict_numpy
+    load_state_dict = load_state_dict_numpy
 
     def _resolve_first_nonempty(self, engine: Any, queries: Sequence[str], side: str | None = None) -> np.ndarray:
         for q in queries:
@@ -485,6 +674,27 @@ class WorldAndNaturalRLPort:
                     mid = len(sub) // 2
                     self._orn_lr_indices[0][gi] = sub[:mid]
                     self._orn_lr_indices[1][gi] = sub[mid:]
+
+        # Precompute flat batched GPU ORN index & slot tables (1 H2D + 1 index_add_ vs 106 per-glom loops!)
+        self._orn_flat_idx_gpu = None
+        self._orn_flat_slot_gpu = None
+        self._orn_slot_counts = np.zeros(106, dtype=np.int64)
+        orn_idx_chunks: list[np.ndarray] = []
+        orn_slot_chunks: list[np.ndarray] = []
+        for s_i in (0, 1):
+            for gi in range(53):
+                slot = s_i * 53 + gi
+                arr = self._orn_lr_indices[s_i][gi]
+                n_arr = len(arr)
+                self._orn_slot_counts[slot] = n_arr
+                if n_arr > 0:
+                    orn_idx_chunks.append(arr)
+                    orn_slot_chunks.append(np.full(n_arr, slot, dtype=np.int64))
+        ext_ge = getattr(engine, "_ext_ge", None)
+        if orn_idx_chunks and isinstance(ext_ge, torch.Tensor):
+            dev = ext_ge.device
+            self._orn_flat_idx_gpu = torch.as_tensor(np.concatenate(orn_idx_chunks), dtype=torch.long, device=dev)
+            self._orn_flat_slot_gpu = torch.as_tensor(np.concatenate(orn_slot_chunks), dtype=torch.long, device=dev)
 
         # 2. All 8 Distinct MaleCNS VP Thermo/Hygro Subpopulations (Marin et al. 2020)
         vp1d = self._resolve_first_nonempty(engine, ("HRN_VP1d",))
@@ -638,64 +848,199 @@ class WorldAndNaturalRLPort:
                 s_pos_1d[:n] += np.maximum(0.0, arr[:n])
                 s_neg_1d[:n] += np.maximum(0.0, -arr[:n])
 
-    def parse_odor_input(
+    def _sample_bounded_pareto_ms(self, t_min: float, t_max: float, alpha: float) -> float:
+        """Draw a heavy-tailed Demir (2020) tempered-Pareto duration in `[t_min, t_max]` (ms)."""
+        a = max(1.0, float(t_min))
+        b = max(a + 1.0, float(t_max))
+        al = max(1.05, float(alpha))
+        u = float(self._rng.uniform(0.0, 1.0))
+        om = 1.0 - al
+        a_om = a ** om
+        b_om = b ** om
+        val = (a_om - u * (a_om - b_om)) ** (1.0 / om)
+        return float(min(b, max(a, val)))
+
+    @staticmethod
+    def _bounded_pareto_mean(t_min: float, t_max: float, alpha: float) -> float:
+        a = max(1.0, float(t_min))
+        b = max(a + 1.0, float(t_max))
+        al = max(1.05, float(alpha))
+        if abs(al - 2.0) < 1e-4:
+            return math.log(b / a) / max((1.0 / a) - (1.0 / b), 1e-12)
+        num = (al - 1.0) * ((b ** (2.0 - al)) - (a ** (2.0 - al)))
+        den = (2.0 - al) * ((a ** (1.0 - al)) - (b ** (1.0 - al)))
+        return float(num / max(den, 1e-12))
+
+    def _step_turbulent_plume_1ms(self, intermittency: float) -> float:
+        """Advance Demir (2020) semi-Markov whiff/blank filament state machine by 1 ms; return envelope."""
+        c = self.cfg
+        chi = float(np.clip(intermittency, 0.02, 0.98))
+        alpha = max(1.05, float(c.plume_pareto_alpha))
+        if self._plume_timer_ms <= 0.0:
+            self._plume_in_whiff = not self._plume_in_whiff
+            if self._plume_in_whiff:
+                self._plume_timer_ms = self._sample_bounded_pareto_ms(c.plume_whiff_min_ms, c.plume_whiff_max_ms, alpha)
+                self._plume_amp = float(np.clip(math.exp(float(self._rng.normal(-0.10, 0.45))), 0.15, 4.0))
+            else:
+                mean_w = self._bounded_pareto_mean(c.plume_whiff_min_ms, c.plume_whiff_max_ms, alpha)
+                mean_b = self._bounded_pareto_mean(c.plume_blank_min_ms, c.plume_blank_max_ms, alpha)
+                scale_b = (mean_w / max(mean_b, 1e-6)) * ((1.0 - chi) / chi)
+                dur_b = self._sample_bounded_pareto_ms(c.plume_blank_min_ms, c.plume_blank_max_ms, alpha) * scale_b
+                self._plume_timer_ms = max(1.0, float(dur_b))
+        self._plume_timer_ms -= 1.0
+        target = self._plume_amp if self._plume_in_whiff else 0.0
+        a_edge = -math.expm1(-1.0 / max(c.plume_edge_tau_ms, 0.5))
+        self._plume_env += a_edge * (target - self._plume_env)
+        return float(self._plume_env)
+
+    @staticmethod
+    def _read_ring_interpolated(ring: np.ndarray, ptr: int, delay_ms: float) -> np.ndarray:
+        """Fractional linear interpolation on the 16 ms odor advection ring buffer."""
+        d = max(0.0, min(14.999, float(delay_ms)))
+        k0 = int(math.floor(d))
+        k1 = k0 + 1
+        frac = d - k0
+        return (1.0 - frac) * ring[(ptr - k0) & 15] + frac * ring[(ptr - k1) & 15]
+
+    def _compute_bilateral_delay_ms(self, wind_vec: Sequence[float] | None) -> float:
+        """Compute cross-wind bilateral inter-antennal lag (ms; >0: Left leads Right, <0: Right leads Left)."""
+        if wind_vec is None or not self.cfg.enable_bilateral_wind_delay:
+            return 0.0
+        w = np.asarray(wind_vec, dtype=np.float64).reshape(-1)
+        if w.size < 2:
+            return 0.0
+        ux = float(w[0])
+        uy = float(w[1])  # Head frame: +Y Left, -Y Right; L->R crosswind has uy < 0 -> Left leads (+dt_lr)!
+        uz = float(w[2]) if w.size >= 3 else 0.0
+        u_sq = ux * ux + uy * uy + uz * uz
+        if not math.isfinite(u_sq) or u_sq <= 0.0:
+            return 0.0
+        d_ant_m = max(0.0, float(self.cfg.antenna_spacing_mm)) * 1e-3
+        dt_ms = 1000.0 * (d_ant_m * (-uy)) / (u_sq + 0.02 * 0.02)
+        return float(np.clip(dt_ms, -10.0, 10.0))
+
+    def _parse_odor_with_physics(
         self,
         odor: np.ndarray | Mapping[str, Any] | None,
-    ) -> tuple[np.ndarray, np.ndarray]:
-        """Parse mono or stereo `odor` into `(2, 53)` `[Left, Right]` agonist & inverse-agonist matrices."""
+        *,
+        wind_vec: Sequence[float] | None = None,
+    ) -> tuple[np.ndarray, np.ndarray, float]:
+        """Parse mono/stereo/plume odor with Demir (2020) turbulence & 1-3 ms bilateral wind delay."""
         s_pos = np.zeros((2, 53), dtype=np.float64)
         s_neg = np.zeros((2, 53), dtype=np.float64)
+        dt_lr_ms = 0.0
+        is_explicit_stereo = False
+
+        if odor is not None:
+            if isinstance(odor, Mapping) and ("left" in odor or "right" in odor or "L" in odor or "R" in odor):
+                is_explicit_stereo = True
+                l_spec = odor.get("left", odor.get("L"))
+                r_spec = odor.get("right", odor.get("R"))
+                self._parse_single_side_odor(l_spec, s_pos[0], s_neg[0])
+                self._parse_single_side_odor(r_spec, s_pos[1], s_neg[1])
+            elif (
+                isinstance(odor, (tuple, list))
+                and len(odor) == 2
+                and (isinstance(odor[0], Mapping) or isinstance(odor[1], Mapping) or odor[0] is None or odor[1] is None)
+            ):
+                is_explicit_stereo = True
+                self._parse_single_side_odor(odor[0], s_pos[0], s_neg[0])
+                self._parse_single_side_odor(odor[1], s_pos[1], s_neg[1])
+            elif not isinstance(odor, Mapping):
+                arr = np.asarray(odor, dtype=np.float64)
+                if arr.ndim == 2 and arr.shape[0] == 2:
+                    is_explicit_stereo = True
+                    self._parse_single_side_odor(arr[0], s_pos[0], s_neg[0])
+                    self._parse_single_side_odor(arr[1], s_pos[1], s_neg[1])
+
+        if not is_explicit_stereo:
+            p1 = np.zeros(53, dtype=np.float64)
+            n1 = np.zeros(53, dtype=np.float64)
+            use_plume = bool(self.cfg.enable_turbulent_plume)
+            intermittency = float(self.cfg.plume_intermittency)
+            gradient_lr = 0.0
+
+            if odor is not None:
+                if isinstance(odor, Mapping) and "plume" in odor:
+                    use_plume = True
+                    intermittency = float(odor.get("intermittency", self.cfg.plume_intermittency))
+                    gradient_lr = float(odor.get("gradient_lr", 0.0))
+                    self._parse_single_side_odor(odor["plume"], p1, n1)
+                else:
+                    self._parse_single_side_odor(odor, p1, n1)
+
+            has_mono_odor = bool(np.any(p1 > 0.0) or np.any(n1 > 0.0))
+            if use_plume:
+                if has_mono_odor:
+                    env = self._step_turbulent_plume_1ms(intermittency)
+                    p1 *= env
+                    n1 *= env
+                else:
+                    a_edge = -math.expm1(-1.0 / max(self.cfg.plume_edge_tau_ms, 0.5))
+                    self._plume_env += a_edge * (0.0 - self._plume_env)
+
+            # Write centerline odor into 16 ms bilateral advection ring buffer & apply wind lag
+            ptr = self._odor_ring_ptr
+            self._odor_ring_pos[ptr] = p1
+            self._odor_ring_neg[ptr] = n1
+            dt_lr_ms = self._compute_bilateral_delay_ms(wind_vec)
+            if abs(dt_lr_ms) > 1e-6:
+                if dt_lr_ms > 0.0:
+                    # Left antenna is windward (0 lag), Right antenna lags by +dt_lr_ms
+                    s_pos[0] = p1
+                    s_neg[0] = n1
+                    s_pos[1] = self._read_ring_interpolated(self._odor_ring_pos, ptr, dt_lr_ms)
+                    s_neg[1] = self._read_ring_interpolated(self._odor_ring_neg, ptr, dt_lr_ms)
+                else:
+                    # Right antenna is windward (0 lag), Left antenna lags by |dt_lr_ms|
+                    s_pos[0] = self._read_ring_interpolated(self._odor_ring_pos, ptr, -dt_lr_ms)
+                    s_neg[0] = self._read_ring_interpolated(self._odor_ring_neg, ptr, -dt_lr_ms)
+                    s_pos[1] = p1
+                    s_neg[1] = n1
+            else:
+                s_pos[0] = p1
+                s_neg[0] = n1
+                s_pos[1] = p1
+                s_neg[1] = n1
+            self._odor_ring_ptr = (ptr + 1) & 15
+
+            if abs(gradient_lr) > 1e-9:
+                g_l = max(0.0, 1.0 + gradient_lr)
+                g_r = max(0.0, 1.0 - gradient_lr)
+                s_pos[0] *= g_l
+                s_neg[0] *= g_l
+                s_pos[1] *= g_r
+                s_neg[1] *= g_r
 
         if self.cfg.ambient_world_noise:
             s_pos[:, GLOM_TO_IDX["V"]] += 0.012
             s_pos += self._rng.uniform(0.0, 0.004, size=(2, 53))
 
-        if odor is None:
-            return s_pos, s_neg
+        self.last_bilateral_odor_delay_ms = dt_lr_ms
+        return np.clip(s_pos, 0.0, 5.0), np.clip(s_neg, 0.0, 5.0), dt_lr_ms
 
-        if isinstance(odor, Mapping) and ("left" in odor or "right" in odor or "L" in odor or "R" in odor):
-            l_spec = odor.get("left", odor.get("L"))
-            r_spec = odor.get("right", odor.get("R"))
-            self._parse_single_side_odor(l_spec, s_pos[0], s_neg[0])
-            self._parse_single_side_odor(r_spec, s_pos[1], s_neg[1])
-        elif (
-            isinstance(odor, (tuple, list))
-            and len(odor) == 2
-            and (isinstance(odor[0], Mapping) or isinstance(odor[1], Mapping) or odor[0] is None or odor[1] is None)
-        ):
-            self._parse_single_side_odor(odor[0], s_pos[0], s_neg[0])
-            self._parse_single_side_odor(odor[1], s_pos[1], s_neg[1])
-        elif not isinstance(odor, Mapping):
-            arr = np.asarray(odor, dtype=np.float64)
-            if arr.ndim == 2 and arr.shape[0] == 2:
-                self._parse_single_side_odor(arr[0], s_pos[0], s_neg[0])
-                self._parse_single_side_odor(arr[1], s_pos[1], s_neg[1])
-            else:
-                p1 = np.zeros(53, dtype=np.float64)
-                n1 = np.zeros(53, dtype=np.float64)
-                self._parse_single_side_odor(arr, p1, n1)
-                s_pos += p1[None, :]
-                s_neg += n1[None, :]
-        else:
-            p1 = np.zeros(53, dtype=np.float64)
-            n1 = np.zeros(53, dtype=np.float64)
-            self._parse_single_side_odor(odor, p1, n1)
-            s_pos += p1[None, :]
-            s_neg += n1[None, :]
-
-        return np.clip(s_pos, 0.0, 5.0), np.clip(s_neg, 0.0, 5.0)
+    def parse_odor_input(
+        self,
+        odor: np.ndarray | Mapping[str, Any] | None,
+        *,
+        wind_vec: Sequence[float] | None = None,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Parse mono, stereo, or plume `odor` into `(2, 53)` `[Left, Right]` agonist & inverse-agonist matrices."""
+        s_pos, s_neg, _ = self._parse_odor_with_physics(odor, wind_vec=wind_vec)
+        return s_pos, s_neg
 
     def _step_olfaction_1ms(
         self,
         engine: Any,
         odor: np.ndarray | Mapping[str, Any] | None,
         *,
+        wind_vec: Sequence[float] | None = None,
         protein_hunger: float = 0.0,
         circadian_orn_gain: float = 1.0,
         sensory_gate: float = 1.0,
     ) -> dict[str, Any]:
         c = self.cfg
-        s_pos, s_neg = self.parse_odor_input(odor)
+        s_pos, s_neg, dt_lr_ms = self._parse_odor_with_physics(odor, wind_vec=wind_vec)
 
         # Protein hunger selectively sensitizes yeast/fermentation amino-acid channels (Steck 2018; Münch 2022)
         if protein_hunger > 0.35:
@@ -715,7 +1060,6 @@ class WorldAndNaturalRLPort:
 
         # Biphasic Orco (Or83b) PKC-S289 subthreshold sensitization (Getahun et al. 2013, 2016; Sargsyan 2011)
         # paired with suprathreshold Ca2+ Weber-Fechner adaptation (Gorur-Shandilya et al. 2017)!
-        # Ir8a/Ir25a and Gr21a/63a ("V") lack Orco (_m_orco_vec == 0) and show ZERO subthreshold sensitization!
         dr_pos = np.maximum(0.0, self._r_star - a0_row)
         phi_sub = (dr_pos / (dr_pos + 0.018)) * np.exp(-dr_pos / 0.075)
         dr_can = np.maximum(0.0, dr_pos - 0.12)
@@ -747,18 +1091,15 @@ class WorldAndNaturalRLPort:
         g_trans = np.clip((0.35 + 0.65 * circ_g) * g0_base + circ_g * (g_trans - g0_base), 0.0, 15.0)
 
         # Stage 3: Analytic 20-Sensillum Transepithelial Endolymph (V_TEP) Ephaptic Lateral Inhibition
-        #          (Su et al. Nature 2012; Zhang et al. Nat. Commun. 2019: morphometric w_A=1.80 > w_B=1.00!)
         v_tep = np.ones((2, 53), dtype=np.float64)
         g_eff = g_trans.copy()
         kap = c.ephaptic_kappa_lymph
         gam_e = c.ephaptic_baseline_supp
         for idxs, morph_w in _SENSILLUM_EPHAPTIC_TABLES:
-            # Excess transduction current above clean-air baseline draws down shared sensillum lymph V_TEP
             dg_pos = np.maximum(0.0, g_trans[:, idxs] - g0_base[:, idxs])  # (2, K)
             i_lymph = (dg_pos * morph_w[None, :]).sum(axis=1, keepdims=True)
             vt_s = 1.0 / (1.0 + kap * (i_lymph / c.orn_g_exc_max_ns))      # (2, 1) in (0, 1]
             v_tep[:, idxs] = vt_s
-            # Dominant A neuron has higher dendritic input conductance, resisting ephaptic suppression more than B!
             vuln = 1.0 / np.sqrt(morph_w)[None, :]
             g_eff[:, idxs] = np.clip(
                 g_trans[:, idxs] * (vt_s ** vuln) - gam_e * vuln * (1.0 - vt_s) * g0_base[:, idxs],
@@ -769,17 +1110,25 @@ class WorldAndNaturalRLPort:
         self.last_v_tep_lr = v_tep
         self.last_orn_g_lr = g_eff
 
-        # Inject bilateral cation transduction conductance (g_inh_nS=None: inverse agonists close cation channels!)
-        n_driven = 0
-        for s_i in (0, 1):
-            for gi in range(53):
-                idx = self._orn_lr_indices[s_i][gi]
-                if len(idx) == 0:
-                    continue
-                ge = float(g_eff[s_i, gi] * self._orn_lr_gain[s_i, gi])
-                if ge > 1e-4:
-                    engine.add_external_conductance(idx, g_exc_nS=ge)
-                    n_driven += len(idx)
+        # Batched 1-H2D / 1-index_add_ bilateral cation transduction conductance injection (200x faster on CUDA!)
+        g_scaled_106 = (g_eff * self._orn_lr_gain).reshape(106)
+        if self._orn_flat_idx_gpu is not None and self._orn_flat_slot_gpu is not None:
+            g_106_f32 = np.where(g_scaled_106 > 1e-4, g_scaled_106, 0.0).astype(np.float32, copy=False)
+            g_106_gpu = torch.from_numpy(g_106_f32).to(device=self._orn_flat_idx_gpu.device)
+            g_flat = g_106_gpu.index_select(0, self._orn_flat_slot_gpu)
+            engine.add_external_conductance(self._orn_flat_idx_gpu, g_exc_nS=g_flat)
+            n_driven = int(np.sum(self._orn_slot_counts[g_106_f32 > 0.0]))
+        else:
+            n_driven = 0
+            for s_i in (0, 1):
+                for gi in range(53):
+                    idx = self._orn_lr_indices[s_i][gi]
+                    if len(idx) == 0:
+                        continue
+                    ge = float(g_scaled_106[s_i * 53 + gi])
+                    if ge > 1e-4:
+                        engine.add_external_conductance(idx, g_exc_nS=ge)
+                        n_driven += len(idx)
 
         mean_r = 0.5 * (self._r_star[0] + self._r_star[1])
         return {
@@ -790,6 +1139,8 @@ class WorldAndNaturalRLPort:
             "orn_g_right_mean_nS": float(g_eff[1].mean()),
             "min_sensillum_v_tep": float(v_tep.min()),
             "orco_pkc_sensitization_max": float(self._p_orco.max()),
+            "bilateral_odor_delay_ms": float(dt_lr_ms),
+            "plume_envelope": float(self._plume_env),
             "top_glomerulus": CANONICAL_53_GLOMERULI[int(np.argmax(mean_r - self._a0))],
         }
 
@@ -801,22 +1152,54 @@ class WorldAndNaturalRLPort:
         humidity_rel: float,
         tactile: np.ndarray | Sequence[float] | None,
         head_dust: float = 0.0,
+        wind_vec: Sequence[float] | None = None,
     ) -> dict[str, Any]:
         c = self.cfg
         b = self._bindings
         t_c = float(temperature_c)
         rh = float(np.clip(humidity_rel, 0.0, 1.0))
 
-        # Two-filter phasic-tonic thermal & humidity derivatives (Budelli 2019; Alpert 2020; Marin 2020)
-        # Fast 60 ms derivative filter responds within ~100 ms of walking into a 0.05 C/s gradient,
-        # while slow 4000 ms cellular adaptation prevents permanent saturation!
+        # Stull (2011) closed-form wet-bulb temperature, Magnus-Tetens VPD & convective airflow cooling
+        rh_pct = 100.0 * float(np.clip(rh, 0.05, 0.99))
+        t_wb = (
+            t_c * math.atan(0.151977 * math.sqrt(rh_pct + 8.313659))
+            + math.atan(t_c + rh_pct)
+            - math.atan(rh_pct - 1.676331)
+            + 0.00391838 * (rh_pct ** 1.5) * math.atan(0.023101 * rh_pct)
+            - 4.686035
+        )
+        dt_wb = max(0.0, t_c - t_wb)
+        e_sat_kpa = 0.6108 * math.exp((17.27 * t_c) / (t_c + 237.3))
+        vpd_kpa = max(0.0, e_sat_kpa * (1.0 - rh))
+
+        v_wind = 0.0
+        if wind_vec is not None:
+            w_arr = np.asarray(wind_vec, dtype=np.float64).reshape(-1)
+            if w_arr.size >= 2:
+                v_wind = float(np.linalg.norm(w_arr[: min(3, w_arr.size)]))
+                if not math.isfinite(v_wind):
+                    v_wind = 0.0
+        eta_wind = 0.35 + 0.65 * (v_wind / (v_wind + 0.25))
+        evap_cool_sac = 0.55 * eta_wind * dt_wb
+        evap_cool_arista = 0.14 * eta_wind * dt_wb
+        t_sac = t_c - evap_cool_sac
+        t_arista = t_c - evap_cool_arista
+
+        # Two-filter phasic-tonic thermal (arista & sacculus wet-bulb) & humidity derivatives
         af_t = -math.expm1(-1.0 / c.vp_tau_fast_ms)
         as_t = -math.expm1(-1.0 / c.vp_tau_slow_ms)
-        d_inst_t = 0.0 if self._temp_prev is None else (t_c - self._temp_prev) * 1000.0
-        self._temp_prev = t_c
+
+        d_inst_t = 0.0 if self._temp_prev is None else (t_arista - self._temp_prev) * 1000.0
+        self._temp_prev = t_arista
         self._dt_fast += af_t * (d_inst_t - self._dt_fast)
         self._dt_adapt += as_t * (self._dt_fast - self._dt_adapt)
-        dt_eff = self._dt_fast - 0.65 * self._dt_adapt  # C/s
+        dt_eff = self._dt_fast - 0.65 * self._dt_adapt  # C/s at arista
+
+        d_inst_tsac = 0.0 if self._temp_sac_prev is None else (t_sac - self._temp_sac_prev) * 1000.0
+        self._temp_sac_prev = t_sac
+        self._dt_sac_fast += af_t * (d_inst_tsac - self._dt_sac_fast)
+        self._dt_sac_adapt += as_t * (self._dt_sac_fast - self._dt_sac_adapt)
+        dt_sac_eff = self._dt_sac_fast - 0.65 * self._dt_sac_adapt  # C/s at sacculus
 
         d_inst_rh = 0.0 if self._rh_prev is None else (rh - self._rh_prev) * 1000.0
         self._rh_prev = rh
@@ -827,18 +1210,20 @@ class WorldAndNaturalRLPort:
         sig = lambda x: 1.0 / (1.0 + math.exp(-max(-20.0, min(20.0, x))))
         k_dt = c.vp_k_dt_c_per_s
         phasic_t = (2.2 * dt_eff) / (k_dt + abs(dt_eff))
+        phasic_tsac = (2.2 * dt_sac_eff) / (k_dt + abs(dt_sac_eff))
 
         # Pure excitatory cation open-probability modulation around ~15-20 Hz resting tone (zero Cl- g_inh!)
-        g_vp2 = c.vp_g_exc_max_ns * sig(-1.25 + phasic_t + 0.32 * (t_c - 25.0))            # Aristal warm dT/dt > 0
-        g_vp3a = c.vp_g_exc_max_ns * sig(-1.25 - phasic_t + 0.25 * (23.0 - t_c))           # Aristal phasic cooling
-        g_vp3b = c.vp_g_exc_max_ns * sig(-1.35 - 0.55 * phasic_t + 0.55 * (21.5 - t_c))    # Tonic cold
-        # Sacculus opponent triad: VP1d/VP4 dry vs VP1l/VP5 moist vs VP1m evaporative hygrocooling
+        g_vp2 = c.vp_g_exc_max_ns * sig(-1.25 + phasic_t + 0.32 * (t_arista - 25.0))            # Aristal warm dT/dt > 0
+        g_vp3a = c.vp_g_exc_max_ns * sig(-1.25 - phasic_t + 0.25 * (23.0 - t_arista))           # Aristal phasic cooling
+        g_vp3b = c.vp_g_exc_max_ns * sig(-1.35 - 0.55 * phasic_t + 0.55 * (21.5 - t_arista))    # Tonic cold
+        # Sacculus opponent triad: VP1d/VP4 dry (RH + VPD) vs VP1l/VP5 moist vs VP1m evaporative hygrocooling (T_sac)
         phasic_rh = (1.8 * drh_eff) / (0.04 + abs(drh_eff))
-        g_vp1d = c.vp_g_exc_max_ns * sig(-1.10 - phasic_rh + 2.6 * (0.50 - rh))
-        g_vp4 = c.vp_g_exc_max_ns * sig(-1.15 - 0.8 * phasic_rh + 2.8 * (0.52 - rh))
-        g_vp1l = c.vp_g_exc_max_ns * sig(-1.10 + phasic_rh + 2.6 * (rh - 0.50))
-        g_vp5 = c.vp_g_exc_max_ns * sig(-1.15 + 0.8 * phasic_rh + 2.8 * (rh - 0.48))
-        g_vp1m = c.vp_g_exc_max_ns * sig(-1.25 - 0.75 * phasic_t + 1.4 * (1.0 - rh) + 0.22 * (23.5 - t_c))
+        vpd_norm = float(np.clip((vpd_kpa - 1.25) / 1.25, -1.0, 2.5))
+        g_vp1d = c.vp_g_exc_max_ns * sig(-1.10 - phasic_rh + 2.4 * (0.50 - rh) + 0.45 * vpd_norm)
+        g_vp4 = c.vp_g_exc_max_ns * sig(-1.15 - 0.8 * phasic_rh + 2.5 * (0.52 - rh) + 0.65 * vpd_norm)
+        g_vp1l = c.vp_g_exc_max_ns * sig(-1.10 + phasic_rh + 2.4 * (rh - 0.50) - 0.40 * vpd_norm)
+        g_vp5 = c.vp_g_exc_max_ns * sig(-1.15 + 0.8 * phasic_rh + 2.5 * (rh - 0.48) - 0.50 * vpd_norm)
+        g_vp1m = c.vp_g_exc_max_ns * sig(-1.25 - 0.85 * phasic_tsac + 0.30 * (22.0 - t_sac) + 0.35 * evap_cool_sac)
 
         for k_vp, gv in (
             ("vp1d", g_vp1d), ("vp1l", g_vp1l), ("vp1m", g_vp1m),
@@ -878,10 +1263,15 @@ class WorldAndNaturalRLPort:
         return {
             "g_vp1d_dry_nS": g_vp1d,
             "g_vp1l_moist_nS": g_vp1l,
+            "g_vp1m_evap_nS": g_vp1m,
             "g_vp2_warm_nS": g_vp2,
             "g_vp3_cold_nS": g_vp3a,
             "g_vp4_dry_nS": g_vp4,
             "g_vp5_moist_nS": g_vp5,
+            "wet_bulb_temp_c": t_wb,
+            "evap_cooling_sac_c": evap_cool_sac,
+            "evap_cooling_arista_c": evap_cool_arista,
+            "vpd_kPa": vpd_kpa,
             "dtemp_dt_eff_c_s": dt_eff,
             "g_tactile_mean_nS": g_tact_mean,
         }
@@ -910,6 +1300,7 @@ class WorldAndNaturalRLPort:
         swallowing_gate: float,
         food_hardness: float = 0.20,
         wing_dust: float = 0.0,
+        leg_contact_gates: Sequence[float] | np.ndarray | None = None,
     ) -> dict[str, Any]:
         """5-organ 8-chemical taste, `OBP49a` peripheral gating, `ppk23/25` pheromones & modality-partitioned RL."""
         c = self.cfg
@@ -967,18 +1358,30 @@ class WorldAndNaturalRLPort:
 
         # 5. Route across the 5 anatomical MaleCNS gustatory organs (Tastekin et al. Cell 2026)
         #    - Organ 1: 6-leg tarsal GRNs (`LgLG` + `LgAG`) detect substrate tastants immediately on foot contact!
+        leg_gates: np.ndarray | None = None
+        if leg_contact_gates is not None:
+            raw_lg = np.clip(np.asarray(leg_contact_gates, dtype=np.float64).reshape(-1), 0.0, 1.0)
+            leg_gates = np.ones(6, dtype=np.float64)
+            leg_gates[: min(6, raw_lg.size)] = raw_lg[: min(6, raw_lg.size)]
+
         if tarsal_taste is not None:
             tt = np.clip(np.asarray(tarsal_taste, dtype=np.float64).reshape(-1), 0.0, 1.0)
             for l_i in range(min(6, tt.size)):
-                if tt[l_i] > 1e-4 and len(self._leg_grn_sn[l_i]) > 0:
-                    engine.add_external_conductance(self._leg_grn_sn[l_i], g_exc_nS=float(c.grn_g_exc_max_ns * tt[l_i]))
+                gate_i = float(leg_gates[l_i]) if leg_gates is not None else 1.0
+                g_leg = float(c.grn_g_exc_max_ns * tt[l_i] * gate_i)
+                if g_leg > 1e-4 and len(self._leg_grn_sn[l_i]) > 0:
+                    engine.add_external_conductance(self._leg_grn_sn[l_i], g_exc_nS=g_leg)
         else:
             tarsal_chem = max(self._sweet_state, self._water_state, self._bitter_state, self._amino_state, self._low_salt_state)
             if tarsal_chem > 1e-4:
-                if len(b["grn_lgag_l"]) > 0:
-                    engine.add_external_conductance(b["grn_lgag_l"], g_exc_nS=float(0.80 * c.grn_g_exc_max_ns * tarsal_chem))
-                if len(b["grn_lgag_r"]) > 0:
-                    engine.add_external_conductance(b["grn_lgag_r"], g_exc_nS=float(0.80 * c.grn_g_exc_max_ns * tarsal_chem))
+                gate_l = float(max(leg_gates[0], leg_gates[1], leg_gates[4])) if leg_gates is not None else 1.0
+                gate_r = float(max(leg_gates[2], leg_gates[3], leg_gates[5])) if leg_gates is not None else 1.0
+                g_tl = float(0.80 * c.grn_g_exc_max_ns * tarsal_chem * gate_l)
+                g_tr = float(0.80 * c.grn_g_exc_max_ns * tarsal_chem * gate_r)
+                if len(b["grn_lgag_l"]) > 0 and g_tl > 1e-4:
+                    engine.add_external_conductance(b["grn_lgag_l"], g_exc_nS=g_tl)
+                if len(b["grn_lgag_r"]) > 0 and g_tr > 1e-4:
+                    engine.add_external_conductance(b["grn_lgag_r"], g_exc_nS=g_tr)
 
         #    - Organ 2 & 3: External labellar bristles (`LB1..4` + `BM_Taste` NOMPC) & inner taste pegs (`tpGRN` + `TPMN1/2`)
         #      (Jeong et al. 2016; Sánchez-Alcañiz et al. 2017; Zhou et al. 2019)
@@ -1038,8 +1441,9 @@ class WorldAndNaturalRLPort:
                 engine.add_external_conductance(b[key_b], g_exc_nS=float(gv))
 
         # 6. Foreleg/Wing Contact Pheromones (`ppk25+` F-cells vs `ppk23+/ppk25-` M-cells) & True Nociceptors
-        g_pher_f = c.pheromone_g_exc_max_ns * self._pher_f_state
-        g_pher_m = c.pheromone_g_exc_max_ns * self._pher_m_state
+        foreleg_gate = float(max(leg_gates[0], leg_gates[2])) if leg_gates is not None else 1.0
+        g_pher_f = c.pheromone_g_exc_max_ns * self._pher_f_state * foreleg_gate
+        g_pher_m = c.pheromone_g_exc_max_ns * self._pher_m_state * foreleg_gate
         g_noci = c.noci_g_exc_max_ns * self._noci_state
 
         if len(b["pheromone_f"]) > 0 and g_pher_f > 1e-4:
@@ -1125,6 +1529,8 @@ class WorldAndNaturalRLPort:
         wing_dust: float = 0.0,
         circadian_orn_gain: float = 1.0,
         sensory_gate: float = 1.0,
+        wind_vec: Sequence[float] | None = None,
+        leg_contact_gates: Sequence[float] | np.ndarray | None = None,
         custom_currents_pA: Mapping[int | str, float] | None = None,
     ) -> dict[str, Any]:
         """Advance stereo olfaction, 7-VP thermo/hygro, somatotopic touch, 5-organ taste & natural RL by `1 ms`."""
@@ -1133,6 +1539,7 @@ class WorldAndNaturalRLPort:
         olf_info = self._step_olfaction_1ms(
             engine,
             odor=odor,
+            wind_vec=wind_vec,
             protein_hunger=protein_hunger,
             circadian_orn_gain=circadian_orn_gain,
             sensory_gate=sensory_gate,
@@ -1143,6 +1550,7 @@ class WorldAndNaturalRLPort:
             humidity_rel=humidity_rel,
             tactile=tactile,
             head_dust=head_dust,
+            wind_vec=wind_vec,
         )
         rl_info = self._step_gustation_pheromones_and_rl_1ms(
             engine,
@@ -1166,6 +1574,7 @@ class WorldAndNaturalRLPort:
             swallowing_gate=swallowing_gate,
             food_hardness=food_hardness,
             wing_dust=wing_dust,
+            leg_contact_gates=leg_contact_gates,
         )
 
         n_custom = 0

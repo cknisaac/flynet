@@ -25,6 +25,35 @@ import numpy as np
 
 
 @dataclass(frozen=True)
+class ParaIsoformProfile:
+    """Alternative splice-isoform kinetic profile for Drosophila *paralytic* (`DmNav`).
+
+    Grounded in O'Dowd et al. (1995), Olson et al. (2008), Lin et al. (2009, 2012),
+    and Günay et al. (2015): mutually exclusive Exons K/L govern persistent I_NaP
+    window current, while cassette exons f/e/j/h tune V_{1/2,m}, V_{1/2,h}, tau_{m,h},
+    and resurgent tail conductance I_NaR.
+    """
+
+    isoform_id: int
+    name: str
+    dv_m_mv: float
+    dv_h_mv: float
+    tau_scale: float
+    exon_l_frac: float
+    f_nar: float
+
+
+PARA_ISOFORM_PROFILES: Final[tuple[ParaIsoformProfile, ...]] = (
+    ParaIsoformProfile(0, "PARA_GF_FAST",     -1.7, -0.5, 0.60, 0.25, 0.000),
+    ParaIsoformProfile(1, "PARA_SPARSE_KC",    2.3, -2.5, 0.92, 0.00, 0.000),
+    ParaIsoformProfile(2, "PARA_CANONICAL",    0.0,  0.0, 1.00, 1.00, 0.004),
+    ParaIsoformProfile(3, "PARA_TONIC_EXONL", -2.0,  3.0, 1.15, 1.40, 0.016),
+    ParaIsoformProfile(4, "PARA_BURST_CX",    -1.0,  2.5, 1.05, 1.20, 0.010),
+)
+PARA_ISOFORM_NAMES: Final[tuple[str, ...]] = tuple(p.name for p in PARA_ISOFORM_PROFILES)
+
+
+@dataclass(frozen=True)
 class CellFamilyBiophysics:
     """Unipolar 3-compartment `(Passive Soma <-> Dendrite <-> Distal SIZ)` biophysical profile."""
 
@@ -71,6 +100,10 @@ class CellFamilyBiophysics:
     gbar_shaker_nS: float = 0.0  # Axonal/SIZ Shaker (Kv1) fast N-type transient A-current (Ryglewski & Duch 2009)
     gbar_kna_nS: float = 0.0     # dSlo2/Slack Na+-activated K+ shunting brake coupled to I_NaP (Byers et al. 2021)
     homeo_target_hz: float = 4.0 # Pumilio/Cdk5 intrinsic SIZ homeostatic firing set-point (Giachello & Baines 2015)
+    # v1.3.0 Para splice isoform & fast/slow nAChR subunit kinetics
+    para_isoform_id: int = 2     # Default PARA_CANONICAL (0=GF_FAST, 1=SPARSE_KC, 2=CANONICAL, 3=TONIC_EXONL, 4=BURST_CX)
+    f_ach_slow: float = 0.28     # Postsynaptic fraction of slow Ca2+-permeable Dalpha5/Dalpha7 nAChR (tau = 8.5 ms)
+    ca_frac_ach: float = 0.06    # Fractional Ca2+ current carried by slow nAChR subunit complex
 
 
 # 24 biologically distinct FlyCellAtlas cell families spanning the intact adult CNS
@@ -87,6 +120,7 @@ FLYCELLATLAS_FAMILIES: Final[tuple[CellFamilyBiophysics, ...]] = (
         grade_v_half_mV=-44.0, grade_k_slope_mV=5.0, grade_gain=0.48,
         gbar_shab_nS=1.65, gbar_cal_nS=0.12, gbar_ih_nS=0.08, ipump_max_pA=3.0,
         alpha_gabab=0.15, alpha_mglura=0.10, f_eglu=0.85, alpha_nmda=0.0,
+        para_isoform_id=2, f_ach_slow=0.20, ca_frac_ach=0.06,
     ),
     CellFamilyBiophysics(
         family_id=1,
@@ -99,6 +133,7 @@ FLYCELLATLAS_FAMILIES: Final[tuple[CellFamilyBiophysics, ...]] = (
         grade_v_half_mV=-48.0, grade_k_slope_mV=4.5, grade_gain=0.52,
         gbar_shab_nS=0.95, gbar_cal_nS=0.10, gbar_ih_nS=0.14, ipump_max_pA=2.5,
         alpha_gabab=0.18, alpha_mglura=0.12, f_eglu=0.0, alpha_nmda=0.0,
+        para_isoform_id=2, f_ach_slow=0.20, ca_frac_ach=0.06,
     ),
     CellFamilyBiophysics(
         family_id=2,
@@ -111,6 +146,7 @@ FLYCELLATLAS_FAMILIES: Final[tuple[CellFamilyBiophysics, ...]] = (
         grade_v_half_mV=-47.5, grade_k_slope_mV=4.5, grade_gain=0.55,
         gbar_shab_nS=0.45, gbar_cat_nS=0.06, gbar_cal_nS=0.10, gbar_ih_nS=0.12, ipump_max_pA=2.0,
         alpha_gabab=0.22, alpha_mglura=0.15, alpha_machra=0.08, f_eglu=0.0, alpha_nmda=0.05,
+        para_isoform_id=2, f_ach_slow=0.22, ca_frac_ach=0.06,
     ),
     CellFamilyBiophysics(
         family_id=3,
@@ -123,6 +159,7 @@ FLYCELLATLAS_FAMILIES: Final[tuple[CellFamilyBiophysics, ...]] = (
         grade_v_half_mV=-47.5, grade_k_slope_mV=4.5, grade_gain=0.42,
         gbar_shab_nS=0.35, gbar_cal_nS=0.08, gbar_ih_nS=0.08, ipump_max_pA=2.0,
         alpha_gabab=0.20, alpha_mglura=0.15, f_eglu=0.10, alpha_nmda=0.04,
+        para_isoform_id=2, f_ach_slow=0.22, ca_frac_ach=0.06,
     ),
     CellFamilyBiophysics(
         family_id=4,
@@ -135,6 +172,7 @@ FLYCELLATLAS_FAMILIES: Final[tuple[CellFamilyBiophysics, ...]] = (
         grade_v_half_mV=-48.0, grade_k_slope_mV=4.0, grade_gain=0.62,
         gbar_shab_nS=0.45, gbar_cal_nS=0.12, gbar_ih_nS=0.06, ipump_max_pA=2.0,
         alpha_gabab=0.20, alpha_mglura=0.12, alpha_machra=0.05, f_eglu=0.0, alpha_nmda=0.0,
+        para_isoform_id=2, f_ach_slow=0.20, ca_frac_ach=0.07,
     ),
     # --- Optic Spiking & Visual Projection Families (5..7) ---
     CellFamilyBiophysics(
@@ -148,6 +186,7 @@ FLYCELLATLAS_FAMILIES: Final[tuple[CellFamilyBiophysics, ...]] = (
         grade_v_half_mV=0.0, grade_k_slope_mV=1.0, grade_gain=0.0,
         gbar_nap_nS=0.02, gbar_cat_nS=0.05, gbar_cal_nS=0.08, gbar_ih_nS=0.06, ipump_max_pA=2.5,
         alpha_gabab=0.22, alpha_mglura=0.15, f_eglu=0.25, alpha_nmda=0.15,
+        para_isoform_id=2, f_ach_slow=0.22, ca_frac_ach=0.06,
     ),
     CellFamilyBiophysics(
         family_id=6,
@@ -160,6 +199,7 @@ FLYCELLATLAS_FAMILIES: Final[tuple[CellFamilyBiophysics, ...]] = (
         grade_v_half_mV=0.0, grade_k_slope_mV=1.0, grade_gain=0.0,
         gbar_nap_nS=0.03, gbar_cat_nS=0.08, gbar_cal_nS=0.12, gbar_ih_nS=0.08, ipump_max_pA=3.5,
         alpha_gabab=0.28, alpha_mglura=0.15, f_eglu=0.30, alpha_nmda=0.20,
+        para_isoform_id=2, f_ach_slow=0.24, ca_frac_ach=0.07,
     ),
     CellFamilyBiophysics(
         family_id=7,
@@ -173,6 +213,7 @@ FLYCELLATLAS_FAMILIES: Final[tuple[CellFamilyBiophysics, ...]] = (
         grade_v_half_mV=-50.0, grade_k_slope_mV=5.0, grade_gain=0.38,
         gbar_shab_nS=0.55, gbar_nap_nS=0.04, gbar_cal_nS=0.20, gbar_ih_nS=0.15, ipump_max_pA=5.0,
         alpha_gabab=0.22, alpha_mglura=0.12, f_eglu=0.0, alpha_nmda=0.12,
+        para_isoform_id=2, f_ach_slow=0.20, ca_frac_ach=0.07,
     ),
     # --- Mushroom Body Families (8..11) ---
     CellFamilyBiophysics(
@@ -186,6 +227,7 @@ FLYCELLATLAS_FAMILIES: Final[tuple[CellFamilyBiophysics, ...]] = (
         grade_v_half_mV=0.0, grade_k_slope_mV=1.0, grade_gain=0.0,
         gbar_cal_nS=0.05, gbar_ih_nS=0.02, ipump_max_pA=1.2,
         alpha_gabab=0.38, alpha_mglura=0.22, alpha_machra=-0.18, f_eglu=0.15, alpha_nmda=0.22,
+        para_isoform_id=1, f_ach_slow=0.45, ca_frac_ach=0.09,
     ),
     CellFamilyBiophysics(
         family_id=9,
@@ -198,6 +240,7 @@ FLYCELLATLAS_FAMILIES: Final[tuple[CellFamilyBiophysics, ...]] = (
         grade_v_half_mV=0.0, grade_k_slope_mV=1.0, grade_gain=0.0,
         gbar_nap_nS=0.05, gbar_cat_nS=0.10, gbar_cal_nS=0.18, gbar_ih_nS=0.12, ipump_max_pA=4.5,
         alpha_gabab=0.28, alpha_mglura=0.20, f_eglu=0.35, alpha_nmda=0.32,
+        para_isoform_id=2, f_ach_slow=0.40, ca_frac_ach=0.09,
     ),
     CellFamilyBiophysics(
         family_id=10,
@@ -211,6 +254,7 @@ FLYCELLATLAS_FAMILIES: Final[tuple[CellFamilyBiophysics, ...]] = (
         # Endogenous I_NaP + DmIh pacemaker -> ~5-8 Hz tonic resting DAN rate (Gonzalo-Gomez 2012; Cohn 2015)
         gbar_nap_nS=0.14, gbar_cat_nS=0.12, gbar_cal_nS=0.14, gbar_ih_nS=0.28, ipump_max_pA=3.5,
         alpha_gabab=0.32, alpha_mglura=0.22, f_eglu=0.45, alpha_nmda=0.26,
+        para_isoform_id=3, f_ach_slow=0.35, ca_frac_ach=0.08,
     ),
     CellFamilyBiophysics(
         family_id=11,
@@ -223,6 +267,7 @@ FLYCELLATLAS_FAMILIES: Final[tuple[CellFamilyBiophysics, ...]] = (
         grade_v_half_mV=-47.0, grade_k_slope_mV=4.2, grade_gain=0.24,
         gbar_shab_nS=0.30, gbar_cal_nS=0.15, gbar_ih_nS=0.08, ipump_max_pA=3.0,
         alpha_gabab=0.25, alpha_mglura=0.15, f_eglu=0.20, alpha_nmda=0.10,
+        para_isoform_id=2, f_ach_slow=0.30, ca_frac_ach=0.07,
     ),
     # --- Central Brain, CX, Olfaction, SEZ Families (12..17) ---
     CellFamilyBiophysics(
@@ -236,6 +281,7 @@ FLYCELLATLAS_FAMILIES: Final[tuple[CellFamilyBiophysics, ...]] = (
         grade_v_half_mV=0.0, grade_k_slope_mV=1.0, grade_gain=0.0,
         gbar_nap_nS=0.04, gbar_cat_nS=0.08, gbar_cal_nS=0.12, gbar_ih_nS=0.10, ipump_max_pA=3.5,
         alpha_gabab=0.34, alpha_mglura=0.18, alpha_machra=0.10, f_eglu=0.45, alpha_nmda=0.25,
+        para_isoform_id=2, f_ach_slow=0.28, ca_frac_ach=0.06,
     ),
     CellFamilyBiophysics(
         family_id=13,
@@ -249,6 +295,7 @@ FLYCELLATLAS_FAMILIES: Final[tuple[CellFamilyBiophysics, ...]] = (
         # AL iLNs express Gq-coupled mAChR-A excitation counteracting STD (Rozenfeld et al. 2019)
         gbar_nap_nS=0.03, gbar_cat_nS=0.08, gbar_cal_nS=0.10, gbar_ih_nS=0.10, ipump_max_pA=3.0,
         alpha_gabab=0.28, alpha_mglura=0.15, alpha_machra=0.26, f_eglu=0.25, alpha_nmda=0.15,
+        para_isoform_id=2, f_ach_slow=0.28, ca_frac_ach=0.06,
     ),
     CellFamilyBiophysics(
         family_id=14,
@@ -262,6 +309,7 @@ FLYCELLATLAS_FAMILIES: Final[tuple[CellFamilyBiophysics, ...]] = (
         # Enriched Ca-alpha1T (Cav3) + DmIh for rebound & PFNa 180-deg Ca2+ spike inversion (Ishida 2025 Cell)
         gbar_nap_nS=0.06, gbar_cat_nS=0.42, gbar_cal_nS=0.16, gbar_ih_nS=0.20, ipump_max_pA=3.8,
         alpha_gabab=0.32, alpha_mglura=0.20, f_eglu=0.30, alpha_nmda=0.35,
+        para_isoform_id=4, f_ach_slow=0.35, ca_frac_ach=0.08,
     ),
     CellFamilyBiophysics(
         family_id=15,
@@ -275,6 +323,7 @@ FLYCELLATLAS_FAMILIES: Final[tuple[CellFamilyBiophysics, ...]] = (
         # High presynaptic GABA_B on ORN/GRN/JO axon terminals (Olsen & Wilson 2008)
         gbar_cal_nS=0.08, gbar_ih_nS=0.06, ipump_max_pA=2.8,
         alpha_gabab=0.55, alpha_mglura=0.15, f_eglu=0.0, alpha_nmda=0.0,
+        para_isoform_id=2, f_ach_slow=0.20, ca_frac_ach=0.05,
     ),
     CellFamilyBiophysics(
         family_id=16,
@@ -287,6 +336,7 @@ FLYCELLATLAS_FAMILIES: Final[tuple[CellFamilyBiophysics, ...]] = (
         grade_v_half_mV=0.0, grade_k_slope_mV=1.0, grade_gain=0.0,
         gbar_nap_nS=0.07, gbar_cat_nS=0.14, gbar_cal_nS=0.28, gbar_ih_nS=0.16, ipump_max_pA=6.5,
         alpha_gabab=0.26, alpha_mglura=0.18, f_eglu=0.45, alpha_nmda=0.28,
+        para_isoform_id=2, f_ach_slow=0.25, ca_frac_ach=0.07,
     ),
     CellFamilyBiophysics(
         family_id=17,
@@ -299,6 +349,7 @@ FLYCELLATLAS_FAMILIES: Final[tuple[CellFamilyBiophysics, ...]] = (
         grade_v_half_mV=0.0, grade_k_slope_mV=1.0, grade_gain=0.0,
         gbar_nap_nS=0.09, gbar_cat_nS=0.12, gbar_cal_nS=0.32, gbar_ih_nS=0.15, ipump_max_pA=7.5,
         alpha_gabab=0.25, alpha_mglura=0.20, f_eglu=0.40, alpha_nmda=0.22,
+        para_isoform_id=4, f_ach_slow=0.25, ca_frac_ach=0.06,
     ),
     # --- Ventral Nerve Cord Families (18..23; Azevedo et al. 2020 Henneman Law) ---
     CellFamilyBiophysics(
@@ -312,6 +363,7 @@ FLYCELLATLAS_FAMILIES: Final[tuple[CellFamilyBiophysics, ...]] = (
         grade_v_half_mV=0.0, grade_k_slope_mV=1.0, grade_gain=0.0,
         gbar_nap_nS=0.08, gbar_cat_nS=0.15, gbar_cal_nS=0.45, gbar_ih_nS=0.22, ipump_max_pA=14.0,
         alpha_gabab=0.25, alpha_mglura=0.20, f_eglu=0.35, alpha_nmda=0.20,
+        para_isoform_id=2, f_ach_slow=0.15, ca_frac_ach=0.05,
     ),
     CellFamilyBiophysics(
         family_id=19,
@@ -324,6 +376,7 @@ FLYCELLATLAS_FAMILIES: Final[tuple[CellFamilyBiophysics, ...]] = (
         grade_v_half_mV=0.0, grade_k_slope_mV=1.0, grade_gain=0.0,
         gbar_nap_nS=0.10, gbar_cat_nS=0.14, gbar_cal_nS=0.35, gbar_ih_nS=0.18, ipump_max_pA=10.0,
         alpha_gabab=0.25, alpha_mglura=0.20, f_eglu=0.35, alpha_nmda=0.22,
+        para_isoform_id=3, f_ach_slow=0.22, ca_frac_ach=0.06,
     ),
     CellFamilyBiophysics(
         family_id=20,
@@ -337,6 +390,7 @@ FLYCELLATLAS_FAMILIES: Final[tuple[CellFamilyBiophysics, ...]] = (
         # Para exon-L persistent I_NaP + Dmca1D L-type plateau drives endogenous SETi postural tone (Lin 2012; Kadas 2017)
         gbar_nap_nS=0.18, gbar_cat_nS=0.12, gbar_cal_nS=0.28, gbar_ih_nS=0.16, ipump_max_pA=7.5,
         alpha_gabab=0.26, alpha_mglura=0.20, f_eglu=0.35, alpha_nmda=0.24,
+        para_isoform_id=3, f_ach_slow=0.25, ca_frac_ach=0.06,
     ),
     CellFamilyBiophysics(
         family_id=21,
@@ -349,6 +403,7 @@ FLYCELLATLAS_FAMILIES: Final[tuple[CellFamilyBiophysics, ...]] = (
         grade_v_half_mV=0.0, grade_k_slope_mV=1.0, grade_gain=0.0,
         gbar_nap_nS=0.10, gbar_cat_nS=0.12, gbar_cal_nS=0.32, gbar_ih_nS=0.16, ipump_max_pA=9.0,
         alpha_gabab=0.25, alpha_mglura=0.20, f_eglu=0.35, alpha_nmda=0.20,
+        para_isoform_id=2, f_ach_slow=0.22, ca_frac_ach=0.06,
     ),
     CellFamilyBiophysics(
         family_id=22,
@@ -361,6 +416,7 @@ FLYCELLATLAS_FAMILIES: Final[tuple[CellFamilyBiophysics, ...]] = (
         grade_v_half_mV=0.0, grade_k_slope_mV=1.0, grade_gain=0.0,
         gbar_nap_nS=0.05, gbar_cat_nS=0.14, gbar_cal_nS=0.14, gbar_ih_nS=0.12, ipump_max_pA=4.0,
         alpha_gabab=0.28, alpha_mglura=0.18, alpha_machra=0.08, f_eglu=0.40, alpha_nmda=0.20,
+        para_isoform_id=2, f_ach_slow=0.25, ca_frac_ach=0.06,
     ),
     CellFamilyBiophysics(
         family_id=23,
@@ -373,6 +429,7 @@ FLYCELLATLAS_FAMILIES: Final[tuple[CellFamilyBiophysics, ...]] = (
         grade_v_half_mV=0.0, grade_k_slope_mV=1.0, grade_gain=0.0,
         gbar_nap_nS=0.03, gbar_cat_nS=0.12, gbar_cal_nS=0.10, gbar_ih_nS=0.10, ipump_max_pA=3.5,
         alpha_gabab=0.35, alpha_mglura=0.15, alpha_machra=0.12, f_eglu=0.25, alpha_nmda=0.12,
+        para_isoform_id=2, f_ach_slow=0.25, ca_frac_ach=0.06,
     ),
 )
 
@@ -402,9 +459,17 @@ ORT_FAST_TARGET_PREFIXES: Final[tuple[str, ...]] = (
     "L1", "L2", "L3", "Am", "Lai", "Dm8", "Dm9", "Dm-DRA", "Tm5", "Tm20", "OCG", "DNp28",
 )
 
+# Auditory courtship IPI-rebound cell types (aPN1, aIP-c AVLP720-722m, vPN1 AVLP761-763m)
+AUD_REBOUND_TYPES: Final[frozenset[str]] = frozenset({
+    "CB1078", "CB1542", "SAD051_a", "SAD051_b", "SAD052", "SAD057",
+    "AVLP720m", "AVLP721m", "AVLP722m",
+    "AVLP761m", "AVLP762m", "AVLP763m",
+})
+
 # Presynaptic O(N) Tsodyks-Markram short-term plasticity table: (U_0, tau_rec_ms, tau_fac_ms)
 STP_PRESYN_TABLE: Final[dict[str, tuple[float, float, float]]] = {
     "ORN":          (0.75, 500.0, 0.0),   # Kazama & Wilson 2008 MPFA Pr ~ 0.75, strong vesicle depletion STD
+    "JO_B":         (0.45,  38.0, 0.0),   # Fast-recovering auditory JO-B STD preserving 35 ms courtship song pulse IPIs
     "SENSORY":      (0.48, 220.0, 0.0),   # JO / FeCO / CS mechanosensory onset adaptation
     "ALPN":         (0.18, 110.0, 140.0), # Gruntman & Turner 2013 sustaining/facilitating PN->KC calyx claws
     "ALLN":         (0.20, 120.0, 110.0), # Nagel & Wilson 2016 sustaining AL local interneuron inhibition
@@ -423,7 +488,10 @@ STP_PRESYN_TABLE: Final[dict[str, tuple[float, float, float]]] = {
 ENGINE_BIOPHYSICS_DEFAULTS: Final[dict[str, float]] = {
     "dt_ms": 1.0,
     # Fast ionotropic receptor kinetics & reversal potentials
-    "tau_ach_ms": 2.5,
+    "tau_ach_ms": 2.5,      # Backward-compatible default single-trace nAChR tau
+    "tau_ach_fast_ms": 2.0, # Fast nAChR_fast subunit tau (alpha1/alpha2/alpha6 + fast Dalpha7; SCHEMA v4)
+    "tau_ach_slow_ms": 8.5, # Slow Ca2+-permeable Dalpha5/Dalpha7 nAChR subunit tau (SCHEMA v4)
+    "f_ca_ach_fast": 0.02,  # Baseline fast nAChR Ca2+ permeability fraction
     "tau_ort_ms": 1.6,      # Ultra-fast Ort histamine Cl- channel (Pantazis et al. 2008)
     "tau_gaba_ms": 7.5,     # Rdl GABA_A / HisCl1
     "tau_glucl_ms": 12.0,   # GluCla
@@ -703,6 +771,9 @@ def build_biophysical_vectors(
     alpha_machra = _lut("alpha_machra")[family_id].copy()
     f_eglu = _lut("f_eglu")[family_id].copy()
     alpha_nmda = _lut("alpha_nmda")[family_id].copy()
+    f_ach_slow = _lut("f_ach_slow")[family_id].copy()
+    ca_frac_ach = _lut("ca_frac_ach")[family_id].copy()
+    para_isoform_id = np.array([int(f.para_isoform_id) for f in FLYCELLATLAS_FAMILIES], dtype=np.uint8)[family_id].copy()
     is_spiking = _lut("is_spiking")[family_id].copy()
     is_graded = _lut("is_graded")[family_id].copy()
     grade_v_half = _lut("grade_v_half_mV")[family_id].copy()
@@ -765,9 +836,41 @@ def build_biophysical_vectors(
     if np.any(is_cx_plat):
         gbar_cal[is_cx_plat] = np.maximum(gbar_cal[is_cx_plat], 0.28)
 
-    # 4) Ultra-fast Ort histamine Cl- decay (1.6 ms vs 7.5 ms Rdl) on photoreceptor postsynaptic targets
-    is_ort_fast = np.array([t.startswith(ORT_FAST_TARGET_PREFIXES) for t in tp_arr], dtype=bool)
-    tau_gaba_vec = np.where(is_ort_fast, float(p["tau_ort_ms"]), float(p["tau_gaba_ms"])).astype(np.float32)
+    # 3c) Auditory 35 ms IPI post-inhibitory rebound biophysics on aPN1 / AVLP720-722m / vPN1
+    is_aud_rebound = np.isin(tp_arr, list(AUD_REBOUND_TYPES))
+    if np.any(is_aud_rebound):
+        gbar_cat[is_aud_rebound] = 0.55
+        gbar_ih[is_aud_rebound] = 0.22
+
+    # 3d) Para (DmNav) splice-isoform cell-type overrides & receptor subunit kinetics overrides
+    is_gf_fast_para = (
+        (tp_arr == "DNp01")
+        | (tp_arr == "TTMn")
+        | (tp_arr == "PSI")
+        | np.array([t.startswith("OCG") for t in tp_arr], dtype=bool)
+    )
+    if np.any(is_gf_fast_para):
+        para_isoform_id[is_gf_fast_para] = 0  # PARA_GF_FAST (Exon K + f + a/b)
+    if np.any(is_pc1):
+        para_isoform_id[is_pc1] = 4  # PARA_BURST_CX (Exon L + h + a/b)
+
+    is_fast_escape_ach = (tp_arr == "DNp01") | (tp_arr == "TTMn") | (tp_arr == "PSI")
+    if np.any(is_fast_escape_ach):
+        f_ach_slow[is_fast_escape_ach] = 0.12
+        ca_frac_ach[is_fast_escape_ach] = 0.08
+    is_lptc_centrif = np.isin(tp_arr, ["DCH", "VCH", "V1"])
+    if np.any(is_lptc_centrif):
+        f_ach_slow[is_lptc_centrif] = 0.20
+        ca_frac_ach[is_lptc_centrif] = 0.07
+
+    para_dv_m_mv = np.array([pr.dv_m_mv for pr in PARA_ISOFORM_PROFILES], dtype=np.float32)[para_isoform_id]
+    para_dv_h_mv = np.array([pr.dv_h_mv for pr in PARA_ISOFORM_PROFILES], dtype=np.float32)[para_isoform_id]
+    para_tau_scale = np.array([pr.tau_scale for pr in PARA_ISOFORM_PROFILES], dtype=np.float32)[para_isoform_id]
+    para_exon_l_frac = np.array([pr.exon_l_frac for pr in PARA_ISOFORM_PROFILES], dtype=np.float32)[para_isoform_id]
+    para_f_nar = np.array([pr.f_nar for pr in PARA_ISOFORM_PROFILES], dtype=np.float32)[para_isoform_id]
+
+    # 4) SCHEMA v4 decouples ultra-fast 1.6 ms Ort histamine via companion W_ort CSR, so Rdl runs at pure 7.5 ms everywhere!
+    tau_gaba_vec = np.full(n, float(p["tau_gaba_ms"]), dtype=np.float32)
 
     # 5) Primary sensory terminals (100% of CNS inputs onto sensory afferents are axo-axonic!)
     if superclasses is not None:
@@ -875,6 +978,14 @@ def build_biophysical_vectors(
         "alpha_machra": alpha_machra,
         "f_eglu": f_eglu,
         "alpha_nmda": alpha_nmda,
+        "f_ach_slow": f_ach_slow,
+        "ca_frac_ach": ca_frac_ach,
+        "para_isoform_id": para_isoform_id.astype(np.uint8),
+        "para_dv_m_mv": para_dv_m_mv,
+        "para_dv_h_mv": para_dv_h_mv,
+        "para_tau_scale": para_tau_scale,
+        "para_exon_l_frac": para_exon_l_frac,
+        "para_f_nar": para_f_nar,
         "tau_gaba_vec": tau_gaba_vec,
         "is_primary_sensory": is_prim_sens.astype(np.uint8),
         "is_spiking": is_spiking,

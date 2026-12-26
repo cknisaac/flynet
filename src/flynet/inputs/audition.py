@@ -31,6 +31,7 @@ import math
 from typing import Any, Mapping, Sequence
 
 import numpy as np
+import torch
 
 # Thermal energy at 298 K (25 C) & speed of sound in air (mm/s)
 K_B_T_J: float = 4.11e-21
@@ -39,6 +40,53 @@ INTER_ARISTA_HALF_MM: float = 0.33  # 0.66 mm bilateral arista separation (Morle
 INTERNAL_SR_HZ: int = 16000
 SAMPLES_PER_MS: int = 16
 MECH_SUBSTEPS: int = 2  # 32 kHz (dt = 31.25 us) RK2 mechanical integration
+
+
+def _pack_pcg64(rng: np.random.Generator) -> np.ndarray:
+    """Pack NumPy PCG64 generator state into a pickle-free `(6,) uint64` array."""
+    bg = rng.bit_generator.state
+    st = bg["state"]
+    s, inc = int(st["state"]), int(st["inc"])
+    mask = (1 << 64) - 1
+    return np.array(
+        [
+            s & mask,
+            s >> 64,
+            inc & mask,
+            inc >> 64,
+            int(bg["has_uint32"]),
+            int(bg["uinteger"]),
+        ],
+        dtype=np.uint64,
+    )
+
+
+def _unpack_pcg64(rng: np.random.Generator, arr: np.ndarray) -> None:
+    """Restore NumPy PCG64 generator state from a `(6,) uint64` array."""
+    a = np.asarray(arr, dtype=np.uint64).reshape(-1)
+    if a.size < 6:
+        return
+    rng.bit_generator.state = {
+        "bit_generator": "PCG64",
+        "state": {
+            "state": int(a[0]) | (int(a[1]) << 64),
+            "inc": int(a[2]) | (int(a[3]) << 64),
+        },
+        "has_uint32": int(a[4]),
+        "uinteger": int(a[5]),
+    }
+
+
+def _design_bandpass_biquad(f0_hz: float, q: float, fs_hz: float) -> tuple[float, float, float, float]:
+    """Audio EQ Cookbook 2nd-order constant-0 dB-peak bandpass biquad `(b0, b2, a1, a2)` (`b1 == 0`)."""
+    w0 = 2.0 * math.pi * float(f0_hz) / float(fs_hz)
+    alpha = math.sin(w0) / (2.0 * max(float(q), 0.1))
+    inv_a0 = 1.0 / (1.0 + alpha)
+    b0 = alpha * inv_a0
+    b2 = -b0
+    a1 = (-2.0 * math.cos(w0)) * inv_a0
+    a2 = (1.0 - alpha) * inv_a0
+    return b0, b2, a1, a2
 
 
 def _quat_to_rotmat(quat_wxyz: Sequence[float]) -> np.ndarray:
@@ -231,6 +279,7 @@ class _SingleHopfAristaState:
         self.v = 0.0
         self.xap = self.xa0
         self.xam = self.xa0
+        self.last_x_16 = np.zeros(SAMPLES_PER_MS, dtype=np.float64)
 
     def step_chunk_1ms(
         self,
@@ -275,6 +324,10 @@ class _SingleHopfAristaState:
 
         x_4 = np.empty(4, dtype=np.float64)
         v_4 = np.empty(4, dtype=np.float64)
+        x_16 = self.last_x_16
+        if x_16.shape[0] != len(u_air_16):
+            x_16 = np.empty(len(u_air_16), dtype=np.float64)
+            self.last_x_16 = x_16
         q_idx = 0
         n_idx = 0
         exp = math.exp
@@ -319,6 +372,7 @@ class _SingleHopfAristaState:
                 xap += dt * dxap2
                 xam += dt * dxam2
 
+            x_16[k] = x
             if (k + 1) % 4 == 0 and q_idx < 4:
                 x_4[q_idx] = x
                 v_4[q_idx] = v
@@ -356,6 +410,11 @@ class HopfStereoAristaPort:
         self._b1 = (1.0 - az) * inv_d0
         self._a1 = (1.0 - ap) * inv_d0
 
+        # 2nd-order biquad carrier demixing on 16 kHz arista displacement:
+        # Narrowband sine band (JO-B1_c/JO-B2: 150 Hz, Q=2.4) vs pulse band (JO-B1_a/b + JO-B3/4: 260 Hz, Q=1.5)
+        self._bq_sine_coef = _design_bandpass_biquad(150.0, 2.4, fs)
+        self._bq_pulse_coef = _design_bandpass_biquad(260.0, 1.5, fs)
+
         # Precompute 3D inclined funiculus hinge unit normals in head frame (+X fwd, +Y left, +Z up)
         psi = math.radians(self.cfg.wind_ant_angle_deg)
         alp = math.radians(self.cfg.funiculus_elev_deg)
@@ -379,6 +438,9 @@ class HopfStereoAristaPort:
 
         self._engine_cache_id: int | None = None
         self._bindings: dict[str, np.ndarray] = {}
+        self._jo_batch_idx_gpu: torch.Tensor | None = None
+        self._jo_batch_slot_gpu: torch.Tensor | None = None
+        self._jo_eff_idx_gpu: torch.Tensor | None = None
         self._audio_queue: np.ndarray | None = None
         self._audio_cursor_ms: int = 0
         self._pending_wind: np.ndarray | None = None
@@ -398,6 +460,12 @@ class HopfStereoAristaPort:
         self._arista_l.reset()
         self._arista_r.reset()
 
+        # 2nd-order biquad states [L, R] x [z1, z2] & smooth 16 ms carrier RMS envelopes
+        self._bq_sine_z = np.zeros((2, 2), dtype=np.float64)
+        self._bq_pulse_z = np.zeros((2, 2), dtype=np.float64)
+        self._b_sine_rms2 = np.zeros(2, dtype=np.float64)
+        self._b_pulse_rms2 = np.zeros(2, dtype=np.float64)
+
         # Tonotopic & half-wave push/pull JO-A / JO-B / JO-D filter states [L, R]
         self._a_fast_lp = np.zeros(2, dtype=np.float64)
         self._a_adapt = np.zeros(2, dtype=np.float64)
@@ -407,6 +475,18 @@ class HopfStereoAristaPort:
         self._b_env_push = np.zeros(2, dtype=np.float64)
         self._b_env_pull = np.zeros(2, dtype=np.float64)
 
+        # Causal AMMC-B2 rebound-inhibition 35 ms IPI bandpass ODE states [L, R]
+        # (Clemens et al. 2015/2021; Yamada et al. 2018)
+        self._ipi_p_fast = np.zeros(2, dtype=np.float64)
+        self._ipi_p_slow = np.zeros(2, dtype=np.float64)
+        self._ipi_d_std = np.zeros(2, dtype=np.float64)
+        self._ipi_i_pre = np.zeros(2, dtype=np.float64)
+        self._ipi_i_b2 = np.zeros(2, dtype=np.float64)
+        self._ipi_h_cat = np.zeros(2, dtype=np.float64)
+        self._ipi_r_win = np.zeros(2, dtype=np.float64)
+        self._ipi_res_lr = np.zeros(2, dtype=np.float64)
+        self._ipi_gate_lr = np.zeros(2, dtype=np.float64)
+
         # 3D Graviception & wind funiculus deflection states [L, R]
         self._d_mech = np.zeros(2, dtype=np.float64)
         self._d_adapt = np.zeros(2, dtype=np.float64)
@@ -415,6 +495,141 @@ class HopfStereoAristaPort:
         self._audio_cursor_ms = 0
         self._pending_wind = None
         self._pending_gravity = None
+
+    def state_dict_numpy(self) -> dict[str, np.ndarray]:
+        """Serialize all Hopf oscillator, biquad, IPI ODE, JO filter, and PCG64 RNG states (`allow_pickle=False`)."""
+        has_q = self._audio_queue is not None
+        has_w = self._pending_wind is not None
+        has_g = self._pending_gravity is not None
+        return {
+            "rng_pcg64": _pack_pcg64(self._rng),
+            "stokes_state": np.array(
+                [
+                    self._xl_prev, self._xr_prev, self._dcl, self._dcr,
+                    self._st_xl_prev, self._st_xr_prev, self._st_yl, self._st_yr,
+                ],
+                dtype=np.float64,
+            ),
+            "arista_l": np.array(
+                [self._arista_l.x, self._arista_l.v, self._arista_l.xap, self._arista_l.xam],
+                dtype=np.float64,
+            ),
+            "arista_r": np.array(
+                [self._arista_r.x, self._arista_r.v, self._arista_r.xap, self._arista_r.xam],
+                dtype=np.float64,
+            ),
+            "arista_l_x16": np.asarray(self._arista_l.last_x_16, dtype=np.float64).copy(),
+            "arista_r_x16": np.asarray(self._arista_r.last_x_16, dtype=np.float64).copy(),
+            "bq_sine_z": self._bq_sine_z.copy(),
+            "bq_pulse_z": self._bq_pulse_z.copy(),
+            "b_sine_rms2": self._b_sine_rms2.copy(),
+            "b_pulse_rms2": self._b_pulse_rms2.copy(),
+            "jo_filters": np.stack(
+                [
+                    self._a_fast_lp, self._a_adapt, self._b_sine_lp, self._b_pulse_lp,
+                    self._b_adapt, self._b_env_push, self._b_env_pull, self._d_mech, self._d_adapt,
+                ],
+                axis=0,
+            ).astype(np.float64, copy=True),
+            "ipi_state": np.stack(
+                [
+                    self._ipi_p_fast, self._ipi_p_slow, self._ipi_d_std, self._ipi_i_pre,
+                    self._ipi_i_b2, self._ipi_h_cat, self._ipi_r_win, self._ipi_res_lr, self._ipi_gate_lr,
+                ],
+                axis=0,
+            ).astype(np.float64, copy=True),
+            "eff_trace": np.array([float(self._eff_trace)], dtype=np.float64),
+            "queue_meta": np.array(
+                [int(self._audio_cursor_ms), 1 if has_q else 0, 1 if has_w else 0, 1 if has_g else 0],
+                dtype=np.int64,
+            ),
+            "audio_queue": (
+                np.asarray(self._audio_queue, dtype=np.float64).copy()
+                if has_q
+                else np.zeros((0, 2), dtype=np.float64)
+            ),
+            "pending_wind": (
+                np.asarray(self._pending_wind, dtype=np.float64).copy()
+                if has_w
+                else np.zeros(3, dtype=np.float64)
+            ),
+            "pending_gravity": (
+                np.asarray(self._pending_gravity, dtype=np.float64).copy()
+                if has_g
+                else np.zeros(3, dtype=np.float64)
+            ),
+        }
+
+    def load_state_dict_numpy(self, d: Mapping[str, np.ndarray]) -> None:
+        """Restore complete audition state from pickle-free NumPy arrays with exact `0.0` drift."""
+        if "rng_pcg64" in d:
+            _unpack_pcg64(self._rng, d["rng_pcg64"])
+        if "stokes_state" in d:
+            st = np.asarray(d["stokes_state"], dtype=np.float64).reshape(-1)
+            if st.size >= 8:
+                (
+                    self._xl_prev, self._xr_prev, self._dcl, self._dcr,
+                    self._st_xl_prev, self._st_xr_prev, self._st_yl, self._st_yr,
+                ) = (float(st[i]) for i in range(8))
+        if "arista_l" in d:
+            al = np.asarray(d["arista_l"], dtype=np.float64).reshape(-1)
+            if al.size >= 4:
+                self._arista_l.x, self._arista_l.v, self._arista_l.xap, self._arista_l.xam = (float(al[i]) for i in range(4))
+        if "arista_r" in d:
+            ar = np.asarray(d["arista_r"], dtype=np.float64).reshape(-1)
+            if ar.size >= 4:
+                self._arista_r.x, self._arista_r.v, self._arista_r.xap, self._arista_r.xam = (float(ar[i]) for i in range(4))
+        if "arista_l_x16" in d:
+            self._arista_l.last_x_16 = np.asarray(d["arista_l_x16"], dtype=np.float64).copy()
+        if "arista_r_x16" in d:
+            self._arista_r.last_x_16 = np.asarray(d["arista_r_x16"], dtype=np.float64).copy()
+        if "bq_sine_z" in d:
+            self._bq_sine_z = np.asarray(d["bq_sine_z"], dtype=np.float64).reshape(2, 2).copy()
+        if "bq_pulse_z" in d:
+            self._bq_pulse_z = np.asarray(d["bq_pulse_z"], dtype=np.float64).reshape(2, 2).copy()
+        if "b_sine_rms2" in d:
+            self._b_sine_rms2 = np.asarray(d["b_sine_rms2"], dtype=np.float64).reshape(2).copy()
+        if "b_pulse_rms2" in d:
+            self._b_pulse_rms2 = np.asarray(d["b_pulse_rms2"], dtype=np.float64).reshape(2).copy()
+        if "jo_filters" in d:
+            jf = np.asarray(d["jo_filters"], dtype=np.float64)
+            if jf.shape == (9, 2):
+                (
+                    self._a_fast_lp, self._a_adapt, self._b_sine_lp, self._b_pulse_lp,
+                    self._b_adapt, self._b_env_push, self._b_env_pull, self._d_mech, self._d_adapt,
+                ) = (jf[i].copy() for i in range(9))
+        if "ipi_state" in d:
+            ip = np.asarray(d["ipi_state"], dtype=np.float64)
+            if ip.ndim == 2 and ip.shape[1] == 2 and ip.shape[0] >= 8:
+                (
+                    self._ipi_p_fast, self._ipi_p_slow, self._ipi_d_std, self._ipi_i_pre,
+                    self._ipi_i_b2, self._ipi_h_cat, self._ipi_r_win, self._ipi_res_lr,
+                ) = (ip[i].copy() for i in range(8))
+                self._ipi_gate_lr = ip[8].copy() if ip.shape[0] >= 9 else self._ipi_res_lr.copy()
+        if "eff_trace" in d:
+            self._eff_trace = float(np.asarray(d["eff_trace"], dtype=np.float64).reshape(-1)[0])
+        if "queue_meta" in d:
+            qm = np.asarray(d["queue_meta"], dtype=np.int64).reshape(-1)
+            if qm.size >= 4:
+                self._audio_cursor_ms = int(qm[0])
+                self._audio_queue = (
+                    np.asarray(d["audio_queue"], dtype=np.float64).copy()
+                    if int(qm[1]) != 0 and "audio_queue" in d
+                    else None
+                )
+                self._pending_wind = (
+                    np.asarray(d["pending_wind"], dtype=np.float64).reshape(3).copy()
+                    if int(qm[2]) != 0 and "pending_wind" in d
+                    else None
+                )
+                self._pending_gravity = (
+                    np.asarray(d["pending_gravity"], dtype=np.float64).reshape(3).copy()
+                    if int(qm[3]) != 0 and "pending_gravity" in d
+                    else None
+                )
+
+    state_dict = state_dict_numpy
+    load_state_dict = load_state_dict_numpy
 
     def _normalize_and_resample_audio(
         self,
@@ -526,13 +741,39 @@ class HopfStereoAristaPort:
             jo_c_l, jo_e_l = ce_l[0::2], ce_l[1::2]
             jo_c_r, jo_e_r = ce_r[0::2], ce_r[1::2]
 
-        # Partition JO-B into sine-preferring low-band (`JO-B1/B2`) vs pulse-preferring mid-band (`JO-B3/B4`)
-        # and opponent half-wave push (+) vs pull (-) subgroups!
+        # Partition JO-B anatomically matching MaleCNS v1.0 AMMC-B1 (aPN1) & DNg29 wiring:
+        # `JO-B1_a/b` + `JO-B3/4` carry the primary pulse-IPI song stream into `aPN1` & `DNg29`,
+        # while `JO-B1_c` + `JO-B2` carry the parallel narrowband sine-song stream (graceful `[0::2]`/`[1::2]` fallback).
+        eng_cts = getattr(engine, "cell_types", None)
+
+        def _split_job_anatomical(arr: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+            if len(arr) <= 1 or eng_cts is None:
+                return _split_halfwave_tonotopic(arr)
+            sine_list: list[int] = []
+            pulse_list: list[int] = []
+            unclear_list: list[int] = []
+            n_cts = len(eng_cts)
+            for idx_i in arr.tolist():
+                gi = int(idx_i)
+                ct = str(eng_cts[gi]).upper() if 0 <= gi < n_cts else ""
+                if ct.startswith(("JO-B1_C", "JO-B2")):
+                    sine_list.append(gi)
+                elif ct.startswith(("JO-B1_A", "JO-B1_B", "JO-B3", "JO-B4")):
+                    pulse_list.append(gi)
+                else:
+                    unclear_list.append(gi)
+            if sine_list and pulse_list:
+                if unclear_list:
+                    sine_list.extend(unclear_list[0::2])
+                    pulse_list.extend(unclear_list[1::2])
+                return np.asarray(sine_list, dtype=np.int64), np.asarray(pulse_list, dtype=np.int64)
+            return _split_halfwave_tonotopic(arr)
+
         jo_a_push_l, jo_a_pull_l = _split_halfwave_tonotopic(jo_a_l)
         jo_a_push_r, jo_a_pull_r = _split_halfwave_tonotopic(jo_a_r)
 
-        jo_b_sine_l, jo_b_pulse_l = _split_halfwave_tonotopic(jo_b_l)
-        jo_b_sine_r, jo_b_pulse_r = _split_halfwave_tonotopic(jo_b_r)
+        jo_b_sine_l, jo_b_pulse_l = _split_job_anatomical(jo_b_l)
+        jo_b_sine_r, jo_b_pulse_r = _split_job_anatomical(jo_b_r)
         jo_b_spush_l, jo_b_spull_l = _split_halfwave_tonotopic(jo_b_sine_l)
         jo_b_spush_r, jo_b_spull_r = _split_halfwave_tonotopic(jo_b_sine_r)
         jo_b_ppush_l, jo_b_ppull_l = _split_halfwave_tonotopic(jo_b_pulse_l)
@@ -564,6 +805,34 @@ class HopfStereoAristaPort:
             "jo_f_l": jo_f_l, "jo_f_r": jo_f_r,
             "jo_eff": jo_eff,
         }
+
+        # Precompute single batched JO GPU index/slot table for 1-H2D / 1-index_add_ injection
+        self._jo_channel_order: tuple[str, ...] = (
+            "jo_a_push_l", "jo_a_pull_l", "jo_a_push_r", "jo_a_pull_r",
+            "jo_b_spush_l", "jo_b_spull_l", "jo_b_spush_r", "jo_b_spull_r",
+            "jo_b_ppush_l", "jo_b_ppull_l", "jo_b_ppush_r", "jo_b_ppull_r",
+            "jo_e_tonic_l", "jo_e_adapt_l", "jo_e_tonic_r", "jo_e_adapt_r",
+            "jo_c_tonic_l", "jo_c_adapt_l", "jo_c_tonic_r", "jo_c_adapt_r",
+            "jo_d_l", "jo_d_r", "jo_f_l", "jo_f_r",
+        )
+        self._jo_batch_idx_gpu = None
+        self._jo_batch_slot_gpu = None
+        self._jo_eff_idx_gpu = None
+        ext_ge = getattr(engine, "_ext_ge", None)
+        if isinstance(ext_ge, torch.Tensor):
+            dev = ext_ge.device
+            idx_chunks: list[np.ndarray] = []
+            slot_chunks: list[np.ndarray] = []
+            for slot_i, key_nm in enumerate(self._jo_channel_order):
+                arr = self._bindings[key_nm]
+                if len(arr) > 0:
+                    idx_chunks.append(arr)
+                    slot_chunks.append(np.full(len(arr), slot_i, dtype=np.int64))
+            if idx_chunks:
+                self._jo_batch_idx_gpu = torch.as_tensor(np.concatenate(idx_chunks), dtype=torch.long, device=dev)
+                self._jo_batch_slot_gpu = torch.as_tensor(np.concatenate(slot_chunks), dtype=torch.long, device=dev)
+            if len(jo_eff) > 0:
+                self._jo_eff_idx_gpu = torch.as_tensor(jo_eff, dtype=torch.long, device=dev)
 
     def _stokes_filter_1ms(self, pcm_16_2: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """Causal DC-blocker + Stokes viscous high-shelf without opposite-phase lateral cancellation."""
@@ -620,6 +889,28 @@ class HopfStereoAristaPort:
         dp = max(0.0, p_nan - p0_nan)
         return g_max * dp
 
+    @staticmethod
+    def _biquad_16(
+        x_16: np.ndarray,
+        coef: tuple[float, float, float, float],
+        z_row: np.ndarray,
+    ) -> np.ndarray:
+        """Apply 2nd-order Transposed Direct Form II bandpass biquad (`b1 == 0`) to 16 samples."""
+        b0, b2, a1, a2 = coef
+        z1 = float(z_row[0])
+        z2 = float(z_row[1])
+        n = len(x_16)
+        y = np.empty(n, dtype=np.float64)
+        for k in range(n):
+            xk = float(x_16[k])
+            yk = b0 * xk + z1
+            z1 = -a1 * yk + z2
+            z2 = b2 * xk - a2 * yk
+            y[k] = yk
+        z_row[0] = z1
+        z_row[1] = z2
+        return y
+
     def step_1ms(
         self,
         engine: Any,
@@ -632,38 +923,74 @@ class HopfStereoAristaPort:
         body_temp_c: float | None = None,
         oa_gain: float | None = None,
         serotonin_level: float | None = None,
+        bath_oa: float | None = None,
+        bath_5ht: float | None = None,
         wing_flight_drive: float = 0.0,
         sensory_gate: float = 1.0,
         sample_rate_hz: int | None = None,
     ) -> dict[str, Any]:
-        """Advance active Hopf aristae, 3D graviception/wind `JO-C/E`, and `JO-A/B/D/F` by `1 ms`."""
+        """Advance active Hopf aristae, 35 ms IPI bandpass, 3D graviception/wind `JO-C/E`, and `JO-A/B/D/F` by `1 ms`."""
         self._ensure_engine_bindings(engine)
         c = self.cfg
         b = self._bindings
         sg = max(0.15, min(1.0, float(sensory_gate)))
 
-        # Ectotherm Q10 + 5-HT / OA / GNG656+flight efferent tuning of Hopf bifurcation distance (Andrés 2016; Su 2018; Loh 2023)
+        # Ectotherm Q10 + 5-HT / OA / pharmacology / GNG656+flight efferent tuning of Hopf bifurcation distance
         t_c = float(body_temp_c) if body_temp_c is not None else float(getattr(engine, "body_temp_c", c.temp_ref_c))
         q10_scale = float(c.hopf_q10 ** ((t_c - c.temp_ref_c) / 10.0))
         k_h = 0.35
+
+        # Pack any GPU neuromodulator / efferent readbacks into ONE sync instead of 4 separate `.item()` stalls!
+        t_reads: list[torch.Tensor] = []
+        r_tags: list[str] = []
+        if oa_gain is None:
+            if hasattr(engine, "c_oa_vuma1") and isinstance(engine.c_oa_vuma1, torch.Tensor):
+                t_reads.append(engine.c_oa_vuma1.reshape(()).to(dtype=torch.float32))
+                r_tags.append("oa1")
+            if hasattr(engine, "c_oa_optic") and isinstance(engine.c_oa_optic, torch.Tensor):
+                t_reads.append(engine.c_oa_optic.reshape(()).to(dtype=torch.float32))
+                r_tags.append("oa2")
+        if serotonin_level is None and hasattr(engine, "c_5ht_al") and isinstance(engine.c_5ht_al, torch.Tensor):
+            t_reads.append(engine.c_5ht_al.reshape(()).to(dtype=torch.float32))
+            r_tags.append("5ht")
+        if len(b["jo_eff"]) > 0 and hasattr(engine, "last_spikes"):
+            ls = engine.last_spikes
+            if isinstance(ls, torch.Tensor):
+                eff_idx = self._jo_eff_idx_gpu if self._jo_eff_idx_gpu is not None else torch.as_tensor(b["jo_eff"], dtype=torch.long, device=ls.device)
+                t_reads.append(ls.index_select(0, eff_idx).mean().reshape(()).to(dtype=torch.float32))
+                r_tags.append("eff")
+
+        vals_map: dict[str, float] = {}
+        if t_reads:
+            packed = torch.stack(t_reads).detach().cpu().tolist()
+            for tag, v in zip(r_tags, packed):
+                vals_map[tag] = float(v)
+
+        b_oa = max(0.0, float(bath_oa if bath_oa is not None else getattr(engine, "pharm_oa_bath", 0.0)))
+        b_5ht = max(0.0, float(bath_5ht if bath_5ht is not None else getattr(engine, "pharm_5ht_bath", 0.0)))
+
         if oa_gain is not None:
-            m_oa = max(0.0, min(1.5, (float(oa_gain) - 1.0) / 0.35))
+            m_oa = max(0.0, min(1.5, (float(oa_gain) - 1.0) / 0.35 + (b_oa / (k_h + b_oa) if b_oa > 0.0 else 0.0)))
         else:
             c_oa = (
-                (float(engine.c_oa_vuma1.item()) if hasattr(engine, "c_oa_vuma1") else 0.0)
-                + (float(engine.c_oa_optic.item()) if hasattr(engine, "c_oa_optic") else 0.0)
+                vals_map.get("oa1", float(getattr(engine, "c_oa_vuma1", 0.0)) if not isinstance(getattr(engine, "c_oa_vuma1", 0.0), torch.Tensor) else 0.0)
+                + vals_map.get("oa2", float(getattr(engine, "c_oa_optic", 0.0)) if not isinstance(getattr(engine, "c_oa_optic", 0.0), torch.Tensor) else 0.0)
+                + b_oa
             )
             m_oa = c_oa / (k_h + c_oa) if c_oa > 0.0 else 0.0
 
         if serotonin_level is not None:
-            c_5ht = max(0.0, float(serotonin_level))
+            c_5ht = max(0.0, float(serotonin_level)) + b_5ht
         else:
-            c_5ht = float(engine.c_5ht_al.item()) if hasattr(engine, "c_5ht_al") else 0.0
+            c_5ht = (
+                vals_map.get("5ht", float(getattr(engine, "c_5ht_al", 0.0)) if not isinstance(getattr(engine, "c_5ht_al", 0.0), torch.Tensor) else 0.0)
+                + b_5ht
+            )
         m_5ht = c_5ht / (k_h + c_5ht) if c_5ht > 0.0 else 0.0
 
-        eff_sp = 0.0
-        if len(b["jo_eff"]) > 0 and hasattr(engine, "last_spikes"):
-            eff_sp = float(engine.last_spikes[b["jo_eff"]].mean().item())
+        eff_sp = vals_map.get("eff", 0.0)
+        if "eff" not in vals_map and len(b["jo_eff"]) > 0 and hasattr(engine, "last_spikes"):
+            eff_sp = float(np.mean(np.asarray(engine.last_spikes)[b["jo_eff"]]))
         w_flight = max(0.0, min(1.0, float(wing_flight_drive)))
         if body_pose and "flight_power_uW" in body_pose:
             w_flight = max(w_flight, min(1.0, float(body_pose["flight_power_uW"]) / 15.0))
@@ -672,7 +999,7 @@ class HopfStereoAristaPort:
 
         s_fb_eff = max(0.35, min(0.98, c.s_fb * (1.0 + 0.14 * m_oa + 0.22 * m_5ht - 0.56 * self._eff_trace)))
         motor_gain = max(0.55, min(1.45, 1.0 + 0.18 * m_5ht + 0.12 * m_oa - 0.46 * self._eff_trace))
-        damping_scale = max(0.75, 1.0 - 0.08 * m_5ht + 0.78 * self._eff_trace)
+        damping_scale = max(0.75, 1.0 - 0.08 * m_5ht + 1.15 * self._eff_trace)
         # Compensate linearized gating-spring adaptation restoring shift so 5-HT/OA increases active Hopf Q at ~200 Hz without detuning!
         alpha_0 = c.g_slope_target * c.f_max_ratio * c.s_fb - (c.g_slope_target - 1.0)
         alpha_eff = c.g_slope_target * (c.f_max_ratio * motor_gain) * s_fb_eff - (c.g_slope_target - 1.0)
@@ -699,13 +1026,64 @@ class HopfStereoAristaPort:
             u_r, self._rng, q10_scale=q10_scale, motor_gain=motor_gain, stiff_scale=stiff_scale, s_fb_eff=s_fb_eff, damping_scale=damping_scale
         )
 
-        # 3. Half-wave opponent push (+) vs pull (-) & tonotopic JO-A / JO-B / JO-D mechanotransduction
+        # 3. 2nd-Order Biquad Carrier Demixing (150 Hz Sine vs 260 Hz Pulse at 16 kHz) +
+        #    Causal AMMC-B2 Rebound-Inhibition 35 ms IPI Bandpass ODE (Clemens 2015/2021; Yamada 2018)
+        x_lr_16 = (self._arista_l.last_x_16, self._arista_r.last_x_16)
+        y_sine_lr = [self._biquad_16(x_lr_16[s_i], self._bq_sine_coef, self._bq_sine_z[s_i]) for s_i in range(2)]
+        y_pulse_lr = [self._biquad_16(x_lr_16[s_i], self._bq_pulse_coef, self._bq_pulse_z[s_i]) for s_i in range(2)]
+
+        a_rms16 = -math.expm1(-1.0 / 16.0)
+        a_pf = -math.expm1(-1.0 / 3.0)
+        a_ps = -math.expm1(-1.0 / 28.0)
+        a_std = -math.expm1(-1.0 / 22.0)
+        a_ip = -math.expm1(-1.0 / 3.2)
+        a_ib = -math.expm1(-1.0 / 6.8)
+        a_hc = -math.expm1(-1.0 / 10.2)
+        a_rw = -math.expm1(-1.0 / 10.2)
+
+        rms_sine_lr = np.zeros(2, dtype=np.float64)
+        rms_pulse_lr = np.zeros(2, dtype=np.float64)
+        sine_purity_lr = np.ones(2, dtype=np.float64)
+        ipi_mod_lr = np.ones(2, dtype=np.float64)
+        for s_i in range(2):
+            ys16 = y_sine_lr[s_i]
+            yp16 = y_pulse_lr[s_i]
+            e_sine_ms = float(np.mean(ys16 * ys16))
+            e_pulse_ms = float(np.mean(yp16 * yp16))
+            self._b_sine_rms2[s_i] += a_rms16 * (e_sine_ms - self._b_sine_rms2[s_i])
+            self._b_pulse_rms2[s_i] += a_rms16 * (e_pulse_ms - self._b_pulse_rms2[s_i])
+            rms_sine_lr[s_i] = math.sqrt(max(0.0, self._b_sine_rms2[s_i]))
+            # Lateral carrier opponency suppresses broadband 250 Hz pulse sidebands in 150 Hz sine JO-B
+            sine_purity_lr[s_i] = self._b_sine_rms2[s_i] / (
+                self._b_sine_rms2[s_i] + 2.2 * self._b_pulse_rms2[s_i] + 1e-24
+            )
+
+            rms_p = math.sqrt(max(0.0, e_pulse_ms))
+            rms_pulse_lr[s_i] = rms_p
+            u_p = rms_p / (rms_p + 3.0 * c.x_half_b_m)
+            self._ipi_p_fast[s_i] += a_pf * (u_p - self._ipi_p_fast[s_i])
+            self._ipi_p_slow[s_i] += a_ps * (u_p - self._ipi_p_slow[s_i])
+            u_on = max(0.0, self._ipi_p_fast[s_i] - 1.05 * self._ipi_p_slow[s_i])
+
+            # Causal readout from prior d_STD, i_B2, r_win before post-readout updates
+            u_eff = u_on * (1.0 - 0.72 * self._ipi_d_std[s_i])
+            g_reb = max(0.0, self._ipi_r_win[s_i] - 1.65 * self._ipi_i_b2[s_i])
+            y_ipi = u_eff * (0.04 + 22.0 * g_reb * g_reb) / (1.0 + 18.0 * self._ipi_i_b2[s_i] * self._ipi_i_b2[s_i])
+            self._ipi_res_lr[s_i] = y_ipi
+            tau_g = 1.0 if y_ipi > self._ipi_gate_lr[s_i] else 9.0
+            self._ipi_gate_lr[s_i] += (-math.expm1(-1.0 / tau_g)) * (y_ipi - self._ipi_gate_lr[s_i])
+            # Sub-rheobase AMMC-B2 off-peak suppression keeps non-35 ms pulse leak below JO-B spike threshold (~0.12 nS)
+            ipi_mod_lr[s_i] = min(2.40, 0.008 + 10.0 * max(0.0, self._ipi_gate_lr[s_i] - 0.015))
+
+            self._ipi_d_std[s_i] += a_std * (min(1.0, 5.5 * u_on) - self._ipi_d_std[s_i])
+            self._ipi_i_pre[s_i] += a_ip * (min(1.5, 8.0 * u_on) - self._ipi_i_pre[s_i])
+            self._ipi_i_b2[s_i] += a_ib * (self._ipi_i_pre[s_i] - self._ipi_i_b2[s_i])
+            self._ipi_h_cat[s_i] += a_hc * (self._ipi_i_b2[s_i] - self._ipi_h_cat[s_i])
+            self._ipi_r_win[s_i] += a_rw * (self._ipi_h_cat[s_i] - self._ipi_r_win[s_i])
+
+        # Half-wave opponent push (+) vs pull (-) & tonotopic JO-A / JO-B / JO-D mechanotransduction
         dt_q = 0.25
         q_ad_a = math.exp(-dt_q / 2.8)
-        q_sine_b = math.exp(-dt_q / 1.45)   # ~110-180 Hz courtship sine song band
-        q_pulse_b = math.exp(-dt_q / 0.65)  # ~180-350 Hz courtship pulse song band
-        q_ad_b = math.exp(-dt_q / 22.0)
-        q_env_b = math.exp(-dt_q / 10.0)
         inv_w = 1.0 / c.omega_ref_rad_s
 
         ga_push = np.zeros(2, dtype=np.float64)
@@ -719,65 +1097,48 @@ class HopfStereoAristaPort:
         x_lr_4 = (x_l_4, x_r_4)
         v_lr_4 = (v_l_4, v_r_4)
         for q in range(4):
+            idx_16 = 4 * q + 3
             for s_i in range(2):
                 xs = float(x_lr_4[s_i][q])
                 vs = float(v_lr_4[s_i][q])
 
-                # JO-A: half-wave push (+x) vs pull (-x) high-frequency phase-locked transients
+                # JO-A: half-wave push (+x) vs pull (-x) high-frequency phase-locked transients (unmodulated Hopf gain)
                 self._a_adapt[s_i] = q_ad_a * self._a_adapt[s_i] + (1.0 - q_ad_a) * xs
                 sig_a = 0.30 * (xs - self._a_adapt[s_i]) + 0.95 * vs * inv_w
                 ga_push[s_i] += self._nompc_naniav_g(max(0.0, sig_a), c.x_half_a_m, c.sigma_a_m, c.g_exc_jo_a_max_ns)
                 ga_pull[s_i] += self._nompc_naniav_g(max(0.0, -sig_a), c.x_half_a_m, c.sigma_a_m, c.g_exc_jo_a_max_ns)
 
-                # JO-B: tonotopic sine-band (`JO-B1/2`) vs pulse-band (`JO-B3/4`) half-wave push/pull
-                self._b_sine_lp[s_i] = q_sine_b * self._b_sine_lp[s_i] + (1.0 - q_sine_b) * xs
-                self._b_pulse_lp[s_i] = q_pulse_b * self._b_pulse_lp[s_i] + (1.0 - q_pulse_b) * xs
-                self._b_adapt[s_i] = q_ad_b * self._b_adapt[s_i] + (1.0 - q_ad_b) * self._b_sine_lp[s_i]
-
-                sig_sine = self._b_sine_lp[s_i] - 0.65 * self._b_adapt[s_i]
-                sig_pulse = (self._b_pulse_lp[s_i] - 0.55 * self._b_sine_lp[s_i]) * 1.35 + 0.35 * vs * inv_w
-
-                self._b_env_push[s_i] = q_env_b * self._b_env_push[s_i] + (1.0 - q_env_b) * max(
-                    0.0, sig_sine, self._b_env_push[s_i] * 0.94
-                )
-                self._b_env_pull[s_i] = q_env_b * self._b_env_pull[s_i] + (1.0 - q_env_b) * max(
-                    0.0, -sig_sine, self._b_env_pull[s_i] * 0.94
-                )
-
+                # JO-B1_c/JO-B2: narrowband 150 Hz sine carrier with spectral purity suppression of pulse skirts
+                ys_q = float(y_sine_lr[s_i][idx_16])
+                yp_q = float(y_pulse_lr[s_i][idx_16])
+                rms_s = float(rms_sine_lr[s_i])
+                rms_p_i = float(rms_pulse_lr[s_i])
+                pur_s = float(sine_purity_lr[s_i])
                 gb_spush[s_i] += self._nompc_naniav_g(
-                    max(0.0, sig_sine, self._b_env_push[s_i]), c.x_half_b_m, c.sigma_b_m, c.g_exc_jo_b_max_ns
+                    (0.70 * max(0.0, ys_q) + 0.30 * rms_s) * pur_s, c.x_half_b_m, c.sigma_b_m, c.g_exc_jo_b_max_ns
                 )
                 gb_spull[s_i] += self._nompc_naniav_g(
-                    max(0.0, -sig_sine, self._b_env_pull[s_i]), c.x_half_b_m, c.sigma_b_m, c.g_exc_jo_b_max_ns
+                    (0.70 * max(0.0, -ys_q) + 0.30 * rms_s) * pur_s, c.x_half_b_m, c.sigma_b_m, c.g_exc_jo_b_max_ns
                 )
+
+                # JO-B1_a/b + JO-B3/4: 260 Hz biquad pulse carrier gated by 35 ms AMMC-B2 IPI resonance
                 gb_ppush[s_i] += self._nompc_naniav_g(
-                    max(0.0, sig_pulse), c.x_half_b_m, c.sigma_b_m, c.g_exc_jo_b_max_ns
+                    0.70 * max(0.0, yp_q) + 0.30 * rms_p_i, c.x_half_b_m, c.sigma_b_m, c.g_exc_jo_b_max_ns
                 )
                 gb_ppull[s_i] += self._nompc_naniav_g(
-                    max(0.0, -sig_pulse), c.x_half_b_m, c.sigma_b_m, c.g_exc_jo_b_max_ns
+                    0.70 * max(0.0, -yp_q) + 0.30 * rms_p_i, c.x_half_b_m, c.sigma_b_m, c.g_exc_jo_b_max_ns
                 )
                 gd_vib[s_i] += self._nompc_naniav_g(
-                    abs(sig_sine), c.x_half_b_m, c.sigma_b_m, 0.55 * c.g_exc_jo_d_max_ns
+                    abs(ys_q), c.x_half_b_m, c.sigma_b_m, 0.55 * c.g_exc_jo_d_max_ns
                 )
 
         ga_push *= 0.25
         ga_pull *= 0.25
         gb_spush *= 0.25
         gb_spull *= 0.25
-        gb_ppush *= 0.25
-        gb_ppull *= 0.25
+        gb_ppush = 0.25 * gb_ppush * ipi_mod_lr
+        gb_ppull = 0.25 * gb_ppull * ipi_mod_lr
         gd_vib *= 0.25
-
-        for key_idx, val_g in (
-            ("jo_a_push_l", ga_push[0]), ("jo_a_pull_l", ga_pull[0]),
-            ("jo_a_push_r", ga_push[1]), ("jo_a_pull_r", ga_pull[1]),
-            ("jo_b_spush_l", gb_spush[0]), ("jo_b_spull_l", gb_spull[0]),
-            ("jo_b_spush_r", gb_spush[1]), ("jo_b_spull_r", gb_spull[1]),
-            ("jo_b_ppush_l", gb_ppush[0]), ("jo_b_ppull_l", gb_ppull[0]),
-            ("jo_b_ppush_r", gb_ppush[1]), ("jo_b_ppull_r", gb_ppull[1]),
-        ):
-            if len(b[key_idx]) > 0 and val_g > 1e-5:
-                engine.add_external_conductance(b[key_idx], g_exc_nS=float(val_g * sg))
 
         # 4. 3D `1g` Graviception + Closed-Loop Self-Motion Wind Deflection onto JO-C/E/D/F
         w_world = self._parse_wind_3d(wind_vec) if wind_vec is not None else (
@@ -838,21 +1199,8 @@ class HopfStereoAristaPort:
         ge_c_ton = _ce_g(-d_tonic)
         ge_c_adp = _ce_g(-d_phasic)
 
-        for key_idx, val_g in (
-            ("jo_e_tonic_l", ge_e_ton[0]), ("jo_e_adapt_l", ge_e_adp[0]),
-            ("jo_e_tonic_r", ge_e_ton[1]), ("jo_e_adapt_r", ge_e_adp[1]),
-            ("jo_c_tonic_l", ge_c_ton[0]), ("jo_c_adapt_l", ge_c_adp[0]),
-            ("jo_c_tonic_r", ge_c_ton[1]), ("jo_c_adapt_r", ge_c_adp[1]),
-        ):
-            if len(b[key_idx]) > 0 and val_g > 1e-5:
-                engine.add_external_conductance(b[key_idx], g_exc_nS=float(val_g * sg))
-
         # 5. JO-D (vibration + posterior deflection) & JO-F (antennal grooming / dust / large deflection)
         gd_tot = gd_vib + 0.45 * c.g_exc_jo_d_max_ns * np.tanh(np.maximum(0.0, d_tonic) / c.wind_d_half)
-        if len(b["jo_d_l"]) > 0 and gd_tot[0] > 1e-5:
-            engine.add_external_conductance(b["jo_d_l"], g_exc_nS=float(gd_tot[0]))
-        if len(b["jo_d_r"]) > 0 and gd_tot[1] > 1e-5:
-            engine.add_external_conductance(b["jo_d_r"], g_exc_nS=float(gd_tot[1]))
 
         if antennal_contact is not None:
             ac = np.asarray(antennal_contact, dtype=np.float64).reshape(-1)
@@ -862,10 +1210,29 @@ class HopfStereoAristaPort:
             ac_lr = np.zeros(2, dtype=np.float64)
         over_def = np.maximum(0.0, np.abs(d_tonic) - c.jo_f_deflection_thresh)
         gf_lr = np.clip(c.g_exc_jo_f_max_ns * (ac_lr + np.tanh(over_def / 0.25)), 0.0, c.g_exc_jo_f_max_ns)
-        if len(b["jo_f_l"]) > 0 and gf_lr[0] > 1e-5:
-            engine.add_external_conductance(b["jo_f_l"], g_exc_nS=float(gf_lr[0]))
-        if len(b["jo_f_r"]) > 0 and gf_lr[1] > 1e-5:
-            engine.add_external_conductance(b["jo_f_r"], g_exc_nS=float(gf_lr[1]))
+
+        # 6. Batched 1-H2D / 1-index_add_ JO conductance injection (with clean mock-engine fallback)
+        g24 = np.array(
+            [
+                ga_push[0] * sg, ga_pull[0] * sg, ga_push[1] * sg, ga_pull[1] * sg,
+                gb_spush[0] * sg, gb_spull[0] * sg, gb_spush[1] * sg, gb_spull[1] * sg,
+                gb_ppush[0] * sg, gb_ppull[0] * sg, gb_ppush[1] * sg, gb_ppull[1] * sg,
+                ge_e_ton[0] * sg, ge_e_adp[0] * sg, ge_e_ton[1] * sg, ge_e_adp[1] * sg,
+                ge_c_ton[0] * sg, ge_c_adp[0] * sg, ge_c_ton[1] * sg, ge_c_adp[1] * sg,
+                gd_tot[0], gd_tot[1], gf_lr[0], gf_lr[1],
+            ],
+            dtype=np.float32,
+        )
+        g24 = np.where(g24 > 1e-5, g24, 0.0)
+        if self._jo_batch_idx_gpu is not None and self._jo_batch_slot_gpu is not None:
+            g24_gpu = torch.from_numpy(g24).to(device=self._jo_batch_idx_gpu.device)
+            g_flat = g24_gpu.index_select(0, self._jo_batch_slot_gpu)
+            engine.add_external_conductance(self._jo_batch_idx_gpu, g_exc_nS=g_flat)
+        else:
+            for slot_i, key_idx in enumerate(self._jo_channel_order):
+                val_g = float(g24[slot_i])
+                if len(b[key_idx]) > 0 and val_g > 1e-5:
+                    engine.add_external_conductance(b[key_idx], g_exc_nS=val_g)
 
         g_jo_a_lr = (0.5 * float(ga_push[0] + ga_pull[0]), 0.5 * float(ga_push[1] + ga_pull[1]))
         g_jo_b_lr = (
@@ -882,6 +1249,7 @@ class HopfStereoAristaPort:
             "g_exc_jo_b_lr_nS": g_jo_b_lr,
             "g_exc_jo_b_sine_lr_nS": (0.5 * float(gb_spush[0] + gb_spull[0]), 0.5 * float(gb_spush[1] + gb_spull[1])),
             "g_exc_jo_b_pulse_lr_nS": (0.5 * float(gb_ppush[0] + gb_ppull[0]), 0.5 * float(gb_ppush[1] + gb_ppull[1])),
+            "ipi_resonance_lr": (float(self._ipi_res_lr[0]), float(self._ipi_res_lr[1])),
             "g_exc_jo_e_lr_nS": ge_e_mean,
             "g_exc_jo_c_lr_nS": ge_c_mean,
             "g_exc_jo_d_lr_nS": (float(gd_tot[0]), float(gd_tot[1])),

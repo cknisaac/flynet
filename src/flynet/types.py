@@ -41,6 +41,11 @@ class FlyConfig:
     seed: int = 42
     data_dir: Path | str | None = None
     extra: dict[str, Any] = field(default_factory=dict)
+    enable_quantal_noise: bool = False
+    enable_spontaneous_minis: bool = False
+    quantal_tbar_mode: str = "whole_axon"
+    dendrite_topology: str = "4p4d"
+    pharmacology: Any | None = None
 
 
 @dataclass
@@ -90,6 +95,7 @@ class SensoryInput:
     male_pheromone_7_t: float = 0.0
     heat_nociception: float = 0.0
     custom_currents_pA: Mapping[int | str, float] | None = None
+    cva_pheromone: float = 0.0
 
 
 @dataclass
@@ -153,6 +159,13 @@ class NeuralTelemetry:
     branch_voltage_spread_mV: float = 0.0
     dn_rates_hz: dict[str, float] = field(default_factory=dict)
     recorded_traces: dict[str, np.ndarray] = field(default_factory=dict)
+    lh_innate_valence: float = 0.0
+    mb_learned_valence: float = 0.0
+    net_olfactory_valence: float = 0.0
+    cx_cue_weights_vis_pol_wind: tuple[float, float, float] = (1.0, 0.0, 0.0)
+    pfna_wind_heading_rad: float = 0.0
+    social_mode: str = "idle"
+    optical_heating_delta_c: float = 0.0
 
 
 @dataclass

@@ -53,6 +53,7 @@ from __future__ import annotations
 
 import math
 import sys
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, Final
 
 import numpy as np
@@ -173,6 +174,46 @@ REGION_GLIAL_COUNTS: Final[tuple[int, ...]] = (
 )
 TOTAL_CNS_GLIA: Final[int] = sum(REGION_GLIAL_COUNTS)  # 15,400
 
+# Kremer et al. (2017 Glia) 4 canonical Drosophila CNS glial subtypes summing to 15,400 cells
+GLIAL_SUBTYPE_NAMES: Final[tuple[str, ...]] = ("ALG", "EG", "CG", "PG_SPG")
+GLIAL_SUBTYPE_SHARES: Final[dict[str, float]] = {
+    "ALG": 0.24,     # Astrocyte-like glia (neuropil Eaat1/Gat + K+ + Ca2+->Spatzle)
+    "EG": 0.35,      # Ensheathing glia (inter-neuropil diffusion barrier)
+    "CG": 0.20,      # Cortex glia (somatic K+ buffering + glycolysis/lactate shuttle)
+    "PG_SPG": 0.21,  # Perineurial 17% + Subperineurial 4% surface Blood-Brain Barrier
+}
+GLIAL_SUBTYPE_COUNTS: Final[dict[str, int]] = {
+    "ALG": 3696,
+    "EG": 5390,
+    "CG": 3080,
+    "PG_SPG": 3234,
+}
+# Regional tagma mapping for the 16 CNS glial compartments (`0=Head`, `1=Thorax`, `2=Abdomen`)
+REGION_TAGMA_IDS: Final[tuple[int, ...]] = (
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,  # 0..10: OL_L..SEZ -> Head
+    1, 1, 1, 1,                       # 11..14: Neck, VNC_T1..T3 -> Thorax
+    2,                                # 15: VNC_Abd -> Abdomen
+)
+# Anatomical subtype enrichment matrix (16 regions x 4 subtypes: ALG, EG, CG, PG_SPG)
+_REGION_SUBTYPE_ENRICHMENT: Final[tuple[tuple[float, float, float, float], ...]] = (
+    (1.10, 1.10, 1.15, 1.05),  # 0: OL_L
+    (1.10, 1.10, 1.15, 1.05),  # 1: OL_R
+    (1.20, 1.25, 0.95, 1.00),  # 2: AL_L
+    (1.20, 1.25, 0.95, 1.00),  # 3: AL_R
+    (1.15, 1.00, 1.25, 1.00),  # 4: MB_L
+    (1.15, 1.00, 1.25, 1.00),  # 5: MB_R
+    (1.20, 1.20, 1.00, 0.95),  # 6: CX
+    (1.00, 1.00, 0.95, 0.95),  # 7: LAL_L
+    (1.00, 1.00, 0.95, 0.95),  # 8: LAL_R
+    (1.00, 1.15, 1.15, 1.00),  # 9: Protocerebrum
+    (0.95, 0.95, 1.00, 1.00),  # 10: SEZ
+    (0.25, 1.50, 0.15, 1.15),  # 11: Neck (ensheathed tract, minimal somata/synapses)
+    (1.10, 0.95, 1.05, 1.05),  # 12: VNC_T1
+    (1.15, 1.00, 1.10, 1.05),  # 13: VNC_T2
+    (1.10, 0.95, 1.05, 1.05),  # 14: VNC_T3
+    (0.90, 0.90, 1.00, 1.05),  # 15: VNC_Abd
+)
+
 # Anatomical Innexin gap-junctional glial syncytium adjacency pairs
 _SYNCYTIUM_EDGES: Final[tuple[tuple[str, str, float], ...]] = (
     ("OL_L", "Protocerebrum", 0.50),
@@ -240,7 +281,19 @@ GLIA_METABOLISM_SLEEP_DEFAULTS: Final[dict[str, float]] = {
     "ct_min_c": 8.5,                 # Critical chill-coma spreading depolarization onset
     "tau_k_clear_ms": 600.0,         # Glial Kir + Na+/K+-ATPase clearance time constant
     "sleep_clearance_mult": 2.5,     # 2.5x glymphatic/convective clearance during sleep
-    "k_sync_diff_rate_ms": 0.0012,   # Innexin gap-junctional syncytial diffusion rate (ms^-1)
+    "k_sync_diff_rate_ms": 0.0012,   # Resting intact Innexin gap-junctional syncytial diffusion rate (ms^-1)
+    "eg_barrier_eta": 0.72,          # EG barrier attenuation factor (1.0 intact -> 0.28x base; 0.15 ablated -> 3.18x)
+    "k_sync_base_ms": 0.0042857143,  # Ungated base syncytium rate = 0.0012 / (1 - 0.72)
+    "k_cn_couple_ms": 0.0008,        # Cortex-neuropil [K+]_o coupling across EG sheath (ms^-1)
+    # 1b. Astrocyte-like (ALG) Eaat1 (Glu) & Gat (GABA) uptake/spillover (Stork 2014; Muthukumar 2014)
+    "eaat1_scale": 1.0,              # Genetic/pharmacological Eaat1 transporter activity multiplier
+    "gat_scale": 1.0,                # Genetic/pharmacological Gat transporter activity multiplier
+    "eaat1_vmax_ms": 0.045,          # Eaat1 Michaelis-Menten Vmax (tau ~ 18 ms)
+    "gat_vmax_ms": 0.036,            # Gat Michaelis-Menten Vmax (tau ~ 24 ms)
+    "k_rel_glu_ms": 0.012,           # Regional glutamatergic synaptic cleft accumulation rate (ms^-1)
+    "k_rel_gaba_ms": 0.010,          # Regional GABAergic synaptic cleft accumulation rate (ms^-1)
+    "d_nt_diff_ms": 0.0025,          # Inter-neuropil Glu/GABA diffusion rate across L_EG (ms^-1)
+    "nt_spill_thresh": 0.35,         # Ambient spillover onset threshold (0.0 spillover at quiet rest)
     "gamma_k_efflux_mM": 0.032,      # Regional [K+]_o efflux per spike/neuron/ms
     "k_graded_weight": 0.35,         # Relative K+ efflux weight of graded vesicular activity
     "k_leak_fraction": 0.65,         # K+ fraction of somatic leak for Nernst dE_K current
@@ -292,17 +345,21 @@ GLIA_METABOLISM_SLEEP_DEFAULTS: Final[dict[str, float]] = {
 }
 
 
-def _build_syncytium_laplacian(device: torch.device) -> torch.Tensor:
-    """Build symmetric gap-junctional diffusion Laplacian `(16, 16)` conserving total K+."""
+def _build_syncytium_adjacency(device: torch.device) -> torch.Tensor:
+    """Build symmetric base adjacency matrix `(16, 16)` for dynamic EG-gated Laplacian `L_EG`."""
     adj = np.zeros((NUM_GLIAL_REGIONS, NUM_GLIAL_REGIONS), dtype=np.float32)
     for src, dst, weight in _SYNCYTIUM_EDGES:
         i = REGION_NAME_TO_ID[src]
         j = REGION_NAME_TO_ID[dst]
         adj[i, j] = float(weight)
         adj[j, i] = float(weight)
-    deg = adj.sum(axis=1)
-    lap = adj - np.diag(deg)
-    return torch.from_numpy(lap).to(device=device, dtype=torch.float32)
+    return torch.from_numpy(adj).to(device=device, dtype=torch.float32)
+
+
+def _build_syncytium_laplacian(device: torch.device) -> torch.Tensor:
+    """Build symmetric gap-junctional diffusion Laplacian `(16, 16)` conserving total K+."""
+    adj = _build_syncytium_adjacency(device)
+    return adj - torch.diag(adj.sum(dim=1))
 
 
 def _partition_neurons_to_16_regions(engine: MaleCNSEngine) -> np.ndarray:
@@ -553,6 +610,10 @@ class GliaMetabolismSleepEngine:
         n = self.num_neurons
         self.glial_cell_count: int = TOTAL_CNS_GLIA
         self.region_names: tuple[str, ...] = CNS_GLIAL_REGIONS
+        self.subtype_names: tuple[str, ...] = GLIAL_SUBTYPE_NAMES
+        self.subtype_counts: dict[str, int] = dict(GLIAL_SUBTYPE_COUNTS)
+        self.eaat1_scale: float = float(params["eaat1_scale"])
+        self.gat_scale: float = float(params["gat_scale"])
 
         # 1. Partition every neuron 0..N-1 into 16 anatomical CNS glial compartments
         region_id_np = _partition_neurons_to_16_regions(engine)
@@ -567,9 +628,10 @@ class GliaMetabolismSleepEngine:
         self._region_has_neurons = torch.from_numpy(
             (counts_np > 0).astype(np.float32)
         ).to(device=dev, dtype=torch.float32)
+        self._syncytium_adj_base = _build_syncytium_adjacency(dev)
         self._syncytium_lap = _build_syncytium_laplacian(dev)
 
-        # Glial regional census weights (astrocyte-like, cortex, ensheathing ~15,400 total)
+        # Glial regional census weights & 4-subtype (ALG, EG, CG, PG_SPG) enrichment (16, 4)
         self._region_glia_counts = torch.tensor(
             REGION_GLIAL_COUNTS, dtype=torch.float32, device=dev
         )
@@ -578,6 +640,14 @@ class GliaMetabolismSleepEngine:
             torch.from_numpy(np.maximum(counts_np.astype(np.float32), 1.0) / float(max(1, n))).to(device=dev)
         )
         self._region_glia_factor = torch.clamp(glia_per_n.sqrt(), 0.65, 1.65)
+        self._region_subtype_factor = (
+            torch.tensor(_REGION_SUBTYPE_ENRICHMENT, dtype=torch.float32, device=dev)
+            * self._region_glia_factor.unsqueeze(1)
+        )
+        self._region_tagma_id = torch.tensor(REGION_TAGMA_IDS, dtype=torch.long, device=dev)
+        self._cg_alg_shuttle_factor = (
+            0.70 * self._region_subtype_factor[:, 2] + 0.30 * self._region_subtype_factor[:, 0]
+        )
         mn9_np = engine.tables_np.get("idx_MN_PER", np.zeros(0, dtype=np.int64)).astype(np.int64)
         self.mn9_pes_indices = torch.from_numpy(mn9_np).to(device=dev, dtype=torch.long)
 
@@ -658,12 +728,23 @@ class GliaMetabolismSleepEngine:
         self._q_astro_ca: float = math.exp(-self.dt_ms / 450.0)
         self._q_spatzle: float = math.exp(-self.dt_s / 8.0)
         self._q_sandman: float = math.exp(-self.dt_s / float(params["sandman_tau_s"]))
+        self._q_spg_mg: float = math.exp(-self.dt_s / 120.0)
+        self._q_pg_tret1: float = math.exp(-self.dt_s / 30.0)
+        self._q_pg_clock: float = math.exp(-self.dt_s / 5400.0)
 
         # 4. Pre-allocated mutable dynamic state tensors (all on `self.device`)
         self.k_ext_mM = torch.empty(NUM_GLIAL_REGIONS, dtype=torch.float32, device=dev)
+        self.k_neuropil_mM = torch.empty(NUM_GLIAL_REGIONS, dtype=torch.float32, device=dev)
         self.delta_ek_mV = torch.empty(NUM_GLIAL_REGIONS, dtype=torch.float32, device=dev)
         self.g_lactate = torch.empty(NUM_GLIAL_REGIONS, dtype=torch.float32, device=dev)
         self.astro_ca = torch.zeros(NUM_GLIAL_REGIONS, dtype=torch.float32, device=dev)
+        self.alg_glu_ext = torch.zeros(NUM_GLIAL_REGIONS, dtype=torch.float32, device=dev)
+        self.alg_gaba_ext = torch.zeros(NUM_GLIAL_REGIONS, dtype=torch.float32, device=dev)
+        self.eg_barrier = torch.ones(NUM_GLIAL_REGIONS, dtype=torch.float32, device=dev)
+        self.spg_mg_i = torch.full((3,), 0.88, dtype=torch.float32, device=dev)
+        self.spg_mdr65 = torch.full((3,), 0.79, dtype=torch.float32, device=dev)
+        self.pg_tret1_expr = torch.ones(3, dtype=torch.float32, device=dev)
+        self.pg_clock_phase = torch.zeros(1, dtype=torch.float32, device=dev)
         self.atp = torch.empty(n, dtype=torch.float32, device=dev)
         self.g_katp_nS = torch.empty(n, dtype=torch.float32, device=dev)
         self.g_sandman_nS = torch.empty(
@@ -679,13 +760,39 @@ class GliaMetabolismSleepEngine:
         self._dfb_rate_hz = torch.zeros(1, dtype=torch.float32, device=dev)
         self._last_sleep_stage: int = 0
         self._last_delta_power: float = 0.0
-        self._last_bbb_perm: float = 0.5
+        self._last_bbb_perm: float = 0.45
+        self._cached_sp_val: float = 0.0
+        self._cached_auto_sleep: bool = False
+        self._cached_bout_ms: float = 0.0
         self._sim_time_ms: float = 0.0
 
         # Scratch buffers (strictly overwritten each step; not part of persistent state)
-        self._reg_act_buf = torch.zeros(NUM_GLIAL_REGIONS, dtype=torch.float32, device=dev)
-        self._reg_syn_buf = torch.zeros(NUM_GLIAL_REGIONS, dtype=torch.float32, device=dev)
+        self._reg_5_idx = self._neuron_region_id.unsqueeze(1).expand(-1, 5)
+        self._reg_5_buf = torch.zeros((NUM_GLIAL_REGIONS, 5), dtype=torch.float32, device=dev)
         self._reg_shuttle_buf = torch.zeros(NUM_GLIAL_REGIONS, dtype=torch.float32, device=dev)
+        self._shuttle_for_atp_buf = torch.zeros(NUM_GLIAL_REGIONS, dtype=torch.float32, device=dev)
+        self._delta_ek_active_buf = torch.zeros(NUM_GLIAL_REGIONS, dtype=torch.float32, device=dev)
+        self._r_reg_buf = torch.zeros(NUM_GLIAL_REGIONS, dtype=torch.float32, device=dev)
+        self._syn_reg_buf = torch.zeros(NUM_GLIAL_REGIONS, dtype=torch.float32, device=dev)
+        self._pump_intact_tagma_buf = torch.ones(3, dtype=torch.float32, device=dev)
+        self._g_syn_1d_buf = torch.zeros(n, dtype=torch.float32, device=dev)
+        self._v_act_buf = torch.zeros(n, dtype=torch.float32, device=dev)
+        self._mean_atp_spend_buf = torch.zeros(1, dtype=torch.float32, device=dev)
+        self._mean_atp_def_buf = torch.zeros(1, dtype=torch.float32, device=dev)
+        self._mean_act_buf = torch.zeros(1, dtype=torch.float32, device=dev)
+        self._last_glu_spill_reg = torch.zeros(NUM_GLIAL_REGIONS, dtype=torch.float32, device=dev)
+        self._last_gaba_spill_reg = torch.zeros(NUM_GLIAL_REGIONS, dtype=torch.float32, device=dev)
+        self._zero_16 = torch.zeros(NUM_GLIAL_REGIONS, dtype=torch.float32, device=dev)
+        self._sandman_sleep_cap = torch.tensor([0.12], dtype=torch.float32, device=dev)
+        # Preallocated H2D parameter vectors + optional Win32-safe CUDA Graph slots (A8)
+        self._glia_pre_in_cpu = torch.zeros(16, dtype=torch.float32)
+        self._glia_pre_in_gpu = torch.zeros(16, dtype=torch.float32, device=dev)
+        self._glia_post_in_cpu = torch.zeros(12, dtype=torch.float32)
+        self._glia_post_in_gpu = torch.zeros(12, dtype=torch.float32, device=dev)
+        self._cg_pre: Any = None
+        self._cg_post: Any = None
+        self._cg_eng: Any = None
+        self._cg_disabled: bool = dev.type != "cuda"
         self._i_total_pA = torch.zeros(n, dtype=torch.float32, device=dev)
 
         self.reset_state()
@@ -747,19 +854,41 @@ class GliaMetabolismSleepEngine:
         """Set homeostatic sleep pressure clamped to `[0.0, 1.0]` and equilibrate `Sandman` K2P state."""
         val = float(min(1.0, max(0.0, float(value))))
         self._sleep_pressure.fill_(val)
+        self._cached_sp_val = val
         f_eq = self._compute_sandman_target_tensor(arousal_shock=0.0)
         self._sandman_surf.copy_(f_eq)
         if val >= float(self.params["auto_sleep_enter_sp"]):
             self._auto_sleep_flag.fill_(1.0)
+            self._cached_auto_sleep = True
         elif val <= float(self.params["auto_sleep_exit_sp"]):
             self._auto_sleep_flag.zero_()
+            self._cached_auto_sleep = False
         if self.sleep_circuit_indices.numel() > 0:
             self.g_sandman_nS.copy_(self._sleep_g_sandman_max * self._sandman_surf)
 
+    @torch.no_grad()
+    def equilibrate_circadian_bbb(
+        self,
+        circadian_hour: float,
+        *,
+        is_sleeping: bool = False,
+    ) -> float:
+        """Equilibrate Zhang et al. (Cell 2018) `PG -> Inx1/2 -> SPG [Mg2+]_i -> Mdr65` BBB at `circadian_hour`."""
+        phi = 2.0 * math.pi * (float(circadian_hour) % 24.0) / 24.0
+        g_inx = 0.5 * (1.0 - math.cos(phi - 0.5 * math.pi))
+        mg_eq = max(0.05, min(1.0, 0.98 - 0.60 * g_inx - (0.12 if is_sleeping else 0.0)))
+        mdr_eq = (mg_eq * mg_eq) / (0.45 * 0.45 + mg_eq * mg_eq)
+        p_bbb = max(0.25, min(1.0, 1.0 - 0.72 * mdr_eq))
+        self.pg_clock_phase.fill_(phi)
+        self.spg_mg_i.fill_(mg_eq)
+        self.spg_mdr65.fill_(mdr_eq)
+        self._last_bbb_perm = float(p_bbb)
+        return float(p_bbb)
+
     @property
     def autonomous_sleeping(self) -> bool:
-        """Whether the fly has autonomously entered homeostatic `R5/dFB` sleep."""
-        return bool(float(self._auto_sleep_flag.item()) > 0.5)
+        """Whether the fly has autonomously entered homeostatic `R5/dFB` sleep (zero-sync cached)."""
+        return bool(self._cached_auto_sleep)
 
     @property
     def sleep_stage(self) -> int:
@@ -773,8 +902,25 @@ class GliaMetabolismSleepEngine:
 
     @property
     def bbb_permeability(self) -> float:
-        """`PG/SPG` Blood-Brain Barrier circadian + metabolic `Mdr65/Tret1-1` permeability in `[0, 1]`."""
-        return float(self._last_bbb_perm)
+        """`PG/SPG` Blood-Brain Barrier circadian `Inx1/2 -> [Mg2+]_i -> Mdr65` head permeability in `[0.25, 1.0]`."""
+        p_head = float((1.0 - 0.72 * self.spg_mdr65[0]).clamp(0.25, 1.0).item())
+        self._last_bbb_perm = p_head
+        return p_head
+
+    @property
+    def bbb_entry_gain(self) -> float:
+        """Peripheral hormone/xenobiotic CNS entry multiplier (`0.60 + 0.55 * P_BBB_head`)."""
+        return float(0.60 + 0.55 * self.bbb_permeability)
+
+    @property
+    def alg_glu_spillover(self) -> torch.Tensor:
+        """Regional ambient `GluCla` spillover conductance factor `(16,)` (`0.0` at quiet rest)."""
+        return self._last_glu_spill_reg
+
+    @property
+    def alg_gaba_spillover(self) -> torch.Tensor:
+        """Regional ambient `GABA` spillover conductance factor `(16,)` (`0.0` at quiet rest)."""
+        return self._last_gaba_spill_reg
 
     @property
     def in_thermal_coma(self) -> bool:
@@ -897,12 +1043,18 @@ class GliaMetabolismSleepEngine:
     # -----------------------------------------------------------------------
     @torch.no_grad()
     def reset_state(self) -> None:
-        """Reset all glial, metabolic, BBB, and sleep-homeostat states to physiological rest."""
+        """Reset all 4-subtype glial, metabolic, BBB, and sleep-homeostat states to physiological rest."""
         p = self.params
         self.k_ext_mM.fill_(float(p["k_ext_rest_mM"]))
+        self.k_neuropil_mM.fill_(float(p["k_ext_rest_mM"]))
         self.delta_ek_mV.zero_()
         self.g_lactate.fill_(float(p["lactate_rest"]))
         self.astro_ca.zero_()
+        self.alg_glu_ext.zero_()
+        self.alg_gaba_ext.zero_()
+        self.eg_barrier.fill_(1.0)
+        self.pg_tret1_expr.fill_(1.0)
+        self.equilibrate_circadian_bbb(2.0, is_sleeping=False)
         self.atp.fill_(float(p["atp_rest"]))
         self.g_katp_nS.zero_()
         self._ros_load.zero_()
@@ -915,10 +1067,395 @@ class GliaMetabolismSleepEngine:
         self._sandman_surf.copy_(self._compute_sandman_target_tensor(arousal_shock=0.0))
         if self.sleep_circuit_indices.numel() > 0:
             self.g_sandman_nS.copy_(self._sleep_g_sandman_max * self._sandman_surf)
+        self._last_glu_spill_reg.zero_()
+        self._last_gaba_spill_reg.zero_()
         self._last_sleep_stage = 0
         self._last_delta_power = 0.0
-        self._last_bbb_perm = 0.5
+        self._cached_sp_val = 0.0
+        self._cached_auto_sleep = False
+        self._cached_bout_ms = 0.0
         self._sim_time_ms = 0.0
+
+    def _run_glia_pre_subtypes(self, eng: MaleCNSEngine, *, cpu_skip_zero_spill: bool) -> None:
+        """Pure-tensor pre-fused 4-subtype glial ODE block (CUDA-Graph capturable; zero syncs!)."""
+        p = self.params
+        dt_ms = self.dt_ms
+        in_v = self._glia_pre_in_gpu
+        t3_t = in_v[0:3]
+        po2_3_t = in_v[3:6]
+        eaat1_s = in_v[9:10]
+        gat_s = in_v[10:11]
+        sleep_mult_t = in_v[11:12]
+        eg_slp_t = in_v[12:13]
+        oa_bath_t = in_v[13:14]
+        spz_sleep_t = in_v[14:15]
+        write_scale_t = in_v[15:16]
+
+        sp = eng.last_spikes
+        graded = eng.graded_release
+        g_gaba_1d = eng.g_gaba.squeeze(1)
+        g_glucl_1d = eng.g_glucl.squeeze(1)
+        self._g_syn_1d_buf.copy_(eng.g_ach.squeeze(1) + 0.75 * g_gaba_1d + 0.85 * g_glucl_1d)
+        g_syn_1d = self._g_syn_1d_buf
+
+        t_body_reg = t3_t.index_select(0, self._region_tagma_id)
+        po2_reg = po2_3_t.index_select(0, self._region_tagma_id)
+
+        q10_glia_reg = torch.pow(2.15, (t_body_reg - 23.0) * 0.1)
+        ct_max = float(p["ct_max_c"])
+        ct_min = float(p["ct_min_c"])
+        pump_fail_reg = torch.sigmoid((t_body_reg - (ct_max + 0.3)) / 0.35) + torch.sigmoid(
+            ((ct_min - 0.3) - t_body_reg) / 0.35
+        )
+        pump_intact_reg = (1.0 - pump_fail_reg.clamp(max=0.98)).clamp(min=0.02)
+        pump_fail_tagma = torch.sigmoid((t3_t - (ct_max + 0.3)) / 0.35) + torch.sigmoid(
+            ((ct_min - 0.3) - t3_t) / 0.35
+        )
+        self._pump_intact_tagma_buf.copy_((1.0 - pump_fail_tagma.clamp(max=0.98)).clamp(min=0.02))
+
+        k_rest = float(p["k_ext_rest_mM"])
+        k_gr_w = float(p["k_graded_weight"])
+        act_i = sp + k_gr_w * graded
+        self._mean_act_buf.copy_(act_i.mean().unsqueeze(0))
+        syn_norm_i = (g_syn_1d * self._inv_g_ld_norm).clamp(max=14.0)
+        glu_norm_i = (g_glucl_1d * self._inv_g_ld_norm).clamp(max=14.0)
+        gaba_norm_i = (g_gaba_1d * self._inv_g_ld_norm).clamp(max=14.0)
+
+        # Single stacked (N, 5) -> (16, 5) scatter_add (2.4x faster than 5 separate scatters!)
+        src_5 = torch.stack((sp, graded, syn_norm_i, glu_norm_i, gaba_norm_i), dim=1)
+        self._reg_5_buf.zero_()
+        self._reg_5_buf.scatter_add_(0, self._reg_5_idx, src_5)
+        reg_means = self._reg_5_buf * self._inv_region_count.unsqueeze(1)
+        r_spike_reg = reg_means[:, 0]
+        r_graded_reg = reg_means[:, 1]
+        syn_reg = reg_means[:, 2]
+        glu_reg = reg_means[:, 3]
+        gaba_reg = reg_means[:, 4]
+        r_reg = r_spike_reg + k_gr_w * r_graded_reg
+        self._r_reg_buf.copy_(r_reg)
+        self._syn_reg_buf.copy_(syn_reg)
+
+        f_alg = self._region_subtype_factor[:, 0]
+        f_cg = self._region_subtype_factor[:, 2]
+
+        # 2a. Ensheathing Glia (EG) dynamic inter-neuropil barrier Laplacian L_EG (16x16)
+        eg_eff = self.eg_barrier * eg_slp_t
+        eg_pair = 0.5 * (eg_eff.unsqueeze(1) + eg_eff.unsqueeze(0))
+        a_eff = self._syncytium_adj_base * (1.0 - float(p["eg_barrier_eta"]) * eg_pair).clamp_min(0.05)
+        l_eg = a_eff - torch.diag(a_eff.sum(dim=1))
+
+        # 2b. Astrocyte-like Glia (ALG): Michaelis-Menten Eaat1 (Glu) & Gat (GABA) clearance + spillover
+        glu_uptake = (
+            float(p["eaat1_vmax_ms"])
+            * f_alg
+            * eaat1_s
+            * pump_intact_reg
+            * sleep_mult_t
+            * (self.alg_glu_ext / (0.40 + self.alg_glu_ext))
+        )
+        gaba_uptake = (
+            float(p["gat_vmax_ms"])
+            * f_alg
+            * gat_s
+            * pump_intact_reg
+            * sleep_mult_t
+            * (self.alg_gaba_ext / (0.45 + self.alg_gaba_ext))
+        )
+        d_nt_dt = float(p["d_nt_diff_ms"]) * dt_ms
+        d_glu = (float(p["k_rel_glu_ms"]) * glu_reg - glu_uptake) * dt_ms + d_nt_dt * torch.mv(l_eg, self.alg_glu_ext)
+        d_gaba = (float(p["k_rel_gaba_ms"]) * gaba_reg - gaba_uptake) * dt_ms + d_nt_dt * torch.mv(l_eg, self.alg_gaba_ext)
+        self.alg_glu_ext.add_(d_glu).clamp_(0.0, 8.0)
+        self.alg_gaba_ext.add_(d_gaba).clamp_(0.0, 8.0)
+
+        nt_thresh = float(p["nt_spill_thresh"])
+        glu_spill_reg = 0.32 * (self.alg_glu_ext - nt_thresh).clamp_min(0.0)
+        gaba_spill_reg = 0.28 * (self.alg_gaba_ext - nt_thresh).clamp_min(0.0)
+        self._last_glu_spill_reg.copy_(glu_spill_reg)
+        self._last_gaba_spill_reg.copy_(gaba_spill_reg)
+        if cpu_skip_zero_spill:
+            if float(glu_spill_reg.max().item()) > 0.0:
+                g_glucl_1d.addcmul_(glu_spill_reg.index_select(0, self._neuron_region_id), self._g_ld)
+            if float(gaba_spill_reg.max().item()) > 0.0:
+                g_gaba_1d.addcmul_(gaba_spill_reg.index_select(0, self._neuron_region_id), self._g_ld)
+        else:
+            g_glucl_1d.addcmul_(
+                (glu_spill_reg * write_scale_t).index_select(0, self._neuron_region_id), self._g_ld
+            )
+            g_gaba_1d.addcmul_(
+                (gaba_spill_reg * write_scale_t).index_select(0, self._neuron_region_id), self._g_ld
+            )
+
+        # Astrocytic [Ca2+] -> Spatzle -> ER5 Toll
+        if hasattr(eng, "c_oa_vuma1") and hasattr(eng, "c_tyr"):
+            mono_astro_t = eng.c_oa_vuma1 + eng.c_tyr + oa_bath_t
+        elif hasattr(eng, "c_oa_vuma1"):
+            mono_astro_t = eng.c_oa_vuma1 + oa_bath_t
+        else:
+            mono_astro_t = oa_bath_t
+        astro_in = (
+            0.35 * (syn_reg + 10.0 * (glu_uptake + gaba_uptake)) + 1.8 * r_reg + 0.40 * mono_astro_t
+        ).clamp(0.0, 4.0)
+        self.astro_ca.mul_(self._q_astro_ca).add_(astro_in, alpha=1.0 - self._q_astro_ca)
+        spz_tgt = (self.astro_ca.mean() - 0.12).clamp_min(0.0) * 1.4
+        self.spatzle_cytokine.mul_(self._q_spatzle).add_(
+            spz_tgt * spz_sleep_t, alpha=1.0 - self._q_spatzle
+        ).clamp_(0.0, 1.5)
+
+        # 2c. Cortex Glia (CG: somatic k_ext_mM) vs ALG (neuropil k_neuropil_mM), coupled across EG sheath
+        q10_cap = q10_glia_reg.clamp(max=2.2)
+        tau_clear_soma = float(p["tau_k_clear_ms"]) / (f_cg * sleep_mult_t * pump_intact_reg * q10_cap)
+        tau_clear_np = float(p["tau_k_clear_ms"]) / (f_alg * sleep_mult_t * pump_intact_reg * q10_cap)
+        k_coma_leak = torch.where(
+            pump_fail_reg > 0.08,
+            (0.28 * pump_fail_reg.clamp(max=1.0)) * dt_ms,
+            self._zero_16,
+        )
+        k_cn_flux = (float(p["k_cn_couple_ms"]) * (1.0 - 0.65 * eg_eff) * dt_ms) * (
+            self.k_neuropil_mM - self.k_ext_mM
+        )
+        k_sync_dt = float(p["k_sync_base_ms"]) * dt_ms
+        k_soma_efflux = float(p["gamma_k_efflux_mM"]) * r_spike_reg * dt_ms + k_coma_leak
+        k_soma_clear = ((self.k_ext_mM - k_rest) / tau_clear_soma) * dt_ms
+        k_soma_diff = k_sync_dt * torch.mv(l_eg, self.k_ext_mM)
+
+        k_np_efflux = float(p["gamma_k_efflux_mM"]) * (k_gr_w * r_graded_reg) * dt_ms + k_coma_leak
+        k_np_clear = ((self.k_neuropil_mM - k_rest) / tau_clear_np) * dt_ms
+        k_np_diff = k_sync_dt * torch.mv(l_eg, self.k_neuropil_mM)
+
+        k_min = float(p["k_ext_min_mM"])
+        k_max = float(p["k_ext_max_mM"])
+        self.k_ext_mM.add_(k_soma_efflux - k_soma_clear + k_soma_diff + k_cn_flux).clamp_(k_min, k_max)
+        self.k_neuropil_mM.add_(k_np_efflux - k_np_clear + k_np_diff - k_cn_flux).clamp_(k_min, k_max)
+
+        if hasattr(eng, "k_ext_neuron_mM"):
+            k_n_new = self.k_ext_mM.index_select(0, self._neuron_region_id)
+            eng.k_ext_neuron_mM.squeeze(1).copy_(
+                torch.where(write_scale_t > 0.5, k_n_new, eng.k_ext_neuron_mM.squeeze(1))
+            )
+
+        rt_f_reg = float(p["nernst_rt_f_mV"]) * ((t_body_reg + 273.15) / 296.15)
+        self.delta_ek_mV.copy_(rt_f_reg * torch.log(self.k_ext_mM / k_rest))
+        k_thresh = float(p["k_ext_thresh_mM"])
+        self._delta_ek_active_buf.copy_(
+            torch.where(self.k_ext_mM > k_thresh, self.delta_ek_mV.clamp_min(0.0), self._zero_16)
+        )
+
+        if self.dpm_indices.numel() > 0:
+            dpm_act = graded.index_select(0, self.dpm_indices).mean()
+        else:
+            dpm_act = self._zero_16[0]
+        dpm_boost_reg = self._mb_reg_mask * (float(p["shuttle_dpm_gain"]) * dpm_act)
+
+        k_excess = (self.k_ext_mM - k_rest).clamp_min(0.0)
+        shuttle_reg = self.g_lactate * self._cg_alg_shuttle_factor * (
+            1.0
+            + float(p["shuttle_k_gain"]) * k_excess
+            + float(p["shuttle_syn_gain"]) * syn_reg
+            + 0.30 * self.astro_ca
+            + dpm_boost_reg
+        )
+        self._reg_shuttle_buf.copy_(shuttle_reg)
+        o2_gate_reg = (po2_reg * po2_reg) / (po2_reg * po2_reg + 2.4 * 2.4)
+        self._shuttle_for_atp_buf.copy_(shuttle_reg * pump_intact_reg * o2_gate_reg)
+
+    def _run_glia_post_bbb_sleep(self, eng: MaleCNSEngine) -> None:
+        """Pure-tensor post-fused PG/SPG BBB, lactate, ROS/Sandman & dFB block (CUDA-Graph capturable)."""
+        p = self.params
+        dt_ms = self.dt_ms
+        dt_s = self.dt_s
+        pin = self._glia_post_in_gpu
+        target_phi_t = pin[0:1]
+        eff_slp_f = pin[1:2]
+        arousal_t = pin[2:3]
+        pace_wave_t = pin[3:4]
+        vnc_t1_t = pin[4:5]
+        vnc_t2_t = pin[5:6]
+        vnc_t3_t = pin[6:7]
+        clear_q_t = pin[7:8]
+        beta_ox_q_t = pin[8:9]
+        lac_slp_mult_t = pin[9:10]
+        write_scale_t = pin[10:11]
+        treh_3_t = self._glia_pre_in_gpu[6:9]
+
+        sp = eng.last_spikes
+        v_act = self._v_act_buf
+        r_reg = self._r_reg_buf
+        syn_reg = self._syn_reg_buf
+        shuttle_reg = self._reg_shuttle_buf
+
+        # 2d. PG/SPG Blood-Brain Barrier: regional Tret1-1 + circadian Inx1/2 -> Mg2+ -> Mdr65
+        d_phi_pg = torch.sin(target_phi_t - self.pg_clock_phase) * (1.0 - self._q_pg_clock)
+        self.pg_clock_phase.add_(d_phi_pg).remainder_(2.0 * math.pi)
+        g_inx = 0.5 * (1.0 - torch.cos(self.pg_clock_phase - 0.5 * math.pi))
+        mg_tgt = (0.98 - 0.60 * g_inx - 0.12 * eff_slp_f).clamp(0.05, 1.0)
+        self.spg_mg_i.mul_(self._q_spg_mg).add_(mg_tgt, alpha=1.0 - self._q_spg_mg)
+        mg_sq = self.spg_mg_i * self.spg_mg_i
+        self.spg_mdr65.copy_((mg_sq / (0.45 * 0.45 + mg_sq)) * self._pump_intact_tagma_buf)
+
+        tret1_tgt = 1.0 + 0.85 * ((30.0 - treh_3_t) / 25.0).clamp(0.0, 1.0)
+        self.pg_tret1_expr.mul_(self._q_pg_tret1).add_(tret1_tgt, alpha=1.0 - self._q_pg_tret1)
+        j_tret1_3 = 1.90 * self.pg_tret1_expr * (treh_3_t / (35.0 + treh_3_t))
+        bbb_supply_reg = j_tret1_3.index_select(0, self._region_tagma_id).clamp(0.25, 1.75)
+
+        lac_refill_mult = lac_slp_mult_t * bbb_supply_reg
+        lac_deplete = float(p["lactate_deplete_rate_ms"]) * dt_ms * shuttle_reg * (r_reg + 0.05 * syn_reg)
+        lac_deplete[REGION_NAME_TO_ID["VNC_T1"]].add_(vnc_t1_t.squeeze(0))
+        lac_deplete[REGION_NAME_TO_ID["VNC_T2"]].add_(vnc_t2_t.squeeze(0))
+        lac_deplete[REGION_NAME_TO_ID["VNC_T3"]].add_(vnc_t3_t.squeeze(0))
+        lac_refill = (
+            float(p["lactate_refill_rate_ms"])
+            * lac_refill_mult
+            * dt_ms
+            * (float(p["lactate_rest"]) - self.g_lactate).clamp_min(0.0)
+        )
+        self.g_lactate.add_(lac_refill - lac_deplete).clamp_(
+            float(p["lactate_floor"]), float(p["lactate_rest"])
+        )
+
+        # 3. NLaz/GLaz Lipid-ROS Shuttle, ExR2->Sandman ODE & dFB/DN sleep currents
+        if self.sleep_circuit_indices.numel() > 0:
+            inst_dfb_hz = sp.index_select(0, self.sleep_circuit_indices).mean() * (1000.0 / dt_ms)
+            self._dfb_rate_hz.mul_(self._q_dfb_rate).add_(inst_dfb_hz, alpha=1.0 - self._q_dfb_rate)
+
+        mean_act = self._mean_act_buf
+        max_reg_act = r_reg.max().unsqueeze(0)
+        mean_atp_spend = self._mean_atp_spend_buf
+        mean_atp_def = self._mean_atp_def_buf
+        nlaz_glaz_transfer = 0.12 * self._ros_load * dt_s
+
+        # Branchless sleep vs wake ROS / lipid / sleep_pressure update
+        ros_slp = (self._ros_load * self._q_ros_sleep - nlaz_glaz_transfer).clamp_min(0.0)
+        lip_slp = (self._glia_lipid_ros + nlaz_glaz_transfer) * beta_ox_q_t
+        sp_slp = self._sleep_pressure * clear_q_t
+
+        ros_in = (
+            float(p["k_ros_act"]) * mean_act
+            + float(p["k_ros_reg_peak"]) * max_reg_act
+            + float(p["k_ros_atp"]) * mean_atp_spend
+        ) * dt_s
+        ros_wk = (self._ros_load * self._q_ros_wake + ros_in - nlaz_glaz_transfer).clamp(0.0, 10.0)
+        lip_wk = ((self._glia_lipid_ros + nlaz_glaz_transfer) * math.exp(-dt_s / 45.0)).clamp(0.0, 10.0)
+        d_sp = (
+            float(p["k_sp_base_s"])
+            + float(p["k_sp_ros_s"]) * (ros_wk + 0.5 * lip_wk)
+            + float(p["k_sp_act_s"]) * mean_act
+            + float(p["k_sp_reg_peak_s"]) * max_reg_act
+            + float(p["k_sp_atp_s"]) * mean_atp_def
+            + 0.04 * self.spatzle_cytokine
+        ) * (1.0 - self._sleep_pressure).clamp_min(0.0) * dt_s
+        sp_wk = (self._sleep_pressure + d_sp).clamp(0.0, 1.0)
+
+        is_slp_b = eff_slp_f > 0.5
+        self._ros_load.copy_(torch.where(is_slp_b, ros_slp, ros_wk))
+        self._glia_lipid_ros.copy_(torch.where(is_slp_b, lip_slp, lip_wk))
+        self._sleep_pressure.copy_(torch.where(is_slp_b, sp_slp, sp_wk))
+
+        da_wake = float(p["exr2_da_wake_gain"]) * eng.c_da_cx if hasattr(eng, "c_da_cx") else 0.0
+        eff_sleep_drive = self._sleep_pressure + 0.30 * self.spatzle_cytokine - 0.45 * da_wake - 0.85 * arousal_t
+        f_sand_tgt = torch.sigmoid(-(eff_sleep_drive - float(p["sandman_sp_half"])) / float(p["sandman_sp_slope"]))
+        f_sand_tgt = torch.where(is_slp_b, torch.minimum(f_sand_tgt, self._sandman_sleep_cap), f_sand_tgt)
+        self._sandman_surf.mul_(self._q_sandman).add_(f_sand_tgt, alpha=1.0 - self._q_sandman)
+
+        if self.sleep_circuit_indices.numel() > 0:
+            self.g_sandman_nS.copy_(self._sleep_g_sandman_max * self._sandman_surf)
+            v_slp = v_act.index_select(0, self.sleep_circuit_indices)
+            g_sand_eff = self._sleep_c_over_dt * (
+                1.0 - torch.exp(-(self.g_sandman_nS * self._sleep_inv_c_dt))
+            )
+            i_sandman_pA = g_sand_eff * (self._e_k - v_slp)
+            i_pace_pA = self._sleep_i_pacemaker * pace_wave_t * (
+                1.0 + float(p["dfb_ros_boost"]) * (self._sleep_pressure + 0.35 * self.spatzle_cytokine)
+            )
+            self._i_total_pA.index_add_(0, self.sleep_circuit_indices, (i_sandman_pA + i_pace_pA) * write_scale_t)
+
+        if self.arousal_dn_indices.numel() > 0:
+            dfb_drive = (self._dfb_rate_hz / 25.0).clamp(0.0, 1.0)
+            damp_frac = torch.clamp(dfb_drive + 0.65 * eff_slp_f, 0.0, 1.0)
+            g_damp = self._dn_g_damp_max * damp_frac
+            v_dn = v_act.index_select(0, self.arousal_dn_indices)
+            g_damp_eff = self._dn_c_over_dt * (1.0 - torch.exp(-(g_damp * self._dn_inv_c_dt)))
+            i_damp_pA = g_damp_eff * (self._e_k - v_dn)
+            self._i_total_pA.index_add_(0, self.arousal_dn_indices, i_damp_pA * write_scale_t)
+
+    def _capture_cuda_graphs(self, eng: MaleCNSEngine) -> bool:
+        """Capture Win32-safe CUDA Graphs for the pre- and post-fused glial ODE blocks (zero side effects)."""
+        if self._cg_disabled or self.device.type != "cuda":
+            return False
+        # Snapshot small mutable state tensors (~1.2 KB total) so capture leaves 0.0 side effects
+        snaps = (
+            self.alg_glu_ext.clone(),
+            self.alg_gaba_ext.clone(),
+            self.astro_ca.clone(),
+            self.spatzle_cytokine.clone(),
+            self.k_ext_mM.clone(),
+            self.k_neuropil_mM.clone(),
+            self.delta_ek_mV.clone(),
+            self.pg_clock_phase.clone(),
+            self.spg_mg_i.clone(),
+            self.spg_mdr65.clone(),
+            self.pg_tret1_expr.clone(),
+            self.g_lactate.clone(),
+            self._dfb_rate_hz.clone(),
+            self._ros_load.clone(),
+            self._glia_lipid_ros.clone(),
+            self._sleep_pressure.clone(),
+            self._sandman_surf.clone(),
+            self.g_sandman_nS.clone(),
+        )
+        try:
+            # Zero write_scale during warmup/capture so eng buffers are untouched
+            self._glia_pre_in_gpu[15] = 0.0
+            self._glia_post_in_gpu[10] = 0.0
+            stream = torch.cuda.Stream(device=self.device)
+            stream.wait_stream(torch.cuda.current_stream(self.device))
+            with torch.cuda.stream(stream):
+                for _ in range(2):
+                    self._run_glia_pre_subtypes(eng, cpu_skip_zero_spill=False)
+                    self._run_glia_post_bbb_sleep(eng)
+            torch.cuda.current_stream(self.device).wait_stream(stream)
+
+            g_pre = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g_pre):
+                self._run_glia_pre_subtypes(eng, cpu_skip_zero_spill=False)
+
+            g_post = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g_post):
+                self._run_glia_post_bbb_sleep(eng)
+
+            self._cg_pre = g_pre
+            self._cg_post = g_post
+            self._cg_eng = eng
+            ok = True
+        except RuntimeError:
+            self._cg_disabled = True
+            self._cg_pre = None
+            self._cg_post = None
+            self._cg_eng = None
+            ok = False
+        finally:
+            (
+                s_glu, s_gaba, s_aca, s_spz, s_ke, s_kn, s_dek, s_pcp,
+                s_mg, s_mdr, s_tr, s_lac, s_dfb, s_ros, s_lip, s_sp, s_snd, s_gsnd,
+            ) = snaps
+            self.alg_glu_ext.copy_(s_glu)
+            self.alg_gaba_ext.copy_(s_gaba)
+            self.astro_ca.copy_(s_aca)
+            self.spatzle_cytokine.copy_(s_spz)
+            self.k_ext_mM.copy_(s_ke)
+            self.k_neuropil_mM.copy_(s_kn)
+            self.delta_ek_mV.copy_(s_dek)
+            self.pg_clock_phase.copy_(s_pcp)
+            self.spg_mg_i.copy_(s_mg)
+            self.spg_mdr65.copy_(s_mdr)
+            self.pg_tret1_expr.copy_(s_tr)
+            self.g_lactate.copy_(s_lac)
+            self._dfb_rate_hz.copy_(s_dfb)
+            self._ros_load.copy_(s_ros)
+            self._glia_lipid_ros.copy_(s_lip)
+            self._sleep_pressure.copy_(s_sp)
+            self._sandman_surf.copy_(s_snd)
+            self.g_sandman_nS.copy_(s_gsnd)
+        return ok
 
     @torch.no_grad()
     def step_1ms(
@@ -930,34 +1467,39 @@ class GliaMetabolismSleepEngine:
         circadian_hour: float = 2.0,
         energy_reserve: float = 0.55,
         tracheal_po2_kPa: float = 18.0,
+        tracheal_po2_3_kPa: Sequence[float] | None = None,
+        temp_3_c: Sequence[float] | None = None,
+        trehalose_3_mM: Sequence[float] | None = None,
         vnc_muscle_power_uW: Sequence[float] | None = None,
         return_metrics: bool = True,
     ) -> dict[str, float]:
-        """Advance glial `[K+]_o`, astrocyte `Spätzle/GLaz/BBB`, ATP shuttle & 3-stage sleep by 1 ms."""
+        """Advance 4-subtype glia (`ALG/EG/CG/PG-SPG`), ATP shuttle & 3-stage sleep by 1 ms."""
         eng = self._engine if engine is None else engine
         p = self.params
         dt_ms = self.dt_ms
         dt_s = self.dt_s
 
-        # Autonomous hysteretic wake <-> sleep state machine + instant sensory arousal wake-up!
-        sp_cur = float(self._sleep_pressure.item())
-        auto_now = float(self._auto_sleep_flag.item()) > 0.5
+        # Autonomous hysteretic wake <-> sleep state machine (zero-sync on CUDA via 10 ms sleep-pressure sync!)
+        step_idx = int(round(self._sim_time_ms / max(dt_ms, 1e-6)))
+        if self.device.type == "cpu" or (step_idx % 10) == 0:
+            self._cached_sp_val = float(self._sleep_pressure.item())
+        sp_cur = self._cached_sp_val
+        auto_now = self._cached_auto_sleep
         if arousal_shock >= 0.35:
             auto_now = False
         elif (not auto_now) and sp_cur >= float(p["auto_sleep_enter_sp"]) and arousal_shock < 0.15:
             auto_now = True
         elif auto_now and sp_cur <= float(p["auto_sleep_exit_sp"]):
             auto_now = False
-        self._auto_sleep_flag.fill_(1.0 if auto_now else 0.0)
+        if auto_now != self._cached_auto_sleep:
+            self._cached_auto_sleep = auto_now
+            self._auto_sleep_flag.fill_(1.0 if auto_now else 0.0)
         eff_sleeping = bool(is_sleeping or auto_now)
 
         if eff_sleeping:
-            bout_ms = float(self._sleep_bout_ms.item()) + dt_ms
+            bout_ms = self._cached_bout_ms + dt_ms
+            self._cached_bout_ms = bout_ms
             self._sleep_bout_ms.fill_(bout_ms)
-            # 3-Stage Drosophila sleep architecture (Tainton-Heap Curr. Biol. 2021; van Alphen Sci. Adv. 2021):
-            #   - Normal sleep bouts (sp_cur <= 0.75) initiate in Stage 3 (ACTIVE_REPLAY, <550 ms) with 8 Hz KC+DPM replay,
-            #     then cycle ultradianly through Stage 1 (LIGHT_SW), Stage 2 (DEEP_PES 0.5 Hz clearance), and Stage 3!
-            #   - High sleep-pressure rebound (sp_cur > 0.75) enters Stage 2 (DEEP_PES) first, alternating into Stage 3 replay!
             if sp_cur <= 0.75:
                 cyc_ms = bout_ms % 4500.0
                 if bout_ms < 550.0 or cyc_ms >= 3200.0:
@@ -972,193 +1514,42 @@ class GliaMetabolismSleepEngine:
                 else:
                     stage = 3
         else:
-            self._sleep_bout_ms.zero_()
+            if self._cached_bout_ms != 0.0:
+                self._cached_bout_ms = 0.0
+                self._sleep_bout_ms.zero_()
             stage = 0
         self._last_sleep_stage = stage
 
-        sp = eng.last_spikes                          # (N,) 0.0 or 1.0
-        graded = eng.graded_release                   # (N,) >= 0.0
-        # Include GABA_A + GluCla chloride pump/cotransporter load in total synaptic ATP consumption!
-        g_syn_1d = eng.g_ach.squeeze(1) + 0.75 * eng.g_gaba.squeeze(1) + 0.85 * eng.g_glucl.squeeze(1)
-        v_s = eng.v_soma_mV                           # (N,) mV
-        v_d = eng.v_dend_mV                           # (N,) mV
-        v_act = torch.where(self._is_graded, v_d, v_s)
-
-        # -------------------------------------------------------------------
-        # 1. 16-Region Glial Syncytium, Astrocyte [Ca2+] & CTmax/CTmin [K+]_o Coma
-        # -------------------------------------------------------------------
-        k_rest = float(p["k_ext_rest_mM"])
-        act_i = sp + float(p["k_graded_weight"]) * graded
-        syn_norm_i = (g_syn_1d * self._inv_g_ld_norm).clamp(max=14.0)
-
-        self._reg_act_buf.zero_()
-        self._reg_act_buf.scatter_add_(0, self._neuron_region_id, act_i)
-        r_reg = self._reg_act_buf * self._inv_region_count
-
-        self._reg_syn_buf.zero_()
-        self._reg_syn_buf.scatter_add_(0, self._neuron_region_id, syn_norm_i)
-        syn_reg = self._reg_syn_buf * self._inv_region_count
-
-        # Astrocytic [Ca2+] (Ma et al. Nature 2016: OA/Tyr + Eaat1/Gat uptake) -> Spätzle -> ER5 Toll (Blum 2021)
-        mono_astro = float(eng.c_oa_vuma1.item()) + float(eng.c_tyr.item()) if hasattr(eng, "c_tyr") else 0.0
-        astro_in = (0.35 * syn_reg + 1.8 * r_reg + 0.40 * mono_astro).clamp(0.0, 4.0)
-        self.astro_ca.mul_(self._q_astro_ca).add_(astro_in, alpha=1.0 - self._q_astro_ca)
-        spz_tgt = (self.astro_ca.mean() - 0.12).clamp_min(0.0) * 1.4
-        self.spatzle_cytokine.mul_(self._q_spatzle).add_(
-            spz_tgt * (0.3 if eff_sleeping else 1.0), alpha=1.0 - self._q_spatzle
-        ).clamp_(0.0, 1.5)
-
-        # Ectotherm temperature & CTmax (>38.8 C) / CTmin (<8.5 C) glial Na+/K+-ATPase pump failure (Armstrong 2011)
-        t_body = float(getattr(eng, "body_temp_c", 23.0))
-        q10_glia = 2.15 ** ((t_body - 23.0) / 10.0)
-        ct_max = float(p["ct_max_c"])
-        ct_min = float(p["ct_min_c"])
-        pump_fail = 1.0 / (1.0 + math.exp(-(t_body - (ct_max + 0.3)) / 0.35)) + 1.0 / (
-            1.0 + math.exp(-((ct_min - 0.3) - t_body) / 0.35)
-        )
-        pump_intact = max(0.02, 1.0 - min(0.98, pump_fail))
-
-        pes_convective_mult = 1.8 if stage == 2 else 1.0
-        sleep_mult = float(p["sleep_clearance_mult"]) * pes_convective_mult if eff_sleeping else 1.0
-        tau_clear_reg = float(p["tau_k_clear_ms"]) / (self._region_glia_factor * sleep_mult * pump_intact * min(2.2, q10_glia))
-
-        # Thermal/anoxic pump collapse leaks intracellular K+ into cleft -> [K+]_o surges > 32 mM (spreading depolarization!)
-        k_coma_leak = (0.28 * min(1.0, pump_fail)) * dt_ms if pump_fail > 0.08 else 0.0
-        k_efflux = float(p["gamma_k_efflux_mM"]) * r_reg * dt_ms + k_coma_leak
-        k_clear = ((self.k_ext_mM - k_rest) / tau_clear_reg) * dt_ms
-        k_diff = (float(p["k_sync_diff_rate_ms"]) * dt_ms) * torch.mv(self._syncytium_lap, self.k_ext_mM)
-        self.k_ext_mM.add_(k_efflux - k_clear + k_diff).clamp_(
-            float(p["k_ext_min_mM"]), float(p["k_ext_max_mM"])
-        )
-
-        # Couple regional [K+]_o live to per-neuron `k_ext_neuron_mM` (drives dynamic kazachoc KCC E_Cl!)
-        if hasattr(eng, "k_ext_neuron_mM"):
-            eng.k_ext_neuron_mM.squeeze(1).copy_(self.k_ext_mM.index_select(0, self._neuron_region_id))
-
-        # Thermodynamic Nernst K+ reversal shift: dE_K = (RT/F) * ln([K+]_o / 4.5)
-        rt_f_now = float(p["nernst_rt_f_mV"]) * ((t_body + 273.15) / 296.15)
-        self.delta_ek_mV.copy_(rt_f_now * torch.log(self.k_ext_mM / k_rest))
-        k_thresh = float(p["k_ext_thresh_mM"])
-        delta_ek_active = torch.where(
-            self.k_ext_mM > k_thresh,
-            self.delta_ek_mV.clamp_min(0.0),
-            torch.zeros_like(self.delta_ek_mV),
-        )
-
-        if self.dpm_indices.numel() > 0:
-            dpm_act = graded.index_select(0, self.dpm_indices).mean()
+        # Pack ALL scalar/tagma parameters into 2 small static buffers (1 non-blocking H2D copy each!)
+        pre_c = self._glia_pre_in_cpu
+        if temp_3_c is not None:
+            pre_c[0], pre_c[1], pre_c[2] = float(temp_3_c[0]), float(temp_3_c[1]), float(temp_3_c[2])
         else:
-            dpm_act = self._ros_load.new_zeros(())
-        dpm_boost_reg = self._mb_reg_mask * (float(p["shuttle_dpm_gain"]) * dpm_act)
-
-        k_excess = (self.k_ext_mM - k_rest).clamp_min(0.0)
-        shuttle_reg = self.g_lactate * self._region_glia_factor * (
-            1.0
-            + float(p["shuttle_k_gain"]) * k_excess
-            + float(p["shuttle_syn_gain"]) * syn_reg
-            + 0.30 * self.astro_ca
-            + dpm_boost_reg
-        )
-        self._reg_shuttle_buf.copy_(shuttle_reg)
-
-        po2 = max(0.0, float(tracheal_po2_kPa))
-        o2_gate = (po2 * po2) / (po2 * po2 + 2.4 * 2.4)
-        rec_mult = (float(p["atp_sleep_recovery_mult"]) if eff_sleeping else 1.0) * pump_intact * o2_gate
-        v_act, mean_atp_spend, mean_atp_def = _fused_glia_neuron_step(
-            sp,
-            graded,
-            g_syn_1d,
-            v_s,
-            v_d,
-            self._is_graded,
-            self._inv_g_ld_norm,
-            self._neuron_region_id,
-            delta_ek_active,
-            self._g_k_leak,
-            shuttle_reg,
-            self.atp,
-            self.g_katp_nS,
-            self._g_katp_max,
-            self._c_eff_over_dt,
-            self._inv_c_eff_dt,
-            self._i_total_pA,
-            float(p["k_graded_weight"]),
-            float(p["atp_cost_spike"]),
-            float(p["atp_cost_graded"]) * dt_ms,
-            float(p["atp_cost_syn"]) * dt_ms,
-            float(p["atp_recovery_rate_ms"]) * rec_mult * dt_ms,
-            float(p["atp_rest"]),
-            float(p["atp_floor"]),
-            float(p["katp_atp_thresh"]),
-            self._e_k,
-        )
-
-        # PG/SPG Blood-Brain Barrier: starvation Tret1-1 upregulation (Volkenhoff 2015) + circadian night Inx1/2->Mg2+->Mdr65 (Zhang 2018)
-        night_phase = 0.5 * (1.0 - math.cos(2.0 * math.pi * ((circadian_hour - 6.0) % 24.0) / 24.0))
-        self._last_bbb_perm = float(0.35 + 0.50 * night_phase + 0.15 * (1.0 if eff_sleeping else 0.0))
-        tret1_upreg = 1.0 + 0.65 * max(0.0, 0.50 - float(energy_reserve))  # Tret1-1 spares brain during starvation!
-        bbb_supply = max(0.30, min(1.6, (0.45 + 0.85 * float(energy_reserve)) * tret1_upreg))
-
-        lac_refill_mult = (float(p["lactate_sleep_refill_mult"]) if eff_sleeping else 1.0) * bbb_supply
-        lac_deplete = (
-            float(p["lactate_deplete_rate_ms"]) * dt_ms * shuttle_reg * (r_reg + 0.05 * syn_reg)
-        )
-        if vnc_muscle_power_uW is not None:
-            for reg_nm, p_uw in zip(("VNC_T1", "VNC_T2", "VNC_T3"), vnc_muscle_power_uW):
-                if float(p_uw) > 0.0:
-                    lac_deplete[REGION_NAME_TO_ID[reg_nm]] += 0.0028 * float(p_uw) * dt_s
-        lac_refill = (
-            float(p["lactate_refill_rate_ms"])
-            * lac_refill_mult
-            * dt_ms
-            * (float(p["lactate_rest"]) - self.g_lactate).clamp_min(0.0)
-        )
-        self.g_lactate.add_(lac_refill - lac_deplete).clamp_(
-            float(p["lactate_floor"]), float(p["lactate_rest"])
-        )
-
-        # -------------------------------------------------------------------
-        # 3. NLaz/GLaz Lipid-ROS Shuttle, ExR2->Sandman ODE, ~1 Hz ER5 & 0.5 Hz PES Sleep
-        # -------------------------------------------------------------------
-        if self.sleep_circuit_indices.numel() > 0:
-            inst_dfb_hz = sp.index_select(0, self.sleep_circuit_indices).mean() * (1000.0 / dt_ms)
-            self._dfb_rate_hz.mul_(self._q_dfb_rate).add_(inst_dfb_hz, alpha=1.0 - self._q_dfb_rate)
-
-        mean_act = act_i.mean()
-        max_reg_act = r_reg.max()
-
-        # Haynes et al. (Nat. Neurosci. 2024): 2-stage neuronal ROS -> NLaz/GLaz apolipoprotein shuttle -> glial lipid beta-oxidation
-        nlaz_glaz_transfer = 0.12 * self._ros_load * dt_s
-        if eff_sleeping:
-            self._ros_load.mul_(self._q_ros_sleep).sub_(nlaz_glaz_transfer).clamp_min_(0.0)
-            beta_ox_mult = 2.4 if stage == 2 else 1.4
-            self._glia_lipid_ros.add_(nlaz_glaz_transfer).mul_(math.exp(-dt_s * beta_ox_mult / 2.5))
-            clear_q = math.exp(-dt_s * (1.45 if stage == 2 else 1.0) / float(p["tau_sleep_clear_s"]))
-            self._sleep_pressure.mul_(clear_q)
+            t_b = float(getattr(eng, "body_temp_c", 23.0))
+            pre_c[0] = pre_c[1] = pre_c[2] = t_b
+        if tracheal_po2_3_kPa is not None:
+            pre_c[3] = max(0.0, float(tracheal_po2_3_kPa[0]))
+            pre_c[4] = max(0.0, float(tracheal_po2_3_kPa[1]))
+            pre_c[5] = max(0.0, float(tracheal_po2_3_kPa[2]))
         else:
-            ros_in = (
-                float(p["k_ros_act"]) * mean_act
-                + float(p["k_ros_reg_peak"]) * max_reg_act
-                + float(p["k_ros_atp"]) * mean_atp_spend
-            ) * dt_s
-            self._ros_load.mul_(self._q_ros_wake).add_(ros_in - nlaz_glaz_transfer).clamp_(0.0, 10.0)
-            self._glia_lipid_ros.add_(nlaz_glaz_transfer).mul_(math.exp(-dt_s / 45.0)).clamp_(0.0, 10.0)
-
-            d_sp = (
-                float(p["k_sp_base_s"])
-                + float(p["k_sp_ros_s"]) * (self._ros_load + 0.5 * self._glia_lipid_ros)
-                + float(p["k_sp_act_s"]) * mean_act
-                + float(p["k_sp_reg_peak_s"]) * max_reg_act
-                + float(p["k_sp_atp_s"]) * mean_atp_def
-                + 0.04 * self.spatzle_cytokine
-            ) * (1.0 - self._sleep_pressure).clamp_min(0.0) * dt_s
-            self._sleep_pressure.add_(d_sp).clamp_(0.0, 1.0)
-
-        # Dynamic Sandman K2P trafficking + ~1 Hz ER5 slow-wave delta oscillator (Pimentel 2016; Raccuglia 2019)
-        f_sand_tgt = self._compute_sandman_target_tensor(arousal_shock=arousal_shock)
-        if eff_sleeping:
-            f_sand_tgt = torch.minimum(f_sand_tgt, torch.tensor([0.12], device=self.device))
-        self._sandman_surf.mul_(self._q_sandman).add_(f_sand_tgt, alpha=1.0 - self._q_sandman)
+            p0 = max(0.0, float(tracheal_po2_kPa))
+            pre_c[3] = pre_c[4] = pre_c[5] = p0
+        if trehalose_3_mM is not None:
+            pre_c[6] = max(0.0, float(trehalose_3_mM[0]))
+            pre_c[7] = max(0.0, float(trehalose_3_mM[1]))
+            pre_c[8] = max(0.0, float(trehalose_3_mM[2]))
+        else:
+            tr0 = max(0.0, 60.0 * float(energy_reserve))
+            pre_c[6] = pre_c[7] = pre_c[8] = tr0
+        pes_conv_mult = 1.8 if stage == 2 else 1.0
+        sleep_mult = float(p["sleep_clearance_mult"]) * pes_conv_mult if eff_sleeping else 1.0
+        pre_c[9] = max(0.01, float(self.eaat1_scale))
+        pre_c[10] = max(0.01, float(self.gat_scale))
+        pre_c[11] = sleep_mult
+        pre_c[12] = 0.70 if stage == 2 else 1.0
+        pre_c[13] = max(0.0, float(getattr(eng, "pharm_oa_bath", 0.0)))
+        pre_c[14] = 0.3 if eff_sleeping else 1.0
+        pre_c[15] = 1.0
 
         t_s_now = self._sim_time_ms * 1e-3
         if eff_sleeping and stage in (1, 2):
@@ -1169,17 +1560,84 @@ class GliaMetabolismSleepEngine:
             self._last_delta_power = 0.0
             pace_wave = 1.0
 
-        if self.sleep_circuit_indices.numel() > 0:
-            self.g_sandman_nS.copy_(self._sleep_g_sandman_max * self._sandman_surf)
-            v_slp = v_act.index_select(0, self.sleep_circuit_indices)
-            g_sand_eff = self._sleep_c_over_dt * (
-                1.0 - torch.exp(-(self.g_sandman_nS * self._sleep_inv_c_dt))
-            )
-            i_sandman_pA = g_sand_eff * (self._e_k - v_slp)
-            i_pace_pA = self._sleep_i_pacemaker * pace_wave * (
-                1.0 + float(p["dfb_ros_boost"]) * (self._sleep_pressure + 0.35 * self.spatzle_cytokine)
-            )
-            self._i_total_pA.index_add_(0, self.sleep_circuit_indices, i_sandman_pA + i_pace_pA)
+        post_c = self._glia_post_in_cpu
+        post_c[0] = 2.0 * math.pi * (float(circadian_hour) % 24.0) / 24.0
+        post_c[1] = 1.0 if eff_sleeping else 0.0
+        post_c[2] = float(arousal_shock)
+        post_c[3] = pace_wave
+        if vnc_muscle_power_uW is not None:
+            post_c[4] = 0.0028 * max(0.0, float(vnc_muscle_power_uW[0])) * dt_s
+            post_c[5] = 0.0028 * max(0.0, float(vnc_muscle_power_uW[1])) * dt_s
+            post_c[6] = 0.0028 * max(0.0, float(vnc_muscle_power_uW[2])) * dt_s
+        else:
+            post_c[4] = post_c[5] = post_c[6] = 0.0
+        post_c[7] = math.exp(-dt_s * (1.45 if stage == 2 else 1.0) / float(p["tau_sleep_clear_s"]))
+        post_c[8] = math.exp(-dt_s * (2.4 if stage == 2 else 1.4) / 2.5)
+        post_c[9] = float(p["lactate_sleep_refill_mult"]) if eff_sleeping else 1.0
+        post_c[10] = 1.0
+        post_c[11] = 0.0
+
+        self._glia_pre_in_gpu.copy_(pre_c, non_blocking=True)
+        self._glia_post_in_gpu.copy_(post_c, non_blocking=True)
+
+        use_cg = False
+        if (not self._cg_disabled) and self.device.type == "cuda":
+            if self._cg_pre is None or self._cg_eng is not eng:
+                use_cg = self._capture_cuda_graphs(eng)
+                if use_cg:
+                    # Restore live write_scale=1.0 values after capture
+                    self._glia_pre_in_gpu.copy_(pre_c, non_blocking=True)
+                    self._glia_post_in_gpu.copy_(post_c, non_blocking=True)
+            else:
+                use_cg = True
+
+        # 1. Pre-fused 4-subtype glial ODEs (CUDAGraph on CUDA, eager on CPU)
+        if use_cg:
+            self._cg_pre.replay()
+        else:
+            self._run_glia_pre_subtypes(eng, cpu_skip_zero_spill=(self.device.type == "cpu"))
+
+        # 2. Untouched TorchScript-fused O(N) ATP, K_ATP & Nernst [K+]_o current kernel!
+        sleep_rec_mult = float(p["atp_sleep_recovery_mult"]) if eff_sleeping else 1.0
+        v_act, mean_atp_spend, mean_atp_def = _fused_glia_neuron_step(
+            eng.last_spikes,
+            eng.graded_release,
+            self._g_syn_1d_buf,
+            eng.v_soma_mV,
+            eng.v_dend_mV,
+            self._is_graded,
+            self._inv_g_ld_norm,
+            self._neuron_region_id,
+            self._delta_ek_active_buf,
+            self._g_k_leak,
+            self._shuttle_for_atp_buf,
+            self.atp,
+            self.g_katp_nS,
+            self._g_katp_max,
+            self._c_eff_over_dt,
+            self._inv_c_eff_dt,
+            self._i_total_pA,
+            float(p["k_graded_weight"]),
+            float(p["atp_cost_spike"]),
+            float(p["atp_cost_graded"]) * dt_ms,
+            float(p["atp_cost_syn"]) * dt_ms,
+            float(p["atp_recovery_rate_ms"]) * sleep_rec_mult * dt_ms,
+            float(p["atp_rest"]),
+            float(p["atp_floor"]),
+            float(p["katp_atp_thresh"]),
+            self._e_k,
+        )
+        self._v_act_buf.copy_(v_act)
+        self._mean_atp_spend_buf.copy_(mean_atp_spend.unsqueeze(0))
+        self._mean_atp_def_buf.copy_(mean_atp_def.unsqueeze(0))
+
+        # 3. Post-fused PG/SPG BBB, Tret1-1, lactate, ROS/Sandman & dFB/DN block
+        if use_cg:
+            self._cg_post.replay()
+        else:
+            self._run_glia_post_bbb_sleep(eng)
+            if self.device.type == "cpu":
+                self._last_bbb_perm = float((1.0 - 0.72 * self.spg_mdr65[0]).clamp(0.25, 1.0).item())
 
         # Deep-Sleep Stage 2 (~0.5 Hz) Proboscis-Extension Sleep (PES) convective pumping (van Alphen Sci. Adv. 2021)
         if stage == 2 and self.mn9_pes_indices.numel() > 0:
@@ -1187,34 +1645,41 @@ class GliaMetabolismSleepEngine:
             if pes_phase < 0.22:
                 eng.add_external_conductance(self.mn9_pes_indices, g_exc_nS=1.65)
 
-        # Waking-arousal DN damping when dFB is firing in UP state or during sleep
-        if self.arousal_dn_indices.numel() > 0:
-            dfb_drive = (self._dfb_rate_hz / 25.0).clamp(0.0, 1.0)
-            damp_frac = torch.clamp(dfb_drive + (0.65 if eff_sleeping else 0.0), 0.0, 1.0)
-            g_damp = self._dn_g_damp_max * damp_frac
-            v_dn = v_act.index_select(0, self.arousal_dn_indices)
-            g_damp_eff = self._dn_c_over_dt * (1.0 - torch.exp(-(g_damp * self._dn_inv_c_dt)))
-            i_damp_pA = g_damp_eff * (self._e_k - v_dn)
-            self._i_total_pA.index_add_(0, self.arousal_dn_indices, i_damp_pA)
-
-        # Inject vectorized glial + metabolic + sleep currents into `MaleCNSEngine` (to active compartment!)
-        eng.add_external_current_pA(self._all_idx, self._i_total_pA)
+        # Inject vectorized glial + metabolic + sleep currents into `MaleCNSEngine` (fast global path when available!)
+        eng._glia_injected_ek_leak = True
+        if hasattr(eng, "add_global_current_pA"):
+            eng.add_global_current_pA(self._i_total_pA)
+        else:
+            eng.add_external_current_pA(self._all_idx, self._i_total_pA)
         self._sim_time_ms += dt_ms
 
         return self.summary_metrics() if return_metrics else {}
 
     # -----------------------------------------------------------------------
-    # Zero-Drift Pickle-Free Tensor Serialization
+    # Zero-Drift Pickle-Free Tensor Serialization (Backward-Compatible with v1.2)
     # -----------------------------------------------------------------------
     def state_dict(self) -> dict[str, Any]:
-        """Serialize complete glial, metabolic, and sleep state as a pickle-free tensor dict."""
+        """Serialize complete 4-subtype glial, metabolic, BBB, and sleep state (`0.0` drift, pickle-free)."""
+        bbb_p = float((1.0 - 0.72 * self.spg_mdr65[0]).clamp(0.25, 1.0).item())
+        self._last_bbb_perm = bbb_p
         return {
             "num_neurons": int(self.num_neurons),
             "sim_time_ms": float(self._sim_time_ms),
+            "last_sleep_stage": int(self._last_sleep_stage),
+            "last_delta_power": float(self._last_delta_power),
+            "last_bbb_perm": float(bbb_p),
             "k_ext_mM": self.k_ext_mM.detach().cpu().clone(),
+            "k_neuropil_mM": self.k_neuropil_mM.detach().cpu().clone(),
             "delta_ek_mV": self.delta_ek_mV.detach().cpu().clone(),
             "g_lactate": self.g_lactate.detach().cpu().clone(),
             "astro_ca": self.astro_ca.detach().cpu().clone(),
+            "alg_glu_ext": self.alg_glu_ext.detach().cpu().clone(),
+            "alg_gaba_ext": self.alg_gaba_ext.detach().cpu().clone(),
+            "eg_barrier": self.eg_barrier.detach().cpu().clone(),
+            "spg_mg_i": self.spg_mg_i.detach().cpu().clone(),
+            "spg_mdr65": self.spg_mdr65.detach().cpu().clone(),
+            "pg_tret1_expr": self.pg_tret1_expr.detach().cpu().clone(),
+            "pg_clock_phase": self.pg_clock_phase.detach().cpu().clone(),
             "atp": self.atp.detach().cpu().clone(),
             "g_katp_nS": self.g_katp_nS.detach().cpu().clone(),
             "g_sandman_nS": self.g_sandman_nS.detach().cpu().clone(),
@@ -1226,22 +1691,65 @@ class GliaMetabolismSleepEngine:
             "auto_sleep_flag": self._auto_sleep_flag.detach().cpu().clone(),
             "sleep_bout_ms": self._sleep_bout_ms.detach().cpu().clone(),
             "dfb_rate_hz": self._dfb_rate_hz.detach().cpu().clone(),
+            # Compact tensor packing the 4 scalar sleep/BBB fields so FlyNet.save() auto-persists them!
+            "sleep_bbb_meta": torch.tensor(
+                [
+                    float(self._last_sleep_stage),
+                    float(self._last_delta_power),
+                    float(bbb_p),
+                    float(self._cached_sp_val),
+                ],
+                dtype=torch.float64,
+            ),
         }
 
     @torch.no_grad()
     def load_state_dict(self, state: dict[str, Any]) -> None:
-        """Restore complete glial, metabolic, and sleep state with exact `0.0` reload drift."""
+        """Restore complete 4-subtype glial, metabolic, BBB, and sleep state with exact `0.0` drift."""
         if int(state["num_neurons"]) != self.num_neurons:
             raise ValueError(
                 f"GliaMetabolismSleepEngine neuron count mismatch: "
                 f"state has {state['num_neurons']}, engine has {self.num_neurons}"
             )
         dev = self.device
+        p = self.params
         self.k_ext_mM.copy_(state["k_ext_mM"].to(device=dev, dtype=torch.float32))
+        if "k_neuropil_mM" in state:
+            self.k_neuropil_mM.copy_(state["k_neuropil_mM"].to(device=dev, dtype=torch.float32))
+        else:
+            self.k_neuropil_mM.copy_(self.k_ext_mM)
         self.delta_ek_mV.copy_(state["delta_ek_mV"].to(device=dev, dtype=torch.float32))
         self.g_lactate.copy_(state["g_lactate"].to(device=dev, dtype=torch.float32))
         if "astro_ca" in state:
             self.astro_ca.copy_(state["astro_ca"].to(device=dev, dtype=torch.float32))
+        else:
+            self.astro_ca.zero_()
+        if "alg_glu_ext" in state:
+            self.alg_glu_ext.copy_(state["alg_glu_ext"].to(device=dev, dtype=torch.float32))
+        else:
+            self.alg_glu_ext.zero_()
+        if "alg_gaba_ext" in state:
+            self.alg_gaba_ext.copy_(state["alg_gaba_ext"].to(device=dev, dtype=torch.float32))
+        else:
+            self.alg_gaba_ext.zero_()
+        if "eg_barrier" in state:
+            self.eg_barrier.copy_(state["eg_barrier"].to(device=dev, dtype=torch.float32))
+        else:
+            self.eg_barrier.fill_(1.0)
+        if "spg_mg_i" in state and "spg_mdr65" in state:
+            self.spg_mg_i.copy_(state["spg_mg_i"].to(device=dev, dtype=torch.float32))
+            self.spg_mdr65.copy_(state["spg_mdr65"].to(device=dev, dtype=torch.float32))
+        else:
+            self.equilibrate_circadian_bbb(2.0, is_sleeping=False)
+        if "pg_tret1_expr" in state:
+            self.pg_tret1_expr.copy_(state["pg_tret1_expr"].to(device=dev, dtype=torch.float32))
+        else:
+            self.pg_tret1_expr.fill_(1.0)
+        if "pg_clock_phase" in state:
+            self.pg_clock_phase.copy_(state["pg_clock_phase"].to(device=dev, dtype=torch.float32))
+        else:
+            self.pg_clock_phase.fill_(2.0 * math.pi * (2.0 / 24.0))
+
         self.atp.copy_(state["atp"].to(device=dev, dtype=torch.float32))
         self.g_katp_nS.copy_(state["g_katp_nS"].to(device=dev, dtype=torch.float32))
         if self.g_sandman_nS.numel() > 0 and "g_sandman_nS" in state:
@@ -1249,14 +1757,43 @@ class GliaMetabolismSleepEngine:
         self._ros_load.copy_(state["ros_load"].to(device=dev, dtype=torch.float32))
         if "glia_lipid_ros" in state:
             self._glia_lipid_ros.copy_(state["glia_lipid_ros"].to(device=dev, dtype=torch.float32))
+        else:
+            self._glia_lipid_ros.zero_()
         if "spatzle_cytokine" in state:
             self.spatzle_cytokine.copy_(state["spatzle_cytokine"].to(device=dev, dtype=torch.float32))
+        else:
+            self.spatzle_cytokine.zero_()
         self._sleep_pressure.copy_(state["sleep_pressure"].to(device=dev, dtype=torch.float32))
         if "sandman_surf" in state:
             self._sandman_surf.copy_(state["sandman_surf"].to(device=dev, dtype=torch.float32))
         if "auto_sleep_flag" in state:
             self._auto_sleep_flag.copy_(state["auto_sleep_flag"].to(device=dev, dtype=torch.float32))
+        else:
+            self._auto_sleep_flag.zero_()
         if "sleep_bout_ms" in state:
             self._sleep_bout_ms.copy_(state["sleep_bout_ms"].to(device=dev, dtype=torch.float32))
+        else:
+            self._sleep_bout_ms.zero_()
         self._dfb_rate_hz.copy_(state["dfb_rate_hz"].to(device=dev, dtype=torch.float32))
         self._sim_time_ms = float(state["sim_time_ms"])
+
+        # Restore cached sleep & BBB scalars cleanly (supports v1.3 sleep_bbb_meta, scalar keys, and legacy v1.2)
+        self._cached_auto_sleep = bool(float(self._auto_sleep_flag.item()) > 0.5)
+        self._cached_bout_ms = float(self._sleep_bout_ms.item())
+        if "sleep_bbb_meta" in state:
+            meta = state["sleep_bbb_meta"].detach().cpu().to(dtype=torch.float64).tolist()
+            self._last_sleep_stage = int(round(meta[0])) if len(meta) >= 1 else 0
+            self._last_delta_power = float(meta[1]) if len(meta) >= 2 else 0.0
+            self._last_bbb_perm = float(meta[2]) if len(meta) >= 3 else float((1.0 - 0.72 * self.spg_mdr65[0]).clamp(0.25, 1.0).item())
+            self._cached_sp_val = float(meta[3]) if len(meta) >= 4 else float(self._sleep_pressure.item())
+        else:
+            self._last_sleep_stage = int(state.get("last_sleep_stage", 0))
+            self._last_delta_power = float(state.get("last_delta_power", 0.0))
+            if "last_bbb_perm" in state:
+                self._last_bbb_perm = float(state["last_bbb_perm"])
+            else:
+                self._last_bbb_perm = float((1.0 - 0.72 * self.spg_mdr65[0]).clamp(0.25, 1.0).item())
+            self._cached_sp_val = float(self._sleep_pressure.item())
+        nt_thresh = float(p["nt_spill_thresh"])
+        self._last_glu_spill_reg.copy_(0.32 * (self.alg_glu_ext - nt_thresh).clamp_min(0.0))
+        self._last_gaba_spill_reg.copy_(0.28 * (self.alg_gaba_ext - nt_thresh).clamp_min(0.0))

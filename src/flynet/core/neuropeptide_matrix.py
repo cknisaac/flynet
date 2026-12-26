@@ -345,7 +345,7 @@ _PRIMARY_SRC_TYPES: Final[dict[str, tuple[str, ...]]] = {
     "Tk": ("CRE021", "hDeltaD", "hDeltaE", "hDeltaF", "hDeltaG", "hDeltaH", "FB4O", "FB4P_b", "FB4Q_a", "FB4R", "AVLP727m"),
     "DH44": ("DH44", "PFNd", "PFNv", "pC1b", "pC1c", "pC1x_b", "PEN_a(PEN1)", "PEN_b(PEN2)"),
     "DH31": ("DNES2", "DNES3", "DN1pA", "DN1pB", "ER5", "ER4m", "FB4A_a", "FB4A_b", "vDeltaD", "vDeltaE"),
-    "Crz": ("CRZ01", "CRZ02", "SLP444"),
+    "Crz": ("CRZ", "CRZ01", "CRZ02", "SLP444"),
     "Lk": ("LK", "DNg70", "SLP304b", "ENXXX226", "MNad03", "MNad07", "MNad20"),
     "Ms": ("DMS", "DNp32", "FB4Z", "FB4Z_a", "FB5R", "FB5U"),
     "Proctolin": ("Delta7", "FB8B", "FB8C", "FB6M", "FB2B_a", "FB2B_b", "FB4K"),
@@ -647,12 +647,28 @@ class NeuropeptideGPCRMatrix:
         idx_mn_inter = np.where((mn_leg >= 0) & (mn_tier == 1))[0].astype(np.int64)
 
         idx_pc1 = np.array([i for i, ct in enumerate(cts) if _PC1_RE.match(ct)], dtype=np.int64)
+        idx_pc1a = np.array(
+            [i for i, ct in enumerate(cts) if ct.startswith(("pC1a", "pC1b", "P1a"))],
+            dtype=np.int64,
+        )
+        if len(idx_pc1a) == 0:
+            idx_pc1a = idx_pc1
         idx_lc10 = np.array([i for i, ct in enumerate(cts) if ct.startswith("LC10")], dtype=np.int64)
         idx_orn_snpf = np.array([i for i in idx_orn if cts[int(i)] not in ("ORN_DA2", "ORN_V")], dtype=np.int64)
-        idx_court_song = np.unique(
+        idx_orn_da1 = np.array([i for i in idx_orn if cts[int(i)] == "ORN_DA1"], dtype=np.int64)
+        idx_pip10 = np.unique(
             np.concatenate(
                 [
                     _grp("pIP10"),
+                    np.array([i for i, ct in enumerate(cts) if ct.startswith("pIP10")], dtype=np.int64),
+                ]
+            )
+        )
+        pip10_set = set(int(x) for x in idx_pip10)
+        idx_court_song = np.unique(
+            np.concatenate(
+                [
+                    idx_pip10,
                     _grp("vPR6"),
                     _grp("dPR1"),
                     _grp("TN1"),
@@ -663,8 +679,15 @@ class NeuropeptideGPCRMatrix:
                 ]
             )
         )
+        idx_dpr1_sine = np.array([int(x) for x in idx_court_song if int(x) not in pip10_set], dtype=np.int64)
+        if len(idx_dpr1_sine) == 0:
+            idx_dpr1_sine = idx_dn_wing
         self._pc1_idx_t = torch.from_numpy(idx_pc1).to(device=self.device, dtype=torch.long)
+        self._pc1a_idx_t = torch.from_numpy(idx_pc1a).to(device=self.device, dtype=torch.long)
         self._lc10_idx_t = torch.from_numpy(idx_lc10).to(device=self.device, dtype=torch.long)
+        self._orn_da1_idx_t = torch.from_numpy(idx_orn_da1).to(device=self.device, dtype=torch.long)
+        self._pip10_idx_t = torch.from_numpy(idx_pip10).to(device=self.device, dtype=torch.long)
+        self._dpr1_sine_idx_t = torch.from_numpy(idx_dpr1_sine).to(device=self.device, dtype=torch.long)
         self._court_song_idx_t = torch.from_numpy(idx_court_song).to(device=self.device, dtype=torch.long)
         idx_dfb = np.array([i for i, ct in enumerate(cts) if _DFB_RE.match(ct)], dtype=np.int64)
         idx_clock = np.array([i for i, ct in enumerate(cts) if _CLOCK_LND_DN1_RE.match(ct)], dtype=np.int64)
@@ -785,6 +808,20 @@ class NeuropeptideGPCRMatrix:
         )
         idx_agg_lunge = np.array([int(x) for x in idx_agg_raw if int(x) not in court_song_set], dtype=np.int64)
         self._agg_lunge_idx_t = torch.from_numpy(idx_agg_lunge).to(device=self.device, dtype=torch.long)
+        idx_aipg = np.array(
+            [i for i, ct in enumerate(cts) if ct.startswith(("aIPg", "pC1d", "pC1e")) and i not in court_song_set],
+            dtype=np.int64,
+        )
+        if len(idx_aipg) == 0:
+            idx_aipg = idx_agg_lunge
+        idx_dng02 = np.array([i for i, ct in enumerate(cts) if ct.startswith("DNg02")], dtype=np.int64)
+        idx_dnp09 = np.array([i for i, ct in enumerate(cts) if ct.startswith("DNp09")], dtype=np.int64)
+        if len(idx_dnp09) == 0:
+            idx_dnp09 = idx_agg_lunge
+        self._aipg_idx_t = torch.from_numpy(idx_aipg).to(device=self.device, dtype=torch.long)
+        self._dng02_idx_t = torch.from_numpy(idx_dng02).to(device=self.device, dtype=torch.long)
+        self._dnp09_idx_t = torch.from_numpy(idx_dnp09).to(device=self.device, dtype=torch.long)
+        self._tk_src_idx_t = torch.from_numpy(self.src_indices["Tk"]).to(device=self.device, dtype=torch.long)
 
         target_recipes: dict[str, list[tuple[np.ndarray, float]]] = {
             "sNPF": [
@@ -1040,11 +1077,14 @@ class NeuropeptideGPCRMatrix:
         self._q_p1_arousal = math.exp(-self.dt_ms / 45_000.0)   # 45 s persistent P1/pC1 courtship arousal state (Hindmarsh Sten 2021)
         self._q_p1_agg = math.exp(-self.dt_ms / 120_000.0)      # 120 s persistent male aggression state (Hoopfer et al. eLife 2015)
         self._q_pc1_rate = math.exp(-self.dt_ms / 45.0)
+        self._q_lunge_decay_active = math.exp(-self.dt_ms / 2500.0)
+        self._q_lunge_decay_idle = math.exp(-self.dt_ms / 400.0)
 
         tau_decay_s = torch.tensor([s.tau_decay_s for s in self.catalog], dtype=torch.float32, device=dev)
+        self._tau_decay_s = tau_decay_s
+        self._k_rel_s = torch.tensor([s.k_release_s for s in self.catalog], dtype=torch.float32, device=dev)
         self._q_pep_upd = torch.exp(-dt_upd_s / torch.clamp(tau_decay_s, min=0.1))
-        k_rel_s = torch.tensor([s.k_release_s for s in self.catalog], dtype=torch.float32, device=dev)
-        self._rel_step = k_rel_s * dt_upd_s
+        self._rel_step = self._k_rel_s * dt_upd_s
         self._kd_pep = torch.tensor([s.kd_receptor for s in self.catalog], dtype=torch.float32, device=dev)
 
         # 3. Compact union of receptor-expressing target neurons (M_tgt), partitioned into [spiking | graded]
@@ -1136,6 +1176,50 @@ class NeuropeptideGPCRMatrix:
         self.p1_courtship_state = torch.zeros(1, dtype=torch.float32, device=dev)
         self.p1_aggression_state = torch.zeros(1, dtype=torch.float32, device=dev)
         self._pc1_rate_hz = torch.zeros(1, dtype=torch.float32, device=dev)
+        # v1.3 Unified Male Social State buffers:
+        #   song_cpg_state: [u_p, u_s, a_p, a_s, pulse_phase_ms]
+        #   agg_lunge_state: [lunge_accum, lunge_burst_ms]
+        #   cva_ema: live ORN_DA1 (Or67d) cVA normalized EMA
+        self.song_cpg_state = torch.zeros(5, dtype=torch.float32, device=dev)
+        self.agg_lunge_state = torch.zeros(2, dtype=torch.float32, device=dev)
+        self.cva_ema = torch.zeros(1, dtype=torch.float32, device=dev)
+        self._agg_threat_t = torch.zeros(1, dtype=torch.float32, device=dev)
+        self._agg_lunge_t = torch.zeros(1, dtype=torch.float32, device=dev)
+        self._zero_1 = torch.zeros(1, dtype=torch.float32, device=dev)
+        self._last_mating_refractory: float = 0.0
+
+        # Precomputed flat social conductance slots + Win32-safe CUDA Graph slots (A8)
+        def _pack_soc(groups: tuple[torch.Tensor, ...]) -> tuple[torch.Tensor, torch.Tensor]:
+            idx_p: list[torch.Tensor] = []
+            sl_p: list[torch.Tensor] = []
+            for si, gt in enumerate(groups):
+                if gt.numel() > 0:
+                    idx_p.append(gt)
+                    sl_p.append(torch.full((gt.numel(),), si, dtype=torch.long, device=dev))
+            if not idx_p:
+                return torch.zeros(0, dtype=torch.long, device=dev), torch.zeros(0, dtype=torch.long, device=dev)
+            return torch.cat(idx_p, dim=0), torch.cat(sl_p, dim=0)
+
+        self._soc_exc_idx, self._soc_exc_slot = _pack_soc((
+            self._pc1a_idx_t,       # 0: 1.80 * e_fem
+            self._tk_src_idx_t,     # 1: 1.15 * e_agg_chem
+            self._pip10_idx_t,      # 2: 1.65 * u_p * pulse_gate
+            self._dpr1_sine_idx_t,  # 3: 1.40 * u_s * sine_gate
+            self._lc10_idx_t,       # 4: 0.38 * crt * (1 - 0.9*m_ref)
+            self._aipg_idx_t,       # 5: 0.45 * threat + 0.90 * lunge
+            self._dng02_idx_t,      # 6: 0.40 * threat
+            self._dnp09_idx_t,      # 7: 1.10 * lunge
+            self._agg_lunge_idx_t,  # 8: 0.35 * agg * (1 - 0.9*m_ref)
+        ))
+        self._soc_inh_idx, self._soc_inh_slot = _pack_soc((
+            self._pc1a_idx_t,       # 0: 1.65 * i_mal
+            self._court_song_idx_t, # 1: 0.55 * agg
+        ))
+        self._soc_in_cpu = torch.zeros(6, dtype=torch.float32)
+        self._soc_in_gpu = torch.zeros(6, dtype=torch.float32, device=dev)
+        self._soc_cg: Any = None
+        self._soc_cg_eng: Any = None
+        self._soc_cg_disabled: bool = dev.type != "cuda"
 
         # Scratch & compact target GPCR buffers
         self._src_hill_buf = torch.zeros(m_src, dtype=torch.float32, device=dev)
@@ -1198,6 +1282,49 @@ class NeuropeptideGPCRMatrix:
         """Return all 32 live GPCR Hill occupancies `C / (K_d + C)` as `{name: float}`."""
         vals = self.r_occ.detach().cpu().tolist()
         return {name: float(val) for name, val in zip(self.peptide_names, vals)}
+
+    @property
+    def song_pulse_drive(self) -> float:
+        """Courtship pulse-song CPG activity `u_p` (`pIP10`, `35 ms` IPI) in `[0, 1]`."""
+        return float(self.song_cpg_state[0].item())
+
+    @property
+    def song_sine_drive(self) -> float:
+        """Courtship sine-song CPG activity `u_s` (`dPR1`/`vPR6`/`TN1`) in `[0, 1]`."""
+        return float(self.song_cpg_state[1].item())
+
+    @property
+    def agg_threat_drive(self) -> float:
+        """`Tk`/`aIPg`/`DNg02` bilateral wing-threat agonistic drive in `[0, 1]`."""
+        return float(self._agg_threat_t.item())
+
+    @property
+    def agg_lunge_drive(self) -> float:
+        """Episodic `aIPg`/`DNp09` agonistic lunge burst drive in `[0, 1]`."""
+        return float(self._agg_lunge_t.item())
+
+    @property
+    def social_mode(self) -> str:
+        """Discrete male social state readout."""
+        if self._last_mating_refractory > 0.50:
+            return "refractory"
+        packed = torch.stack((
+            self.p1_courtship_state[0],
+            self.p1_aggression_state[0],
+            self.song_cpg_state[0],
+            self.song_cpg_state[1],
+            self._agg_lunge_t[0],
+        )).detach().cpu().tolist()
+        c_v, a_v, u_p, u_s, lunge_v = packed
+        if lunge_v > 0.10:
+            return "lunge"
+        if a_v > 0.15 and a_v >= c_v:
+            return "threat"
+        if u_p > 0.15 and u_p >= u_s:
+            return "courtship_pulse"
+        if u_s > 0.15 and u_s > u_p:
+            return "courtship_sine"
+        return "idle"
 
     @torch.no_grad()
     def infuse_peptide(
@@ -1411,6 +1538,12 @@ class NeuropeptideGPCRMatrix:
         self.p1_courtship_state.zero_()
         self.p1_aggression_state.zero_()
         self._pc1_rate_hz.zero_()
+        self.song_cpg_state.zero_()
+        self.agg_lunge_state.zero_()
+        self.cva_ema.zero_()
+        self._agg_threat_t.zero_()
+        self._agg_lunge_t.zero_()
+        self._last_mating_refractory = 0.0
         self._cached_dg_exc.zero_()
         self._cached_dg_inh.zero_()
         self._cached_g_girk.zero_()
@@ -1427,27 +1560,19 @@ class NeuropeptideGPCRMatrix:
         self._sim_time_ms = 0.0
         self._refresh_summary_cache()
 
-    @torch.no_grad()
-    def step_1ms(
-        self,
-        engine: MaleCNSEngine | None = None,
-        *,
-        male_pheromone: float = 0.0,
-        female_pheromone: float = 0.0,
-        mating_drive: float = 0.5,
-        return_metrics: bool = True,
-    ) -> dict[str, float]:
-        """Advance DCV `[Ca2+]_i` tracking, 32-peptide GPCR pools, and engine modulation by 1 ms.
+    def _run_social_step_gpu(self, eng: MaleCNSEngine) -> None:
+        """Pure-GPU social ODE + batched conductance injection (CUDA-Graph capturable; zero syncs!)."""
+        dt_ms = self.dt_ms
+        dt_s = dt_ms * 1e-3
+        sin = self._soc_in_gpu
+        s_7t = sin[0:1]
+        s_711 = sin[1:2]
+        cva_in = sin[2:3]
+        m_drv = sin[3:4]
+        m_ref = sin[4:5]
+        write_scale = sin[5:6]
 
-        - Every `1 ms`: integrates presynaptic DCV `[Ca2+]_i` (`tau_ca_dcv = 120 ms`) on the
-          compact source subset (`M_src`) and injects cached GPCR modulation if active.
-        - Every `update_interval_ms` (default `5 ms`): evaluates burst-frequency Hill (`n = 2`)
-          DCV exocytosis, decays all 32 peptide pools with peptidase half-lives (`2..60 s`),
-          and updates the low-rank `(M_tgt, 32)` GPCR target conductances.
-        """
-        eng = self.engine if engine is None else engine
-
-        # 1. Presynaptic per-peptide DCV Ca2+ firing-rate integration on compact [spiking | graded] sources
+        # 1. Presynaptic DCV Ca2+ integration on compact [spiking | graded] sources
         self.ca_src_hz.mul_(self._q_ca_src)
         n_sp = self._n_src_spike
         if n_sp > 0:
@@ -1461,63 +1586,231 @@ class NeuropeptideGPCRMatrix:
                 self._alpha_ca_src_graded,
             )
 
-        # Hoopfer et al. (eLife 2015) & Hindmarsh Sten (2021) threshold bifurcation:
-        #   - Low/moderate pC1 rate + male 7-T + Tk -> persistent 120 s p1_aggression_state (suppresses courtship song!)
-        #   - High pC1 rate + female 7,11-HD + mating_drive -> persistent 45 s p1_courtship_state (gates LC10 pursuit!)
+        # 2. Live ORN_DA1 (Or67d) cVA sensory integration + opponent pC1a/mAL gating
+        if self._orn_da1_idx_t.numel() > 0:
+            da1_rate = eng.last_spikes.index_select(0, self._orn_da1_idx_t).mean() * (1000.0 / dt_ms)
+            da1_norm = ((da1_rate - 22.0) / 45.0).clamp(0.0, 1.5)
+            self.cva_ema.mul_(self._q_pc1_rate).add_(da1_norm, alpha=1.0 - self._q_pc1_rate)
+        s_cva = torch.maximum(self.cva_ema, cva_in).clamp(0.0, 1.5)
+
+        r_tk = self.r_occ[PEPTIDE_NAME_TO_ID["Tk"] : PEPTIDE_NAME_TO_ID["Tk"] + 1]
+        r_dsk = self.r_occ[PEPTIDE_NAME_TO_ID["DSK"] : PEPTIDE_NAME_TO_ID["DSK"] + 1]
+        r_ntl = self.r_occ[PEPTIDE_NAME_TO_ID["NTL"] : PEPTIDE_NAME_TO_ID["NTL"] + 1]
+
+        s_711_cap = s_711.clamp(max=1.0)
+        one_m_ref90 = 1.0 - 0.90 * m_ref
+        e_fem = (s_711 / (1.0 + 1.8 * s_cva + 3.5 * s_7t)) * (0.35 + 0.65 * m_drv) * one_m_ref90
+        i_mal = (0.90 * s_7t + 0.55 * s_cva + 0.45 * s_7t * s_cva - 0.35 * s_711).clamp(0.0, 1.5)
+        e_agg_chem = (0.55 * s_7t + 0.25 * s_cva + 0.85 * s_7t * s_cva) * (1.0 - 0.80 * s_711_cap)
+
+        # 3. Persistent bifurcation: p1_courtship_state (45 s) vs p1_aggression_state (120 s)
         self.p1_courtship_state.mul_(self._q_p1_arousal)
         self.p1_aggression_state.mul_(self._q_p1_agg)
-        dt_s = self.dt_ms * 1e-3
-        tk_occ_v = float(self.r_occ[PEPTIDE_NAME_TO_ID["Tk"]].item())
-        dsk_occ_v = float(self.r_occ[PEPTIDE_NAME_TO_ID["DSK"]].item())
-        m_pher = max(0.0, min(1.5, float(male_pheromone)))
-        f_pher = max(0.0, min(1.5, float(female_pheromone)))
-        m_drv = max(0.0, min(1.0, float(mating_drive)))
-
         if self._pc1_idx_t.numel() > 0:
-            pc1_sp_v = float(eng.last_spikes.index_select(0, self._pc1_idx_t).mean().item())
+            pc1_sp_t = eng.last_spikes.index_select(0, self._pc1_idx_t).mean()
             self._pc1_rate_hz.mul_(self._q_pc1_rate).add_(
-                pc1_sp_v * (1000.0 / self.dt_ms), alpha=1.0 - self._q_pc1_rate
+                pc1_sp_t * (1000.0 / dt_ms), alpha=1.0 - self._q_pc1_rate
             )
-            r_pc1 = float(self._pc1_rate_hz.item())
         else:
-            pc1_sp_v = 0.0
-            r_pc1 = 0.0
+            pc1_sp_t = self._zero_1
+        r_pc1 = self._pc1_rate_hz
 
-        low_band = max(0.0, min(1.0, (r_pc1 - 2.0) / 10.0)) * max(0.25, 1.0 - max(0.0, r_pc1 - 28.0) / 25.0)
-        high_band = max(0.0, min(1.0, (r_pc1 - 30.0) / 18.0)) * (1.0 - 0.80 * min(1.0, m_pher * tk_occ_v))
-        crt_cur = float(self.p1_courtship_state.item())
-        agg_cur = float(self.p1_aggression_state.item())
+        low_band = ((r_pc1 - 2.0) / 10.0).clamp(0.0, 1.0) * (1.0 - (r_pc1 - 28.0).clamp_min(0.0) / 25.0).clamp_min(0.25)
+        high_band = ((r_pc1 - 30.0) / 18.0).clamp(0.0, 1.0) * (1.0 - 0.80 * (s_7t * r_tk).clamp(0.0, 1.0))
 
+        crt_cur = self.p1_courtship_state
         agg_in = (
-            0.65 * low_band * (0.40 + 0.85 * tk_occ_v + 0.90 * m_pher)
-            + 0.34 * m_pher * tk_occ_v
-        ) * (1.0 - 0.75 * min(1.0, f_pher))
-        d_agg = (1.35 * agg_in - 0.65 * crt_cur - 0.40 * dsk_occ_v) * dt_s
-        if abs(d_agg) > 0.0:
-            self.p1_aggression_state.add_(d_agg).clamp_(0.0, 1.0)
-            agg_cur = float(self.p1_aggression_state.item())
-
-        agonistic_ctx = (m_pher > 0.25) or (tk_occ_v > 0.35)
-        sp_crt_gain = (0.008 * f_pher) if agonistic_ctx else 0.045
-        d_crt = (
-            sp_crt_gain * pc1_sp_v
-            + (0.55 * high_band * (0.50 + 0.80 * m_drv + 0.90 * f_pher) - 0.55 * agg_cur - 0.40 * dsk_occ_v) * dt_s
+            0.65 * low_band * (0.40 + 0.85 * r_tk + 0.90 * s_7t + 0.55 * s_cva) * (1.0 - 0.75 * s_711_cap)
+            + 0.34 * e_agg_chem * (0.30 + r_tk)
         )
-        if abs(d_crt) > 0.0:
-            self.p1_courtship_state.add_(d_crt).clamp_(0.0, 1.0)
+        d_agg = (1.35 * agg_in - 0.65 * crt_cur - 0.55 * r_dsk - 0.60 * m_ref) * dt_s
+        self.p1_aggression_state.add_(d_agg).clamp_(0.0, 1.0)
+        agg_cur = self.p1_aggression_state
 
-        if self._lc10_idx_t.numel() > 0:
-            eng.add_external_conductance(self._lc10_idx_t, g_exc_nS=0.38 * self.p1_courtship_state)
-        if agg_cur > 1e-3:
-            if self._agg_lunge_idx_t.numel() > 0:
-                eng.add_external_conductance(self._agg_lunge_idx_t, g_exc_nS=0.35 * agg_cur)
-            if self._court_song_idx_t.numel() > 0:
-                eng.add_external_conductance(self._court_song_idx_t, g_inh_nS=0.45 * agg_cur)
+        agonistic_t = (s_7t > 0.25) | ((s_cva > 0.35) & (s_711 < 0.20)) | (r_tk > 0.35)
+        sp_crt_gain_t = (
+            torch.where(agonistic_t, 0.008 * s_711, (self._zero_1 + 0.045) / (1.0 + 3.8 * s_cva))
+            * (1.0 - m_ref)
+        )
+        d_crt = (
+            sp_crt_gain_t * pc1_sp_t
+            + (
+                0.55 * high_band * (0.50 + 0.80 * m_drv + 0.90 * e_fem + 0.35 * r_ntl) / (1.0 + 2.5 * s_cva)
+                + 0.45 * e_fem
+                - 0.45 * s_cva
+                - 0.55 * agg_cur
+                - 0.60 * r_dsk
+                - 1.20 * m_ref
+            )
+            * dt_s
+        )
+        self.p1_courtship_state.add_(d_crt).clamp_(0.0, 1.0)
+        crt_cur = self.p1_courtship_state
+
+        # 4. Adapting Mutual-Inhibition Courtship Song Alternation CPG (pIP10 pulse vs dPR1/vPR6/TN1 sine)
+        c_eff = crt_cur * (1.0 - 0.85 * agg_cur) * one_m_ref90
+        song_on = c_eff > 0.18
+        song_active = song_on.to(torch.float32)
+        u_p = self.song_cpg_state[0:1]
+        u_s = self.song_cpg_state[1:2]
+        a_p = self.song_cpg_state[2:3]
+        a_s = self.song_cpg_state[3:4]
+        ph_ms = self.song_cpg_state[4:5]
+
+        u_p_tgt = song_active * torch.sigmoid(6.0 * (1.05 * c_eff - 1.45 * u_s - 0.95 * a_p - 0.25))
+        u_s_tgt = song_active * torch.sigmoid(6.0 * (1.00 * c_eff - 1.45 * u_p - 0.95 * a_s - 0.25))
+        u_p_new = (u_p + (dt_ms / 45.0) * (u_p_tgt - u_p)).clamp(0.0, 1.0)
+        u_s_new = (u_s + (dt_ms / 55.0) * (u_s_tgt - u_s)).clamp(0.0, 1.0)
+        a_p_new = (a_p + (dt_ms / 650.0) * (u_p - a_p)).clamp(0.0, 1.0)
+        a_s_new = (a_s + (dt_ms / 750.0) * (u_s - a_s)).clamp(0.0, 1.0)
+        ph_new = torch.where(song_on, (ph_ms + dt_ms).remainder(35.0), self._zero_1)
+        self.song_cpg_state.copy_(torch.cat((u_p_new, u_s_new, a_p_new, a_s_new, ph_new), dim=0))
+
+        pulse_gate = ((u_p_new > u_s_new) & (ph_new < 12.0) & song_on).to(torch.float32)
+        sine_gate = ((u_s_new >= u_p_new) & song_on).to(torch.float32)
+
+        # 5. Tk / aIPg Agonistic Escalation: Wing-Threat -> Episodic Lunge
+        threat_t = ((agg_cur - 0.12) / 0.43).clamp(0.0, 1.0) * one_m_ref90
+        self._agg_threat_t.copy_(threat_t)
+
+        lunge_elig = (agg_cur >= 0.55) & ((s_7t > 0.20) | (r_tk > 0.35)) & (m_ref < 0.50)
+        l_acc = self.agg_lunge_state[0:1]
+        l_bst = self.agg_lunge_state[1:2]
+        in_burst = l_bst > 0.0
+        l_bst_dec = (l_bst - dt_ms).clamp_min(0.0)
+        l_acc_step = torch.where(
+            lunge_elig,
+            torch.where(in_burst, l_acc, l_acc * self._q_lunge_decay_active + (0.95 + 1.10 * (agg_cur - 0.55).clamp_min(0.0)) * dt_s),
+            l_acc * self._q_lunge_decay_idle,
+        )
+        fire_lunge = lunge_elig & (~in_burst) & (l_acc_step >= 0.65)
+        l_bst_new = torch.where(lunge_elig, torch.where(fire_lunge, self._zero_1 + 80.0, l_bst_dec), self._zero_1)
+        l_acc_new = torch.where(fire_lunge, self._zero_1, l_acc_step)
+        self.agg_lunge_state.copy_(torch.cat((l_acc_new, l_bst_new), dim=0))
+        lunge_drive_t = ((l_bst_new > 0.0).to(torch.float32) * lunge_elig.to(torch.float32) * (0.55 + 0.45 * agg_cur)).clamp(0.0, 1.0)
+        self._agg_lunge_t.copy_(lunge_drive_t)
+
+        # 6. Batched social conductance injection (2 ops replacing 10 separate engine calls!)
+        if self._soc_exc_idx.numel() > 0:
+            g_exc_9 = torch.cat((
+                1.80 * e_fem,
+                1.15 * e_agg_chem,
+                1.65 * u_p_new * pulse_gate,
+                1.40 * u_s_new * sine_gate,
+                0.38 * crt_cur * one_m_ref90,
+                0.45 * threat_t + 0.90 * lunge_drive_t,
+                0.40 * threat_t,
+                1.10 * lunge_drive_t,
+                0.35 * agg_cur * one_m_ref90,
+            ), dim=0) * write_scale
+            eng._ext_ge.squeeze(1).index_add_(0, self._soc_exc_idx, g_exc_9.index_select(0, self._soc_exc_slot))
+        if self._soc_inh_idx.numel() > 0:
+            g_inh_2 = torch.cat((1.65 * i_mal, 0.55 * agg_cur), dim=0) * write_scale
+            eng._ext_gi.squeeze(1).index_add_(0, self._soc_inh_idx, g_inh_2.index_select(0, self._soc_inh_slot))
+
+    def _capture_social_cuda_graph(self, eng: MaleCNSEngine) -> bool:
+        """Capture Win32-safe CUDA Graph for DCV Ca2+ + unified social ODE (zero side effects)."""
+        if self._soc_cg_disabled or self.device.type != "cuda":
+            return False
+        snaps = (
+            self.ca_src_hz.clone(),
+            self.cva_ema.clone(),
+            self._pc1_rate_hz.clone(),
+            self.p1_courtship_state.clone(),
+            self.p1_aggression_state.clone(),
+            self.song_cpg_state.clone(),
+            self.agg_lunge_state.clone(),
+            self._agg_threat_t.clone(),
+            self._agg_lunge_t.clone(),
+        )
+        try:
+            self._soc_in_gpu[5] = 0.0  # Zero write_scale during warmup/capture
+            stream = torch.cuda.Stream(device=self.device)
+            stream.wait_stream(torch.cuda.current_stream(self.device))
+            with torch.cuda.stream(stream):
+                for _ in range(2):
+                    self._run_social_step_gpu(eng)
+            torch.cuda.current_stream(self.device).wait_stream(stream)
+
+            g_soc = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g_soc):
+                self._run_social_step_gpu(eng)
+
+            self._soc_cg = g_soc
+            self._soc_cg_eng = eng
+            ok = True
+        except RuntimeError:
+            self._soc_cg_disabled = True
+            self._soc_cg = None
+            self._soc_cg_eng = None
+            ok = False
+        finally:
+            s_ca, s_cva, s_r, s_c, s_a, s_sg, s_lg, s_th, s_lu = snaps
+            self.ca_src_hz.copy_(s_ca)
+            self.cva_ema.copy_(s_cva)
+            self._pc1_rate_hz.copy_(s_r)
+            self.p1_courtship_state.copy_(s_c)
+            self.p1_aggression_state.copy_(s_a)
+            self.song_cpg_state.copy_(s_sg)
+            self.agg_lunge_state.copy_(s_lg)
+            self._agg_threat_t.copy_(s_th)
+            self._agg_lunge_t.copy_(s_lu)
+        return ok
+
+    @torch.no_grad()
+    def step_1ms(
+        self,
+        engine: MaleCNSEngine | None = None,
+        *,
+        male_pheromone: float = 0.0,
+        female_pheromone: float = 0.0,
+        cva_pheromone: float = 0.0,
+        mating_drive: float = 0.5,
+        mating_refractory: float = 0.0,
+        return_metrics: bool = True,
+    ) -> dict[str, float]:
+        """Advance DCV `[Ca2+]_i` tracking, 32-peptide GPCR pools & unified male social state by 1 ms.
+
+        - Zero GPU->CPU `.item()` pipeline stalls inside the `1 ms` loop (A8).
+        - Uses Win32-safe `CUDAGraph` replay on CUDA for sub-millisecond social & DCV integration.
+        """
+        eng = self.engine if engine is None else engine
+        dt_ms = self.dt_ms
+
+        m_ref = max(0.0, min(1.0, float(mating_refractory)))
+        self._last_mating_refractory = m_ref
+
+        sc = self._soc_in_cpu
+        sc[0] = max(0.0, min(1.5, float(male_pheromone)))
+        sc[1] = max(0.0, min(1.5, float(female_pheromone)))
+        sc[2] = max(0.0, min(1.5, float(cva_pheromone)))
+        sc[3] = max(0.0, min(1.0, float(mating_drive)))
+        sc[4] = m_ref
+        sc[5] = 1.0
+        self._soc_in_gpu.copy_(sc, non_blocking=True)
+
+        use_cg = False
+        if (not self._soc_cg_disabled) and self.device.type == "cuda" and hasattr(eng, "_ext_ge"):
+            if self._soc_cg is None or self._soc_cg_eng is not eng:
+                use_cg = self._capture_social_cuda_graph(eng)
+                if use_cg:
+                    self._soc_in_gpu.copy_(sc, non_blocking=True)
+            else:
+                use_cg = True
+
+        if use_cg:
+            self._soc_cg.replay()
+            if self._soc_exc_idx.numel() > 0 or self._soc_inh_idx.numel() > 0:
+                eng._has_ext_input = True
+        else:
+            self._run_social_step_gpu(eng)
+            if self._soc_exc_idx.numel() > 0 or self._soc_inh_idx.numel() > 0:
+                eng._has_ext_input = True
 
         self._step_counter += 1
-        self._sim_time_ms += self.dt_ms
+        self._sim_time_ms += dt_ms
 
-        # 2. Periodic O(32 + M_tgt) per-peptide DCV cooperativity release, peptidase decay & GPCR projection
+        # 3. Periodic O(32 + M_tgt) per-peptide DCV cooperativity release, peptidase decay & GPCR projection
         if (self._step_counter % self.update_interval_ms) == 0:
             ca_e = self.ca_src_hz.index_select(0, self._edge_src_u)
             excess_e = (ca_e - self._edge_ca_thresh).clamp_min_(0.0)
@@ -1535,7 +1828,7 @@ class NeuropeptideGPCRMatrix:
             if return_metrics:
                 self._refresh_summary_cache()
 
-        # 3. Contiguous SIMD application of net G_s/G_q (`g_exc_nS`) & G_i/G_o (`g_inh_nS` + GIRK)
+        # 4. Contiguous SIMD application of net G_s/G_q (`g_exc_nS`) & G_i/G_o (`g_inh_nS` + GIRK)
         if self._has_active_exc:
             eng._ext_ge.add_(self._full_dg_exc_col)
             eng._has_ext_input = True
@@ -1554,10 +1847,10 @@ class NeuropeptideGPCRMatrix:
         return out
 
     # -----------------------------------------------------------------------
-    # Zero-Drift Pickle-Free Serialization
+    # Zero-Drift Pickle-Free Serialization (A8 Fix + Backward-Compatible v1.2 Load)
     # -----------------------------------------------------------------------
     def state_dict(self) -> dict[str, Any]:
-        """Serialize complete 32-neuropeptide & DCV Ca2+ state as a pickle-free tensor dict."""
+        """Serialize complete 32-neuropeptide, GPCR projection, DCV Ca2+ & social state (`0.0` drift)."""
         return {
             "num_neurons": int(self.num_neurons),
             "num_peptides": int(NUM_NEUROPEPTIDES),
@@ -1573,11 +1866,38 @@ class NeuropeptideGPCRMatrix:
             "p1_aggression_state": self.p1_aggression_state.detach().cpu().clone(),
             "pc1_rate_hz": self._pc1_rate_hz.detach().cpu().clone(),
             "cached_i_girk_tgt": self._cached_i_girk_tgt.detach().cpu().clone(),
+            "cached_dg_exc": self._cached_dg_exc.detach().cpu().clone(),
+            "cached_dg_inh": self._cached_dg_inh.detach().cpu().clone(),
+            "cached_g_girk": self._cached_g_girk.detach().cpu().clone(),
+            "full_dg_exc_col": self._full_dg_exc_col.detach().cpu().clone(),
+            "full_dg_inh_col": self._full_dg_inh_col.detach().cpu().clone(),
+            "full_i_girk_s_col": self._full_i_girk_s_col.detach().cpu().clone(),
+            "full_i_girk_d_col": self._full_i_girk_d_col.detach().cpu().clone(),
+            "active_flags": torch.tensor(
+                [
+                    int(self._has_active_exc),
+                    int(self._has_active_inh),
+                    int(self._has_active_girk_s),
+                    int(self._has_active_girk_d),
+                ],
+                dtype=torch.int8,
+            ),
+            "song_cpg_state": self.song_cpg_state.detach().cpu().clone(),
+            "agg_lunge_state": self.agg_lunge_state.detach().cpu().clone(),
+            "cva_ema": self.cva_ema.detach().cpu().clone(),
+            "social_aux": torch.tensor(
+                [
+                    float(self._agg_threat_t.item()),
+                    float(self._agg_lunge_t.item()),
+                    float(self._last_mating_refractory),
+                ],
+                dtype=torch.float32,
+            ),
         }
 
     @torch.no_grad()
     def load_state_dict(self, state: dict[str, Any]) -> None:
-        """Restore complete 32-neuropeptide & DCV Ca2+ state with exact `0.0` reload drift."""
+        """Restore complete 32-neuropeptide, GPCR projection & social state with exact `0.0` drift."""
         if int(state["num_neurons"]) != self.num_neurons:
             raise ValueError(
                 f"NeuropeptideGPCRMatrix neuron count mismatch: "
@@ -1589,6 +1909,14 @@ class NeuropeptideGPCRMatrix:
                 f"state has {state['num_peptides']}, expected {NUM_NEUROPEPTIDES}"
             )
         dev = self.device
+        if "update_interval_ms" in state:
+            new_upd = max(1, int(state["update_interval_ms"]))
+            if new_upd != self.update_interval_ms:
+                self.update_interval_ms = new_upd
+                dt_upd_s = (self.dt_ms * float(self.update_interval_ms)) / 1000.0
+                self._q_pep_upd = torch.exp(-dt_upd_s / torch.clamp(self._tau_decay_s, min=0.1))
+                self._rel_step = self._k_rel_s * dt_upd_s
+
         self.c_pep.copy_(state["c_pep"].to(device=dev, dtype=torch.float32))
         self.r_occ.copy_(state["r_occ"].to(device=dev, dtype=torch.float32))
         self.ca_src_hz.copy_(state["ca_src_hz"].to(device=dev, dtype=torch.float32))
@@ -1605,14 +1933,70 @@ class NeuropeptideGPCRMatrix:
             self._pc1_rate_hz.copy_(state["pc1_rate_hz"].to(device=dev, dtype=torch.float32))
         else:
             self._pc1_rate_hz.zero_()
+        if "song_cpg_state" in state:
+            self.song_cpg_state.copy_(state["song_cpg_state"].to(device=dev, dtype=torch.float32))
+        else:
+            self.song_cpg_state.zero_()
+        if "agg_lunge_state" in state:
+            self.agg_lunge_state.copy_(state["agg_lunge_state"].to(device=dev, dtype=torch.float32))
+        else:
+            self.agg_lunge_state.zero_()
+        if "cva_ema" in state:
+            self.cva_ema.copy_(state["cva_ema"].to(device=dev, dtype=torch.float32))
+        else:
+            self.cva_ema.zero_()
+        if "social_aux" in state:
+            aux = state["social_aux"].detach().cpu().to(dtype=torch.float32).tolist()
+            self._agg_threat_t.fill_(float(aux[0]) if len(aux) >= 1 else 0.0)
+            self._agg_lunge_t.fill_(float(aux[1]) if len(aux) >= 2 else 0.0)
+            self._last_mating_refractory = float(aux[2]) if len(aux) >= 3 else 0.0
+        else:
+            self._agg_threat_t.zero_()
+            self._agg_lunge_t.zero_()
+            self._last_mating_refractory = 0.0
+
         self._step_counter = int(state["step_counter"])
         self._sim_time_ms = float(state["sim_time_ms"])
-        saved_girk = (
-            state["cached_i_girk_tgt"].to(device=dev, dtype=torch.float32)
-            if "cached_i_girk_tgt" in state
-            else None
-        )
-        self._recompute_gpcr_projection(saved_i_girk_tgt=saved_girk)
+
+        if "full_dg_exc_col" in state and "full_dg_inh_col" in state:
+            # Exact v1.3 zero-drift restore: do NOT call _recompute_gpcr_projection() early!
+            self._full_dg_exc_col.copy_(state["full_dg_exc_col"].to(device=dev, dtype=torch.float32))
+            self._full_dg_inh_col.copy_(state["full_dg_inh_col"].to(device=dev, dtype=torch.float32))
+            if "full_i_girk_s_col" in state:
+                self._full_i_girk_s_col.copy_(state["full_i_girk_s_col"].to(device=dev, dtype=torch.float32))
+            else:
+                self._full_i_girk_s_col.zero_()
+            if "full_i_girk_d_col" in state:
+                self._full_i_girk_d_col.copy_(state["full_i_girk_d_col"].to(device=dev, dtype=torch.float32))
+            else:
+                self._full_i_girk_d_col.zero_()
+            if "cached_dg_exc" in state:
+                self._cached_dg_exc.copy_(state["cached_dg_exc"].to(device=dev, dtype=torch.float32))
+            if "cached_dg_inh" in state:
+                self._cached_dg_inh.copy_(state["cached_dg_inh"].to(device=dev, dtype=torch.float32))
+            if "cached_g_girk" in state:
+                self._cached_g_girk.copy_(state["cached_g_girk"].to(device=dev, dtype=torch.float32))
+            if "cached_i_girk_tgt" in state:
+                self._cached_i_girk_tgt.copy_(state["cached_i_girk_tgt"].to(device=dev, dtype=torch.float32))
+            if "active_flags" in state:
+                fl = state["active_flags"].detach().cpu().tolist()
+                self._has_active_exc = bool(fl[0])
+                self._has_active_inh = bool(fl[1])
+                self._has_active_girk_s = bool(fl[2])
+                self._has_active_girk_d = bool(fl[3])
+            else:
+                self._has_active_exc = bool(float(self._full_dg_exc_col.abs().max().item()) > 0.0)
+                self._has_active_inh = bool(float(self._full_dg_inh_col.abs().max().item()) > 0.0)
+                self._has_active_girk_s = bool(float(self._full_i_girk_s_col.abs().max().item()) > 0.0)
+                self._has_active_girk_d = bool(float(self._full_i_girk_d_col.abs().max().item()) > 0.0)
+        else:
+            # Legacy v1.2 checkpoint fallback (no cached projection columns)
+            saved_girk = (
+                state["cached_i_girk_tgt"].to(device=dev, dtype=torch.float32)
+                if "cached_i_girk_tgt" in state
+                else None
+            )
+            self._recompute_gpcr_projection(saved_i_girk_tgt=saved_girk)
         self._refresh_summary_cache()
 
 

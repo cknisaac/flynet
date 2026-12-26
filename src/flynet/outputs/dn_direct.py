@@ -39,6 +39,21 @@ def _as_numpy_1d(arr: Any) -> np.ndarray:
     return np.asarray(arr).ravel()
 
 
+def _build_readout_tensor(indices: np.ndarray, device: Any | None = None) -> Any | None:
+    """Construct optional compact PyTorch index tensor for low-PCIe GPU spike readout."""
+    if indices.size == 0:
+        return None
+    try:
+        import torch
+
+        t = torch.as_tensor(indices, dtype=torch.long)
+        if device is not None:
+            t = t.to(device=device)
+        return t
+    except Exception:
+        return None
+
+
 def _resolve_query_indices(
     engine: Any | None,
     query: int | str | Sequence[int | str],
@@ -126,6 +141,9 @@ class DirectDNNeuralInterfacePort:
             )
         }
         self._custom_channels: dict[str, _CustomChannel] = {}
+        self._readout_union_idx = np.empty(0, dtype=np.int64)
+        self._readout_idx_gpu: Any | None = None
+        self._compact_spikes_buf = np.empty(0, dtype=np.float64)
         self.t_ms = 0
         self._last_output = MotorOutput()
 
@@ -133,15 +151,64 @@ class DirectDNNeuralInterfacePort:
             self.bind_engine(engine)
         self.reset()
 
+    def _rebuild_readout_union(self) -> None:
+        parts: list[np.ndarray] = [arr for arr in self._dn_indices.values() if arr.size > 0]
+        parts.extend(ch.indices for ch in self._custom_channels.values() if ch.indices.size > 0)
+        if parts:
+            union_idx = np.unique(np.concatenate(parts)).astype(np.int64, copy=False)
+            self._readout_union_idx = union_idx
+            self._compact_spikes_buf = np.zeros(int(union_idx[-1]) + 1, dtype=np.float64)
+        else:
+            self._readout_union_idx = np.empty(0, dtype=np.int64)
+            self._compact_spikes_buf = np.empty(0, dtype=np.float64)
+        dev = getattr(self._engine, "device", None) if self._engine is not None else None
+        self._readout_idx_gpu = _build_readout_tensor(self._readout_union_idx, device=dev)
+
+    def _spikes_to_numpy_1d(self, spikes: Any) -> np.ndarray:
+        if spikes is None:
+            return np.empty(0, dtype=np.float64)
+        if hasattr(spikes, "detach"):
+            if getattr(spikes, "device", None) is not None and spikes.device.type != "cpu":
+                n = int(spikes.numel())
+                if n == 0 or self._readout_union_idx.size == 0:
+                    return np.empty(0, dtype=np.float64)
+                idx_t = self._readout_idx_gpu
+                if idx_t is None or idx_t.device != spikes.device:
+                    idx_t = _build_readout_tensor(self._readout_union_idx, device=spikes.device)
+                    self._readout_idx_gpu = idx_t
+                if idx_t is None:
+                    return _as_numpy_1d(spikes).astype(np.float64, copy=False)
+                valid_u = self._readout_union_idx
+                if int(valid_u[-1]) >= n:
+                    mask = valid_u < n
+                    valid_u = valid_u[mask]
+                    if valid_u.size == 0:
+                        return np.empty(0, dtype=np.float64)
+                    idx_sel = _build_readout_tensor(valid_u, device=spikes.device)
+                else:
+                    idx_sel = idx_t
+                vals = spikes.reshape(-1).index_select(0, idx_sel).detach().cpu().numpy()
+                self._compact_spikes_buf[valid_u] = vals
+                return self._compact_spikes_buf[: min(n, self._compact_spikes_buf.size)]
+            return spikes.detach().numpy().ravel().astype(np.float64, copy=False)
+        return np.asarray(spikes, dtype=np.float64).ravel()
+
     def bind_engine(self, engine: Any) -> None:
         """Bind a duck-typed FlyNet engine and resolve MaleCNS DN ensembles."""
         self._engine = engine
 
+        dnb01_idx = _resolve_query_indices(engine, ("DNb01",))
+        dn_fwd_raw = _union_indices(
+            _resolve_query_indices(engine, ("DN_forward",)),
+            _resolve_query_indices(engine, ("DNg97", "DNg14", "DNb02", "BDN2", "DNg100", "DNb08")),
+        )
+        # Ensure posterior-grooming DNb01 is never pooled into DN_forward
+        dn_fwd = np.setdiff1d(dn_fwd_raw, dnb01_idx, assume_unique=True) if dnb01_idx.size > 0 else dn_fwd_raw
+        dn_groom_ant = _resolve_query_indices(engine, ("aDN1", "aDN2", "DNg11", "DNg12"))
+        dn_groom_post = _resolve_query_indices(engine, ("DNp13", "DNb01", "DNg27"))
+
         self._dn_indices = {
-            "DN_forward": _union_indices(
-                _resolve_query_indices(engine, ("DN_forward",)),
-                _resolve_query_indices(engine, ("DNg97", "DNg14", "DNb02", "BDN2")),
-            ),
+            "DN_forward": dn_fwd,
             "DN_backward": _resolve_query_indices(engine, ("DN_backward", "MDN")),
             "DN_turn_L": _union_indices(
                 _resolve_query_indices(engine, ("DN_turn_L",)),
@@ -162,9 +229,13 @@ class DirectDNNeuralInterfacePort:
             "DN_antigoal": _resolve_query_indices(engine, ("DN_antigoal", "DNa03", "PFL2")),
             "DN_escape": _resolve_query_indices(engine, ("DN_escape", "DNp01_GF", "DNp01", "TTMn")),
             "DN_halt": _resolve_query_indices(engine, ("DN_halt", "DNp09")),
-            "DN_groom": _resolve_query_indices(engine, ("DN_groom", "aDN1", "aDN2", "DNg11", "DNg12")),
-            "DN_groom_ant": _resolve_query_indices(engine, ("aDN1", "aDN2", "DNg11", "DNg12")),
-            "DN_groom_post": _resolve_query_indices(engine, ("DNp13", "DNb01", "DNg27")),
+            "DN_groom": _union_indices(
+                _resolve_query_indices(engine, ("DN_groom",)),
+                dn_groom_ant,
+                dn_groom_post,
+            ),
+            "DN_groom_ant": dn_groom_ant,
+            "DN_groom_post": dn_groom_post,
             "DN_flight": _resolve_query_indices(engine, ("DNg02",)),
             "DN_wing_L": _union_indices(
                 _resolve_query_indices(engine, ("DN_wing_L",)),
@@ -181,6 +252,7 @@ class DirectDNNeuralInterfacePort:
         # Re-resolve any previously registered custom channels
         for ch in self._custom_channels.values():
             ch.indices = _resolve_query_indices(engine, ch.query, side=ch.side)
+        self._rebuild_readout_union()
 
     def register_channel(
         self,
@@ -216,12 +288,14 @@ class DirectDNNeuralInterfacePort:
             indices=idx,
             rate_hz=0.0,
         )
+        self._rebuild_readout_union()
         return idx.copy()
 
     register_custom_channel = register_channel
 
     def unregister_channel(self, name: str) -> None:
         self._custom_channels.pop(name, None)
+        self._rebuild_readout_union()
 
     def list_channels(self) -> list[str]:
         return list(self._custom_channels.keys())
@@ -316,7 +390,7 @@ class DirectDNNeuralInterfacePort:
     ) -> MotorOutput:
         """Filter 1 ms CNS spike vector through causal DN & custom synapses -> `MotorOutput`."""
         del engine, octopamine, mn_spikes, inject_proprioception  # unused in direct DN mode
-        spikes_1d = _as_numpy_1d(spikes).astype(np.float64, copy=False)
+        spikes_1d = self._spikes_to_numpy_1d(spikes)
         n = spikes_1d.size
         inv_dt_s = 1000.0 / self.dt_ms
         alpha = self._alpha_default
@@ -365,3 +439,52 @@ class DirectDNNeuralInterfacePort:
 
     def read_output(self) -> MotorOutput:
         return self._last_output
+
+    def state_dict_numpy(self) -> dict[str, np.ndarray]:
+        """Serialize all stateful DN and custom filter variables into pickle-free NumPy arrays."""
+        dn_keys = sorted(self._dn_rates_hz.keys())
+        dn_rates = np.array([float(self._dn_rates_hz[k]) for k in dn_keys], dtype=np.float64)
+        custom_keys = sorted(self._custom_channels.keys())
+        custom_rates = np.array([float(self._custom_channels[k].rate_hz) for k in custom_keys], dtype=np.float64)
+        return {
+            "kind": np.array("dn_direct"),
+            "t_ms": np.array(int(self.t_ms), dtype=np.int64),
+            "tau_ms": np.array(float(self.tau_ms), dtype=np.float64),
+            "dt_ms": np.array(float(self.dt_ms), dtype=np.float64),
+            "rate_scale_hz": np.array(float(self.rate_scale_hz), dtype=np.float64),
+            "dn_keys": np.array(dn_keys, dtype="U64"),
+            "dn_rates": dn_rates,
+            "custom_keys": np.array(custom_keys, dtype="U64"),
+            "custom_rates": custom_rates,
+        }
+
+    def load_state_dict_numpy(self, d: dict[str, np.ndarray]) -> None:
+        """Restore exact pickle-free state saved by `state_dict_numpy()` with zero drift."""
+        if not d:
+            return
+        if "t_ms" in d:
+            self.t_ms = int(np.asarray(d["t_ms"]).item())
+        if "tau_ms" in d:
+            self.tau_ms = max(0.5, float(np.asarray(d["tau_ms"]).item()))
+        if "dt_ms" in d:
+            self.dt_ms = float(np.asarray(d["dt_ms"]).item())
+        if "rate_scale_hz" in d:
+            self.rate_scale_hz = max(1.0, float(np.asarray(d["rate_scale_hz"]).item()))
+        self._alpha_default = 1.0 - math.exp(-self.dt_ms / self.tau_ms)
+        if "dn_keys" in d and "dn_rates" in d:
+            keys = [str(k) for k in np.asarray(d["dn_keys"]).ravel()]
+            vals = np.asarray(d["dn_rates"], dtype=np.float64).ravel()
+            for k, v in zip(keys, vals):
+                if k in self._dn_rates_hz:
+                    self._dn_rates_hz[k] = float(v)
+        if "custom_keys" in d and "custom_rates" in d:
+            ckeys = [str(k) for k in np.asarray(d["custom_keys"]).ravel()]
+            cvals = np.asarray(d["custom_rates"], dtype=np.float64).ravel()
+            for k, v in zip(ckeys, cvals):
+                if k in self._custom_channels:
+                    self._custom_channels[k].rate_hz = float(v)
+        self._last_output = self._build_motor_output()
+
+
+# Public alias matching naming across tests/docs
+DNDirectBodyPort = DirectDNNeuralInterfacePort

@@ -28,7 +28,17 @@ _apply_win32_torchscript_nvfuser_guard()
 
 from .api import PRESET_CATALOG, FlyNet, list_presets
 from .gym_wrapper import FlyGymAdapter
-from .inputs import BIOLOGICAL_ODOR_PROFILES, CANONICAL_51_GLOMERULI, OPSIN_LIBRARY, VirtualOptogeneticsRig
+from .inputs import (
+    BIOLOGICAL_ODOR_PROFILES,
+    CANONICAL_51_GLOMERULI,
+    DRUG_LIBRARY,
+    DRUG_NAMES,
+    OPSIN_LIBRARY,
+    OptogeneticsPort,
+    PharmacologyConfig,
+    PharmacologyManager,
+    VirtualOptogeneticsRig,
+)
 from .types import (
     BodyMode,
     FlyConfig,
@@ -40,13 +50,15 @@ from .types import (
     VisionArenaMode,
 )
 
-__version__ = "1.2.0"
+__version__ = "1.3.0"
 
 __all__ = [
     "__version__",
     "BIOLOGICAL_ODOR_PROFILES",
     "BodyMode",
     "CANONICAL_51_GLOMERULI",
+    "DRUG_LIBRARY",
+    "DRUG_NAMES",
     "FlyConfig",
     "FlyGymAdapter",
     "FlyNet",
@@ -54,7 +66,10 @@ __all__ = [
     "MotorOutput",
     "NeuralTelemetry",
     "OPSIN_LIBRARY",
+    "OptogeneticsPort",
     "PRESET_CATALOG",
+    "PharmacologyConfig",
+    "PharmacologyManager",
     "PresetName",
     "SensoryInput",
     "VirtualOptogeneticsRig",
