@@ -5,13 +5,14 @@ Descending Neuron (DN) and head-motor ensembles with causal exponential synaptic
 filters (`tau = 15 ms` default) -> normalized `MotorOutput`.
 
 Built-in decoded populations:
-  - `DN_forward` (+ bilateral forward-walking DNs `DNg02`, `DNg97`, `DNg14`, `DNb02`)
+  - `DN_forward` (+ bilateral forward-walking DNs `DNg97`, `DNg14`, `DNb02`, `BDN2`)
   - `DN_backward` (`MDN`)
   - `DN_turn_L` vs `DN_turn_R` (including `DNa02`, `DNa01`, `DNg13` split by hemisphere)
   - `DN_escape` (`DNp01` Giant Fiber / `TTMn`)
   - `DN_halt` (`DNp09`)
   - `DN_groom` (`aDN1`, `aDN2`, `DNg11`)
-  - `DN_wing_L` / `DN_wing_R` (`pIP10`, `dPR1`)
+  - `DN_flight` (`DNg02` bilateral wing-stroke flight throttle; Namiki et al. 2022)
+  - `DN_wing_L` / `DN_wing_R` (`pIP10`, `dPR1`, `DNg02`)
   - `MN_PER` (`MN9` proboscis extension motor neurons)
 
 Also exposes `register_channel(name, query, tau_ms=15.0, gain=1.0, threshold=None)`
@@ -119,7 +120,7 @@ class DirectDNNeuralInterfacePort:
         self._dn_indices = {
             "DN_forward": _union_indices(
                 _resolve_query_indices(engine, ("DN_forward",)),
-                _resolve_query_indices(engine, ("DNg02", "DNg97", "DNg14", "DNb02")),
+                _resolve_query_indices(engine, ("DNg97", "DNg14", "DNb02", "BDN2")),
             ),
             "DN_backward": _resolve_query_indices(engine, ("DN_backward", "MDN")),
             "DN_turn_L": _union_indices(
@@ -141,13 +142,14 @@ class DirectDNNeuralInterfacePort:
             "DN_escape": _resolve_query_indices(engine, ("DN_escape", "DNp01_GF", "DNp01", "TTMn")),
             "DN_halt": _resolve_query_indices(engine, ("DN_halt", "DNp09")),
             "DN_groom": _resolve_query_indices(engine, ("DN_groom", "aDN1", "aDN2", "DNg11")),
+            "DN_flight": _resolve_query_indices(engine, ("DNg02",)),
             "DN_wing_L": _union_indices(
                 _resolve_query_indices(engine, ("DN_wing_L",)),
-                _resolve_query_indices(engine, ("pIP10", "dPR1"), side="L"),
+                _resolve_query_indices(engine, ("pIP10", "dPR1", "DNg02"), side="L"),
             ),
             "DN_wing_R": _union_indices(
                 _resolve_query_indices(engine, ("DN_wing_R",)),
-                _resolve_query_indices(engine, ("pIP10", "dPR1"), side="R"),
+                _resolve_query_indices(engine, ("pIP10", "dPR1", "DNg02"), side="R"),
             ),
             "MN_PER": _resolve_query_indices(engine, ("MN_PER", "MN9")),
         }
@@ -234,8 +236,9 @@ class DirectDNNeuralInterfacePort:
         escape = self._norm_rate(r.get("DN_escape", 0.0), scale_hz=45.0)
         halt = self._norm_rate(r.get("DN_halt", 0.0))
         groom = self._norm_rate(r.get("DN_groom", 0.0))
-        wing_l = self._norm_rate(r.get("DN_wing_L", 0.0))
-        wing_r = self._norm_rate(r.get("DN_wing_R", 0.0))
+        flight = self._norm_rate(r.get("DN_flight", 0.0))
+        wing_l = max(self._norm_rate(r.get("DN_wing_L", 0.0)), flight)
+        wing_r = max(self._norm_rate(r.get("DN_wing_R", 0.0)), flight)
         per = self._norm_rate(r.get("MN_PER", 0.0))
 
         # Symmetric bilateral DNa01/DNa02 co-activation also contributes softly to forward drive
