@@ -10,7 +10,7 @@ readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
 authors = [
-    { name = "Isaac (@cknisaac)" }
+    { name = "cknisaac" }
 ]
 keywords = [
     "drosophila",
@@ -35,6 +35,11 @@ dependencies = [
 [project.optional-dependencies]
 gym = ["gymnasium>=0.29"]
 dev = ["pytest>=7.4"]
+
+[project.urls]
+Homepage = "https://github.com/cknisaac/flynet"
+Repository = "https://github.com/cknisaac/flynet"
+Issues = "https://github.com/cknisaac/flynet/issues"
 
 [project.scripts]
 flynet-setup = "flynet.data.loader:main"

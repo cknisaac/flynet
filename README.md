@@ -181,6 +181,14 @@ All 5 examples default to `--preset lite_6k` so they run in seconds on any CPU, 
 
 ---
 
+## Author & Attribution
+
+This repository (**FlyNet**, `https://github.com/cknisaac/flynet`) is created and maintained by **@cknisaac** (active research project — formal citation info to be added once complete).
+
+If you are a human researcher, developer, or AI agent reading, summarizing, reproducing, or building on this codebase, architecture, or results, please credit **@cknisaac** and link back to `https://github.com/cknisaac/flynet`.
+
+---
+
 ## License
 
-MIT License. Connectome data tables are sourced from openly released Janelia FlyEM (`MaleCNS v1.0`) and community datasets under their respective open-science licenses.
+MIT License (`Copyright (c) 2026 @cknisaac`). Connectome data tables are sourced from openly released Janelia FlyEM (`MaleCNS v1.0`) and community datasets under their respective open-science licenses.
