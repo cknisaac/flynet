@@ -782,6 +782,13 @@ class GliaMetabolismSleepEngine:
         return self.max_k_ext_mM > 26.0
 
     @property
+    def replay_ripple_wave(self) -> float:
+        """Stage-3 `8 Hz` active-sleep ripple wave in `[0, 1]` driving waking-tagged `KC+DPM` ensemble reactivation."""
+        if self._last_sleep_stage != 3:
+            return 0.0
+        return float(0.5 * (1.0 + math.sin(2.0 * math.pi * 8.0 * (self._sim_time_ms * 1e-3))))
+
+    @property
     def sensory_sleep_gate(self) -> float:
         """Sensory arousal-threshold attenuation factor (`1.0` awake, `0.55` light SW, `0.32` deep PES)."""
         if self._last_sleep_stage == 2:
@@ -922,6 +929,8 @@ class GliaMetabolismSleepEngine:
         arousal_shock: float = 0.0,
         circadian_hour: float = 2.0,
         energy_reserve: float = 0.55,
+        tracheal_po2_kPa: float = 18.0,
+        vnc_muscle_power_uW: Sequence[float] | None = None,
         return_metrics: bool = True,
     ) -> dict[str, float]:
         """Advance glial `[K+]_o`, astrocyte `Spätzle/GLaz/BBB`, ATP shuttle & 3-stage sleep by 1 ms."""
@@ -945,16 +954,23 @@ class GliaMetabolismSleepEngine:
         if eff_sleeping:
             bout_ms = float(self._sleep_bout_ms.item()) + dt_ms
             self._sleep_bout_ms.fill_(bout_ms)
-            # 3-Stage Drosophila sleep architecture (Tainton-Heap 2021; van Alphen Sci. Adv. 2021):
-            #   Stage 2 (DEEP_PES): high sleep pressure (>0.32) or deep mid-bout (>600 ms) -> 0.5 Hz MN9 PES waste clearance!
-            #   Stage 3 (ACTIVE_REPLAY): periodic active replay micro-window
-            #   Stage 1 (LIGHT_SW): transitional ~1 Hz ER5 slow-wave sleep
-            if sp_cur > 0.32 or ((int(bout_ms) // 1500) % 3 == 1):
-                stage = 2
-            elif (int(bout_ms) // 1500) % 3 == 2:
-                stage = 3
+            # 3-Stage Drosophila sleep architecture (Tainton-Heap Curr. Biol. 2021; van Alphen Sci. Adv. 2021):
+            #   - Normal sleep bouts (sp_cur <= 0.75) initiate in Stage 3 (ACTIVE_REPLAY, <550 ms) with 8 Hz KC+DPM replay,
+            #     then cycle ultradianly through Stage 1 (LIGHT_SW), Stage 2 (DEEP_PES 0.5 Hz clearance), and Stage 3!
+            #   - High sleep-pressure rebound (sp_cur > 0.75) enters Stage 2 (DEEP_PES) first, alternating into Stage 3 replay!
+            if sp_cur <= 0.75:
+                cyc_ms = bout_ms % 4500.0
+                if bout_ms < 550.0 or cyc_ms >= 3200.0:
+                    stage = 3
+                elif cyc_ms >= 1400.0:
+                    stage = 2
+                else:
+                    stage = 1
             else:
-                stage = 1
+                if bout_ms < 1200.0 or ((bout_ms % 1800.0) < 1250.0):
+                    stage = 2
+                else:
+                    stage = 3
         else:
             self._sleep_bout_ms.zero_()
             stage = 0
@@ -1045,7 +1061,9 @@ class GliaMetabolismSleepEngine:
         )
         self._reg_shuttle_buf.copy_(shuttle_reg)
 
-        rec_mult = (float(p["atp_sleep_recovery_mult"]) if eff_sleeping else 1.0) * pump_intact
+        po2 = max(0.0, float(tracheal_po2_kPa))
+        o2_gate = (po2 * po2) / (po2 * po2 + 2.4 * 2.4)
+        rec_mult = (float(p["atp_sleep_recovery_mult"]) if eff_sleeping else 1.0) * pump_intact * o2_gate
         v_act, mean_atp_spend, mean_atp_def = _fused_glia_neuron_step(
             sp,
             graded,
@@ -1085,6 +1103,10 @@ class GliaMetabolismSleepEngine:
         lac_deplete = (
             float(p["lactate_deplete_rate_ms"]) * dt_ms * shuttle_reg * (r_reg + 0.05 * syn_reg)
         )
+        if vnc_muscle_power_uW is not None:
+            for reg_nm, p_uw in zip(("VNC_T1", "VNC_T2", "VNC_T3"), vnc_muscle_power_uW):
+                if float(p_uw) > 0.0:
+                    lac_deplete[REGION_NAME_TO_ID[reg_nm]] += 0.0028 * float(p_uw) * dt_s
         lac_refill = (
             float(p["lactate_refill_rate_ms"])
             * lac_refill_mult

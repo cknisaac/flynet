@@ -197,6 +197,14 @@ _STATE_SCALAR_KEYS: Final[tuple[str, ...]] = (
     "_hindgut_fill",
     "_mating_drive",
     "_swallowing_gate",
+    "_mating_refractory",
+    "_ccha2_hormone",
+    "_asta_gut_hormone",
+    "_incretin_npf",
+    "_heart_direction",
+    "_heart_bout_s",
+    "_cephalic_pressure_kPa",
+    "_abdominal_pressure_kPa",
 )
 
 
@@ -320,7 +328,11 @@ def _discover_viscera_endocrine_circadian_circuits(
         else np.zeros(0, dtype=np.int64)
     )
     hgn1_np = np.array([i for i, ct in enumerate(cts) if "HGN" in ct or ct.startswith("MNad")], dtype=np.int64)
-    pcd_np = np.array([i for i, ct in enumerate(cts) if ct.startswith(("pCd", "pC1", "DSK"))], dtype=np.int64)
+    # Disentangle excitatory pCd mating-drive integrators from inhibitory DSK satiety neurons (Zhang et al. 2016 / Thornquist 2020)!
+    pcd_np = np.array([i for i, ct in enumerate(cts) if ct.startswith("pCd")], dtype=np.int64)
+    dsk_np = np.array([i for i, ct in enumerate(cts) if ct.startswith("DSK")], dtype=np.int64)
+    pc1_np = np.array([i for i, ct in enumerate(cts) if ct.startswith("pC1")], dtype=np.int64)
+    smpa_np = engine.resolve_indices(("PAM01", "PAM05", "PAM08"))
     sez_satiety_np = _discover_ens_sez_satiety_relays(engine, ens_np)
 
     # 2. Appetitive ORNs (DM1, DM2, DM4, VM2) sensitized by sNPF (Root et al. 2011)
@@ -478,6 +490,9 @@ def _discover_viscera_endocrine_circadian_circuits(
         "spiracle_mn": np.unique(spir_np).astype(np.int64),
         "hgn1": np.unique(hgn1_np).astype(np.int64),
         "pcd": np.unique(pcd_np).astype(np.int64),
+        "dsk": np.unique(dsk_np).astype(np.int64),
+        "pc1": np.unique(pc1_np).astype(np.int64),
+        "smpa_dan": np.unique(smpa_np).astype(np.int64),
     }
 
 
@@ -562,6 +577,9 @@ class VisceraEndocrineCircadianEngine:
         self.spiracle_mn_indices: torch.Tensor = _t("spiracle_mn")
         self.hgn1_indices: torch.Tensor = _t("hgn1")
         self.pcd_indices: torch.Tensor = _t("pcd")
+        self.dsk_indices: torch.Tensor = _t("dsk")
+        self.pc1_indices: torch.Tensor = _t("pc1")
+        self.smpa_dan_indices: torch.Tensor = _t("smpa_dan")
 
         self.uses_lite_clock_fallback: bool = (
             int(self.s_lnv_indices.numel()) == 0 and int(self.dn1p_indices.numel()) == 0
@@ -635,6 +653,14 @@ class VisceraEndocrineCircadianEngine:
         self._hindgut_fill: float = 0.15
         self._mating_drive: float = 0.35
         self._swallowing_gate: float = 0.0
+        self._mating_refractory: float = 0.0
+        self._ccha2_hormone: float = 0.25
+        self._asta_gut_hormone: float = 0.14
+        self._incretin_npf: float = 0.0
+        self._heart_direction: float = 1.0
+        self._heart_bout_s: float = 0.0
+        self._cephalic_pressure_kPa: float = 0.68
+        self._abdominal_pressure_kPa: float = 0.52
         self._cached_neural_batch: list[float] | None = None
 
         self.reset_state()
@@ -658,13 +684,24 @@ class VisceraEndocrineCircadianEngine:
         crop_stretch: float,
         ipc_norm: float,
         npf_norm: float,
+        e_crz: float = 0.0,
     ) -> tuple[float, float, float, float]:
-        dilp_tgt = _clamp(0.65 * energy + 0.30 * crop_stretch + 0.15 * ipc_norm, 0.0, 1.0)
-        akh_tgt = _clamp(
-            0.85 * hunger + 0.20 * (1.0 - dilp_tgt) - 0.10 * crop_stretch, 0.0, 1.0
+        # Sano et al. (PLoS Genet. 2015) & Yoshinari et al. (2021): IPC dILP2/3/5 responds to caloric energy,
+        # fat-body/EEC CCHa2, and midgut incretin NPF — NOT non-caloric water crop stretch!
+        dilp_tgt = _clamp(
+            0.52 * energy + 0.38 * self._ccha2_hormone + 0.20 * self._incretin_npf + 0.15 * ipc_norm,
+            0.0,
+            1.0,
         )
+        akh_tgt = _clamp(
+            0.85 * hunger + 0.20 * (1.0 - dilp_tgt) - 0.10 * self._ccha2_hormone, 0.0, 1.0
+        )
+        # Tayler et al. (Curr. Biol. 2012) & Zer-Krispil et al. (2018): Crz ejaculation burst elevates rewarding dNPF!
+        crz_reward = 0.52 * max(e_crz, 0.65 * self._mating_refractory)
         dnpf_tgt = _clamp(
-            0.75 * hunger + 0.25 * akh_tgt - 0.25 * crop_stretch + 0.10 * npf_norm, 0.0, 1.0
+            0.75 * hunger + 0.25 * akh_tgt - 0.20 * crop_stretch + 0.10 * npf_norm + 0.22 * self._incretin_npf + crz_reward,
+            0.0,
+            1.0,
         )
         snpf_tgt = _clamp(0.80 * hunger + 0.25 * (1.0 - dilp_tgt), 0.0, 1.0)
         return dilp_tgt, akh_tgt, dnpf_tgt, snpf_tgt
@@ -695,6 +732,9 @@ class VisceraEndocrineCircadianEngine:
         h = self.hunger_drive
         e = self._energy_reserve
         cs = self._compute_crop_stretch()
+        self._ccha2_hormone = _clamp(0.45 * e, 0.0, 1.0)
+        self._incretin_npf = 0.0
+        self._asta_gut_hormone = _clamp(0.25 * e, 0.0, 1.0)
         dilp_t, akh_t, dnpf_t, snpf_t = self._compute_endocrine_targets(h, e, cs, 0.0, 0.0)
         self._insulin_dilp = dilp_t
         self._akh_hormone = akh_t
@@ -726,6 +766,12 @@ class VisceraEndocrineCircadianEngine:
             float(p["pressure_min_kPa"]),
             float(p["pressure_max_kPa"]),
         )
+        if self._heart_direction >= 0.0:
+            self._cephalic_pressure_kPa = _clamp(self._hemolymph_pressure_kPa + 0.11, 0.35, 1.25)
+            self._abdominal_pressure_kPa = _clamp(self._hemolymph_pressure_kPa - 0.08, 0.35, 1.25)
+        else:
+            self._cephalic_pressure_kPa = _clamp(self._hemolymph_pressure_kPa - 0.09, 0.35, 1.25)
+            self._abdominal_pressure_kPa = _clamp(self._hemolymph_pressure_kPa + 0.12, 0.35, 1.25)
 
     # -----------------------------------------------------------------------
     # Public Properties & Control Methods
@@ -856,6 +902,50 @@ class VisceraEndocrineCircadianEngine:
     @property
     def mating_drive(self) -> float:
         return float(self._mating_drive)
+
+    @property
+    def mating_refractory(self) -> float:
+        """Post-ejaculatory `Crz`-triggered reproductive satiety/refractory state in `[0, 1]`."""
+        return float(self._mating_refractory)
+
+    @property
+    def ccha2_hormone(self) -> float:
+        """Fat-body & midgut enteroendocrine `CCHa2` caloric/amino-acid hormone in `[0, 1]`."""
+        return float(self._ccha2_hormone)
+
+    @property
+    def asta_gut_hormone(self) -> float:
+        """Enteroendocrine `AstA` post-ingestive nutrient satiety hormone in `[0, 1]`."""
+        return float(self._asta_gut_hormone)
+
+    @property
+    def incretin_npf(self) -> float:
+        """Midgut enteroendocrine incretin `NPF` sugar hormone in `[0, 1]`."""
+        return float(self._incretin_npf)
+
+    @property
+    def heart_direction(self) -> int:
+        """Dorsal-vessel pumping direction (`+1` anterograde toward head, `-1` retrograde toward abdomen)."""
+        return 1 if self._heart_direction >= 0.0 else -1
+
+    @property
+    def cephalic_pressure_kPa(self) -> float:
+        return float(self._cephalic_pressure_kPa)
+
+    @property
+    def abdominal_pressure_kPa(self) -> float:
+        return float(self._abdominal_pressure_kPa)
+
+    @property
+    def circadian_clock_amplitude(self) -> float:
+        """Molecular `PER/TIM` limit-cycle oscillation amplitude in `[0, 1]`."""
+        return _clamp(abs(self._per_mrna - 0.5) + abs(self._per_tim_nuclear - 0.5), 0.0, 1.0)
+
+    @property
+    def circadian_orn_gain(self) -> float:
+        """Circadian olfactory receptor gain (`~1.28` early-night ZT 17 peak, `~0.72` midday ZT 5 trough; Krishnan 1999)."""
+        amp = min(1.0, self.circadian_clock_amplitude / 0.45)
+        return float(1.0 + 0.28 * amp * math.cos(2.0 * math.pi * (self._circadian_hour - 17.0) / 24.0))
 
     @property
     def circadian_hour(self) -> float:
@@ -1025,6 +1115,12 @@ class VisceraEndocrineCircadianEngine:
         self._hindgut_fill = 0.15
         self._mating_drive = 0.35
         self._swallowing_gate = 0.0
+        self._mating_refractory = 0.0
+        self._ccha2_hormone = 0.25
+        self._asta_gut_hormone = 0.14
+        self._incretin_npf = 0.0
+        self._heart_direction = 1.0
+        self._heart_bout_s = 0.0
 
         self.set_hunger(self._initial_hunger)
         self.set_thirst(self._initial_thirst)
@@ -1083,6 +1179,9 @@ class VisceraEndocrineCircadianEngine:
         caloric_density: float | None = None,
         amino_acid_input: float = 0.0,
         salt_mM_input: float = 0.0,
+        bitter_input: float = 0.0,
+        food_hardness: float = 0.20,
+        muscle_power_uW: float = 0.0,
         ambient_temp_c: float = 23.0,
         humidity_rel: float = 0.55,
         light_level: float = 0.5,
@@ -1138,7 +1237,8 @@ class VisceraEndocrineCircadianEngine:
         ) = self._cached_neural_batch
 
         # Ectotherm Body Temperature Balance & Live MaleCNSEngine Q10 Coupling (tau_thermal ~ 1.8 s for 0.82 mg fly!)
-        flight_heat_c = 1.2 * _clamp(self._loco_rate_hz / 40.0, 0.0, 1.5)
+        p_musc = max(0.0, float(muscle_power_uW))
+        flight_heat_c = 1.2 * _clamp(self._loco_rate_hz / 40.0, 0.0, 1.5) + _clamp(0.085 * p_musc, 0.0, 3.2)
         t_amb = _clamp(float(ambient_temp_c), 2.0, 46.0)
         q_temp = math.exp(-dt_s / 1.8)
         self._body_temp_c = q_temp * self._body_temp_c + (1.0 - q_temp) * (t_amb + flight_heat_c)
@@ -1166,8 +1266,18 @@ class VisceraEndocrineCircadianEngine:
         room_frac = _clamp((crop_cap - self._crop_volume_nL) / 150.0, 0.0, 1.0)
         crop_stretch_pre = self._compute_crop_stretch()
 
-        # Gustatory-cibarial motor reflex when palatable nutrient contacts labellum (unless satiated!)
-        palatable_drive = max(sugar_in * (1.0 - 0.7 * crop_stretch_pre), water_in * (0.4 + 0.8 * self.thirst_drive), float(amino_acid_input) * self.protein_hunger)
+        # Gustatory-cibarial motor reflex when palatable nutrient contacts labellum (vetoed by bitter or hard substrate!)
+        bitter_veto = _clamp(1.0 - 1.35 * max(0.0, float(bitter_input)), 0.0, 1.0)
+        hard_veto = _clamp(1.0 - 0.85 * max(0.0, float(food_hardness) - 0.55) / 0.45, 0.15, 1.0)
+        palatable_drive = (
+            max(
+                sugar_in * (1.0 - 0.7 * crop_stretch_pre),
+                water_in * (0.4 + 0.8 * self.thirst_drive),
+                float(amino_acid_input) * self.protein_hunger,
+            )
+            * bitter_veto
+            * hard_veto
+        )
         if (not is_sleeping) and palatable_drive > 0.05:
             if self.mn9_indices.numel() > 0:
                 eng.add_external_conductance(self.mn9_indices, g_exc_nS=1.55 * palatable_drive)
@@ -1244,6 +1354,24 @@ class VisceraEndocrineCircadianEngine:
                 g_inh_nS=g_isn_inh if g_isn_inh > 0.02 else None,
             )
 
+        # Enteroendocrine & Fat-Body Nutrient Hormones: CCHa2, incretin NPF, and AstA (zero response to non-caloric water!)
+        hex_norm = self._midgut_hexose / (0.35 + self._midgut_hexose)
+        aa_flux = _clamp((aa_ingest_nL / max(dt_s, 1e-6)) / 120.0, 0.0, 1.0)
+        ccha2_tgt = _clamp(
+            0.45 * self._energy_reserve
+            + 0.44 * hex_norm
+            + 0.30 * aa_flux
+            + 0.15 * max(0.0, self._protein_aa_reserve - 0.65),
+            0.0,
+            1.0,
+        )
+        incretin_tgt = _clamp(0.65 * hex_norm + 0.25 * self._dh44_activity, 0.0, 1.0)
+        asta_tgt = _clamp(0.50 * hex_norm + 0.35 * aa_flux + 0.25 * self._energy_reserve, 0.0, 1.0)
+        q_gut = math.exp(-dt_s / 0.32)
+        self._ccha2_hormone = q_gut * self._ccha2_hormone + (1.0 - q_gut) * ccha2_tgt
+        self._incretin_npf = q_gut * self._incretin_npf + (1.0 - q_gut) * incretin_tgt
+        self._asta_gut_hormone = q_gut * self._asta_gut_hormone + (1.0 - q_gut) * asta_tgt
+
         # Energy reserve update: strictly caloric absorption (`calorie_ingest_nL` + `d_cal_absorb_nL`) minus Q10 metabolic burn!
         metab_mult = (float(p["sleep_metabolic_factor"]) if is_sleeping else 1.0) * q10_metab
         d_energy_gain = (
@@ -1254,18 +1382,23 @@ class VisceraEndocrineCircadianEngine:
             float(p["energy_basal_burn_s"])
             + float(p["energy_neural_burn_gain"]) * mean_cns_sp
             + float(p["energy_motor_burn_gain"]) * motor_sp
+            + 0.00014 * p_musc
         ) * metab_mult
         d_energy_burn = metab_rate * dt_s
         self._energy_reserve = _clamp(self._energy_reserve + d_energy_gain - d_energy_burn, 0.0, 1.0)
         hunger = self.hunger_drive
 
         # Tracheal Gas-Exchange Valve (Hysteretic Resting DGC vs Flight/Locomotor Proportional Opening; Lehmann 2001; Hetz 2005)
-        o2_cons_kPa_s = (0.35 + 14.0 * motor_sp + 4.5 * mean_cns_sp) * metab_mult
+        o2_cons_kPa_s = (0.35 + 14.0 * motor_sp + 4.5 * mean_cns_sp + 0.42 * p_musc) * metab_mult
         co2_prod_kPa_s = 0.88 * o2_cons_kPa_s
-        if self._loco_rate_hz > 14.0:
+        if self._loco_rate_hz > 14.0 or p_musc > 3.5:
             # Continuous proportional aerobic valve during locomotion/flight (up to 12x conductance!)
             self._dgc_burst_flag = 1.0
-            spir_tgt = _clamp(0.35 + 0.65 * (self._loco_rate_hz / 45.0), 0.25, 1.0)
+            spir_tgt = _clamp(
+                max(0.35 + 0.65 * (self._loco_rate_hz / 45.0), 0.32 + 0.68 * (p_musc / 26.0)),
+                0.25,
+                1.0,
+            )
         else:
             # Resting Discontinuous Gas-Exchange Cycle (DGC): C-phase -> F-phase -> O-burst!
             if self._dgc_burst_flag > 0.5:
@@ -1309,8 +1442,27 @@ class VisceraEndocrineCircadianEngine:
                 eng.add_external_conductance(self.hgn1_indices, g_exc_nS=2.0)
             self._hindgut_fill = 0.12
 
-        # Male pCd/NPF reproductive mating drive & Crz/DSK satiety (Thornquist et al. 2020, 2021)
-        self._mating_drive = _clamp(self._mating_drive + (0.0002 + 0.002 * pcd_sp - 0.001 * self._crz_rate_hz / 40.0) * dt_s, 0.0, 1.0)
+        # Male pCd/NPF reproductive mating drive & Crz ejaculation burst -> dNPF reward + mating_refractory collapse (Tayler 2012; Thornquist 2020)
+        pep_crz_occ = 0.0
+        if peptides is not None and hasattr(peptides, "r_occ"):
+            pep_crz_occ = float(peptides.r_occ[10].item())
+        e_crz = max(pep_crz_occ, _clamp(self._crz_rate_hz / 35.0, 0.0, 1.0))
+        self._mating_refractory = _clamp(
+            self._mating_refractory * math.exp(-dt_s / 1800.0)
+            + 3.4 * max(0.0, e_crz - 0.18) * (1.0 - self._mating_refractory) * dt_s,
+            0.0,
+            1.0,
+        )
+        m_rise = (0.0002 + 0.002 * pcd_sp) * (1.0 - self._mating_refractory)
+        m_drop = (3.2 * self._mating_refractory + 1.8 * max(0.0, e_crz - 0.20)) * self._mating_drive
+        self._mating_drive = _clamp(self._mating_drive + (m_rise - m_drop) * dt_s, 0.0, 1.0)
+        if self._mating_drive > 0.25 and self.pc1_indices.numel() > 0:
+            eng.add_external_conductance(self.pc1_indices, g_exc_nS=0.28 * (self._mating_drive - 0.25))
+        if self._mating_refractory > 0.15:
+            if self.dsk_indices.numel() > 0:
+                eng.add_external_conductance(self.dsk_indices, g_exc_nS=0.65 * self._mating_refractory)
+            if self.smpa_dan_indices.numel() > 0:
+                eng.add_external_conductance(self.smpa_dan_indices, g_inh_nS=0.55 * self._mating_refractory)
 
         # Piezo ENS stretch mechanoreceptor signal (onset > 450 nL)
         crop_stretch = self._compute_crop_stretch()
@@ -1332,7 +1484,7 @@ class VisceraEndocrineCircadianEngine:
         ipc_norm = _clamp(self._ipc_rate_hz / 40.0, 0.0, 1.0)
         npf_norm = _clamp(self._npf_rate_hz / 40.0, 0.0, 1.0)
         dilp_tgt, akh_tgt, dnpf_tgt, snpf_tgt = self._compute_endocrine_targets(
-            hunger, self._energy_reserve, crop_stretch, ipc_norm, npf_norm
+            hunger, self._energy_reserve, crop_stretch, ipc_norm, npf_norm, e_crz=e_crz
         )
 
         self._insulin_dilp = self._q_dilp * self._insulin_dilp + (1.0 - self._q_dilp) * dilp_tgt
@@ -1340,8 +1492,8 @@ class VisceraEndocrineCircadianEngine:
         self._dnpf_level = self._q_dnpf * self._dnpf_level + (1.0 - self._q_dnpf) * dnpf_tgt
         self._snpf_level = self._q_snpf * self._snpf_level + (1.0 - self._q_snpf) * snpf_tgt
 
-        # High energy_reserve / crop fullness drives real Pars Intercerebralis IPC neurons
-        ipc_drive = _clamp(0.70 * self._energy_reserve + 0.30 * crop_stretch - 0.20, 0.0, 1.0)
+        # Caloric energy_reserve + CCHa2/incretin NPF drive real Pars Intercerebralis IPC neurons (zero water-stretch response!)
+        ipc_drive = _clamp(0.55 * self._energy_reserve + 0.35 * self._ccha2_hormone + 0.20 * self._incretin_npf - 0.20, 0.0, 1.0)
         if self.ipc_indices.numel() > 0 and ipc_drive > 1e-6:
             eng.add_external_conductance(
                 self.ipc_indices,
@@ -1397,6 +1549,10 @@ class VisceraEndocrineCircadianEngine:
             cp[8] = max(float(cp[8].item()), 0.80 * self._dh44_activity)   # DH44
             cp[20] = max(float(cp[20].item()), 0.65 * self.protein_hunger) # CNMa
             cp[23] = max(float(cp[23].item()), 0.70 * self.thirst_drive)   # ITP
+            cp[2] = max(float(cp[2].item()), 0.65 * self._pdf_level)       # PDF
+            cp[3] = max(float(cp[3].item()), 0.55 * self._asta_gut_hormone) # AstA
+            cp[17] = max(float(cp[17].item()), 0.65 * max(0.35 * self._asta_gut_hormone, self._mating_refractory)) # DSK
+            cp[19] = max(float(cp[19].item()), 0.75 * self._ccha2_hormone) # CCHa2
 
         # -------------------------------------------------------------------
         # 3. 24-Hour Temperature-Compensated (Q10 ~ 1.02) PER/TIM & Neural Clock
@@ -1511,15 +1667,33 @@ class VisceraEndocrineCircadianEngine:
         crz_drive = _clamp(self._crz_rate_hz / 30.0, 0.0, 1.0)
         loco_drive = _clamp(self._loco_rate_hz / 25.0, 0.0, 1.0)
 
+        # Dulcis & Levine (J. Neurosci. 2005) periodic dorsal-vessel cardiac reversal:
+        #   - Anterograde (+1, abdominal A7/A8 pacemaker -> cephalic aorta, ~13.5 s bout)
+        #   - Retrograde (-1, conical-chamber A1 pacemaker -> abdomen, ~4.8 s bout, ~1.24x faster intrinsic beat!)
+        self._heart_bout_s += dt_s
+        if self._heart_direction >= 0.0:
+            t_antero = max(6.0, 13.5 - 3.5 * oa_drive)
+            if self._heart_bout_s >= t_antero:
+                self._heart_direction = -1.0
+                self._heart_bout_s = 0.0
+        else:
+            if self._heart_bout_s >= 4.8:
+                self._heart_direction = 1.0
+                self._heart_bout_s = 0.0
+
+        retro_mult = 1.24 if self._heart_direction < 0.0 else 1.0
         hr_base = (float(p["hr_rest_hz"]) - (float(p["hr_sleep_drop_hz"]) if is_sleeping else 0.0)) * (q10_metab ** 0.55)
         hr_target = _clamp(
-            hr_base
-            + float(p["hr_oa_gain_hz"]) * oa_drive
-            + float(p["hr_crz_gain_hz"]) * crz_drive
-            + float(p["hr_loco_gain_hz"]) * loco_drive
-            + float(p["hr_circadian_gain_hz"]) * arousal_d,
+            (
+                hr_base
+                + float(p["hr_oa_gain_hz"]) * oa_drive
+                + float(p["hr_crz_gain_hz"]) * crz_drive
+                + float(p["hr_loco_gain_hz"]) * loco_drive
+                + float(p["hr_circadian_gain_hz"]) * arousal_d
+            )
+            * retro_mult,
             float(p["hr_min_hz"]) * 0.65,
-            float(p["hr_max_hz"]) * 1.45,
+            float(p["hr_max_hz"]) * 1.55,
         )
         self._heart_rate_hz = self._q_hr * self._heart_rate_hz + (1.0 - self._q_hr) * hr_target
         self._cardiac_phase_rad = (

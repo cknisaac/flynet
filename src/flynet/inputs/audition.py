@@ -633,12 +633,14 @@ class HopfStereoAristaPort:
         oa_gain: float | None = None,
         serotonin_level: float | None = None,
         wing_flight_drive: float = 0.0,
+        sensory_gate: float = 1.0,
         sample_rate_hz: int | None = None,
     ) -> dict[str, Any]:
         """Advance active Hopf aristae, 3D graviception/wind `JO-C/E`, and `JO-A/B/D/F` by `1 ms`."""
         self._ensure_engine_bindings(engine)
         c = self.cfg
         b = self._bindings
+        sg = max(0.15, min(1.0, float(sensory_gate)))
 
         # Ectotherm Q10 + 5-HT / OA / GNG656+flight efferent tuning of Hopf bifurcation distance (Andrés 2016; Su 2018; Loh 2023)
         t_c = float(body_temp_c) if body_temp_c is not None else float(getattr(engine, "body_temp_c", c.temp_ref_c))
@@ -775,7 +777,7 @@ class HopfStereoAristaPort:
             ("jo_b_ppush_r", gb_ppush[1]), ("jo_b_ppull_r", gb_ppull[1]),
         ):
             if len(b[key_idx]) > 0 and val_g > 1e-5:
-                engine.add_external_conductance(b[key_idx], g_exc_nS=float(val_g))
+                engine.add_external_conductance(b[key_idx], g_exc_nS=float(val_g * sg))
 
         # 4. 3D `1g` Graviception + Closed-Loop Self-Motion Wind Deflection onto JO-C/E/D/F
         w_world = self._parse_wind_3d(wind_vec) if wind_vec is not None else (
@@ -843,7 +845,7 @@ class HopfStereoAristaPort:
             ("jo_c_tonic_r", ge_c_ton[1]), ("jo_c_adapt_r", ge_c_adp[1]),
         ):
             if len(b[key_idx]) > 0 and val_g > 1e-5:
-                engine.add_external_conductance(b[key_idx], g_exc_nS=float(val_g))
+                engine.add_external_conductance(b[key_idx], g_exc_nS=float(val_g * sg))
 
         # 5. JO-D (vibration + posterior deflection) & JO-F (antennal grooming / dust / large deflection)
         gd_tot = gd_vib + 0.45 * c.g_exc_jo_d_max_ns * np.tanh(np.maximum(0.0, d_tonic) / c.wind_d_half)

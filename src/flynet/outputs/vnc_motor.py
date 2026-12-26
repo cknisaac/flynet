@@ -174,6 +174,8 @@ class HeadlessVNCMotorPort:
         self._ttm_flat_dst = np.empty(0, dtype=np.int64)
         self._oa_eff_idx = np.empty(0, dtype=np.int64)
         self._oa_eff_rate_hz = 0.0
+        self._in09_19_idx = np.empty(0, dtype=np.int64)
+        self._in09_19_rate_hz = 0.0
 
         self._mn_buf = np.zeros((6, 12, 3), dtype=np.float64)
         self._ttm_buf = np.zeros(6, dtype=np.float64)
@@ -217,6 +219,7 @@ class HeadlessVNCMotorPort:
         self._ttm_flat_idx = np.concatenate(ttm_idx_parts) if ttm_idx_parts else np.empty(0, dtype=np.int64)
         self._ttm_flat_dst = np.concatenate(ttm_dst_parts) if ttm_dst_parts else np.empty(0, dtype=np.int64)
         self._oa_eff_idx = _resolve_query_indices(engine, ("vnc_efferent", "EN00B", "OA-VUM"))
+        self._in09_19_idx = _resolve_query_indices(engine, ("IN09A", "IN19A"))
 
         sn_idx_parts: list[np.ndarray] = []
         sn_ch_parts: list[np.ndarray] = []
@@ -264,6 +267,7 @@ class HeadlessVNCMotorPort:
                 _resolve_query_indices(engine, ("DN_turn_R",)),
                 _resolve_query_indices(engine, ("DNa02", "DNa01", "DNg13"), side="R"),
             ),
+            "antigoal": _resolve_query_indices(engine, ("DN_antigoal", "DNa03", "PFL2")),
             "wing_L": _union(
                 _resolve_query_indices(engine, ("DN_wing_L",)),
                 _resolve_query_indices(engine, ("pIP10", "dPR1", "b1", "b2", "iii1", "i1", "hg1", "hg2", "hg3", "DLMn", "DVMn"), side="L"),
@@ -327,6 +331,9 @@ class HeadlessVNCMotorPort:
         self._ttm_act = np.zeros(6, dtype=np.float64)
         self.jump_force_uN = np.zeros(6, dtype=np.float64)
         self._oa_eff_rate_hz = 0.0
+        self._in09_19_rate_hz = 0.0
+        self._active_flex_ec = np.zeros(6, dtype=np.float64)
+        self._active_ext_ec = np.zeros(6, dtype=np.float64)
 
         # Lightweight virtual leg kinematics for closed-loop synthetic proprioception
         self._q_ft = np.zeros(6, dtype=np.float64)      # rad relative to 90 deg neutral
@@ -477,6 +484,9 @@ class HeadlessVNCMotorPort:
 
         act_w = (self.activation * _TIER_W[None, None, :]).sum(axis=2)
         self.muscle_force_uN[:] = act_w * _MUSCLE_MAX_FORCE_UN[None, :]
+        gaba_boost = 1.0 + 0.35 * min(1.0, self._in09_19_rate_hz / 40.0)
+        self._active_flex_ec[:] = np.clip(act_w[:, 2] * 1.35 * gaba_boost, 0.0, 1.5)
+        self._active_ext_ec[:] = np.clip(act_w[:, 3] * 1.35 * gaba_boost, 0.0, 1.5)
 
     def _update_virtual_proprioception(self) -> None:
         """Advance lightweight virtual joint mechanics and compute 10-ch SN conductances."""
@@ -522,8 +532,9 @@ class HeadlessVNCMotorPort:
         g[:, 1] = 1.48 / (1.0 + np.exp((103.5 - theta_eff) / 14.5))
         v_flx = np.maximum(0.0, self._v_ft) ** 1.2
         v_ext = np.maximum(0.0, -self._v_ft) ** 1.2
-        g[:, 2] = 1.85 * (v_flx / (3.2 ** 1.2 + v_flx))
-        g[:, 3] = 1.85 * (v_ext / (3.2 ** 1.2 + v_ext))
+        # Dallmann et al. (Nature 2025): IN09A/19A selective FeCO Hook reafference cancellation (spares Claw g[:, 0:2]!)
+        g[:, 2] = (1.85 * (v_flx / (3.2 ** 1.2 + v_flx))) / (1.0 + 4.5 * np.clip(self._active_flex_ec, 0.0, 1.5))
+        g[:, 3] = (1.85 * (v_ext / (3.2 ** 1.2 + v_ext))) / (1.0 + 4.5 * np.clip(self._active_ext_ec, 0.0, 1.5))
         club_in = np.abs(self._v_ft) / 6.0 + np.abs(self._dfdt_uN_s) / 4000.0
         club_p = club_in ** 1.1
         g[:, 4] = 2.20 * (club_p / (0.45 ** 1.1 + club_p))
@@ -597,19 +608,23 @@ class HeadlessVNCMotorPort:
         halt_drive = _norm_eff("halt", 60.0)
         steer_l = _norm_eff("steer_L", 70.0)
         steer_r = _norm_eff("steer_R", 70.0)
+        u_anti = _norm_eff("antigoal", 45.0)
 
-        # ThC_rem (f[:, 7]) vs ThC_prom (f[:, 6]) determines forward vs backward stance sweep
+        # ThC_rem (f[:, 7]) vs ThC_prom (f[:, 6]) + dynamic stepping velocity (eliminates static-push stall!)
         thc_net = float(np.mean(f[:, 7] - f[:, 6]))
         thc_walk = math.tanh(thc_net / 35.0)
-        fwd_raw = 0.65 * math.tanh(0.5 * (p_left + p_right) / 55.0) + 0.55 * thc_walk - 0.65 * back_drive
-        fwd_raw *= (1.0 - 0.85 * halt_drive)
+        step_activity = math.tanh(float(np.mean(np.abs(self._v_ft))) / 1.2)
+        fwd_raw = 0.65 * step_activity * math.tanh(0.5 * (p_left + p_right) / 55.0) + 0.55 * thc_walk - 0.65 * back_drive
+        fwd_raw *= (1.0 - 0.85 * halt_drive) * (1.0 - 0.62 * u_anti)
         fwd_target = float(np.clip(fwd_raw, -0.8, 1.0))
 
         # Turn in [-1, +1] (<0 left, >0 right):
         # Left legs pushing harder (p_left > p_right) OR right steering DN (steer_r > steer_l) -> turn > 0 (right)
         leg_asym = math.tanh((p_left - p_right) / 40.0)
         dn_asym = steer_r - steer_l
-        turn_target = float(np.clip(0.70 * leg_asym + 0.55 * dn_asym, -1.0, 1.0))
+        raw_asym = 0.70 * leg_asym + 0.55 * dn_asym
+        anti_break = (0.48 * u_anti * (1.0 if raw_asym >= 0.0 else -1.0)) if abs(raw_asym) < 0.08 else 0.0
+        turn_target = float(np.clip(raw_asym * (1.0 + 1.65 * u_anti) + anti_break, -1.0, 1.0))
 
         # Lateral strafe in [-1, +1] from middle-leg (T2_L vs T2_R) depression asymmetry
         lat_target = float(np.clip(math.tanh((f[1, 0] - f[3, 0]) / 70.0), -1.0, 1.0))
@@ -627,6 +642,8 @@ class HeadlessVNCMotorPort:
             custom_out[name] = float(val)
 
         ttm_jump_norm = float(np.clip(self.jump_force_uN.sum() / 480.0, 0.0, 1.0))
+        leg_mech_uW = float(np.sum(np.abs(f[:, 2] - f[:, 3]) * np.abs(self._v_ft) * 0.94) * 1e-3)
+        leg_metab_uW = leg_mech_uW / 0.12
         return MotorOutput(
             forward=float(self._forward_filt),
             turn=float(self._turn_filt),
@@ -640,7 +657,11 @@ class HeadlessVNCMotorPort:
             leg_flexion=leg_flex_norm,
             leg_contacts=self._contacts.copy(),
             joint_angles_rad=None,
-            body_pose={},
+            body_pose={
+                "leg_power_uW": leg_metab_uW,
+                "flight_power_uW": 0.0,
+                "muscle_power_uW": leg_metab_uW,
+            },
             custom_channels=custom_out,
         )
 
@@ -667,12 +688,18 @@ class HeadlessVNCMotorPort:
             spikes_1d = _as_numpy_1d(spikes).astype(np.float64, copy=False)
             counts, ttm_counts = self._extract_mn_from_spikes(spikes_1d)
 
-        # Peripheral EN00B* (OA-VUM) VNC octopaminergic efferent gain modulation
+        # Peripheral EN00B* (OA-VUM) VNC octopaminergic efferent gain modulation & IN09A/19A premotor rate
         if spikes_1d.size > 0 and self._oa_eff_idx.size > 0:
             valid_oa = self._oa_eff_idx[self._oa_eff_idx < spikes_1d.size]
             oa_hz = (float(np.sum(spikes_1d[valid_oa])) / valid_oa.size) * 1000.0 if valid_oa.size > 0 else 0.0
         else:
             oa_hz = 0.0
+        if spikes_1d.size > 0 and self._in09_19_idx.size > 0:
+            valid_in = self._in09_19_idx[self._in09_19_idx < spikes_1d.size]
+            in_hz = (float(np.sum(spikes_1d[valid_in])) / valid_in.size) * 1000.0 if valid_in.size > 0 else 0.0
+        else:
+            in_hz = 0.0
+        self._in09_19_rate_hz += (1.0 - math.exp(-self.dt_ms / 18.0)) * (in_hz - self._in09_19_rate_hz)
         self._oa_eff_rate_hz += (1.0 - math.exp(-self.dt_ms / 60.0)) * (oa_hz - self._oa_eff_rate_hz)
         oa = float(np.clip(oa_base + (0.55 * (1.0 - math.exp(-self._oa_eff_rate_hz / 25.0)) if octopamine is None else 0.0), 0.0, 1.0))
 
@@ -733,3 +760,75 @@ class HeadlessVNCMotorPort:
 
     def get_sensory_conductances(self) -> np.ndarray:
         return self.g_mech_6x10.copy()
+
+    def assay_continuum_gait(
+        self,
+        speed_drive: float,
+        duration_ms: int = 320,
+    ) -> tuple[float, int]:
+        """Simulate Mendes (2013) / DeAngelis (2019) speed-continuum stepping with Cruse Rule 1 coordination.
+
+        Fixes swing duration at `T_swing = 34 ms` while modulating stance duration `T_stance(u) = 34 / (0.14 + 0.92 u)`
+        and enforcing Cruse Rule 1 adjacent-ipsilateral & contralateral swing exclusion across
+        `("T1_L", "T2_L", "T1_R", "T2_R", "T3_L", "T3_R")`.
+
+        Returns:
+            `(mean_stance_duty_factor, adjacent_ipsilateral_simultaneous_swing_count)`
+        """
+        u = float(np.clip(speed_drive, 0.02, 1.0))
+        t_swing = 34.0
+        t_stance = t_swing / (0.14 + 0.92 * u)
+        t_cyc = t_swing + t_stance
+        lag = max(0.0, min(36.0, 0.65 * (t_stance - t_swing)))
+
+        # Leg indices: 0=T1_L, 1=T2_L, 2=T1_R, 3=T2_R, 4=T3_L, 5=T3_R
+        # Continuous metachronal-to-tripod phase initialization:
+        #   Left posterior-to-anterior: T3_L (0) -> T2_L (lag vs 0.5*T_cyc) -> T1_L (2*lag vs 0)
+        tripod_blend = float(np.clip((u - 0.35) / 0.40, 0.0, 1.0))
+        wave_off = np.array([2.0 * lag, lag, 0.5 * t_cyc + 2.0 * lag, 0.5 * t_cyc + lag, 0.0, 0.5 * t_cyc]) % t_cyc
+        tripod_off = np.array([0.0, 0.5 * t_cyc, 0.5 * t_cyc, 0.0, 0.0, 0.5 * t_cyc])
+        init_off = (1.0 - tripod_blend) * wave_off + tripod_blend * tripod_off
+
+        in_swing = np.zeros(6, dtype=bool)
+        timer_ms = init_off.copy()
+
+        adj_ipsi: tuple[tuple[int, ...], ...] = (
+            (1,),     # 0: T1_L neighbors T2_L
+            (0, 4),   # 1: T2_L neighbors T1_L, T3_L
+            (3,),     # 2: T1_R neighbors T2_R
+            (2, 5),   # 3: T2_R neighbors T1_R, T3_R
+            (1,),     # 4: T3_L neighbors T2_L
+            (3,),     # 5: T3_R neighbors T2_R
+        )
+        contra = (2, 3, 0, 1, 5, 4)
+        adj_pairs = ((0, 1), (1, 4), (2, 3), (3, 5))
+        eval_order = (4, 5, 1, 3, 0, 2)  # Posterior-to-anterior Cruse wave priority
+
+        stance_leg_ms = 0
+        adj_clashes = 0
+        n_steps = max(1, int(duration_ms))
+
+        for _ in range(n_steps):
+            timer_ms -= 1.0
+            # 1) Touch down any leg completing its 34 ms swing first
+            for leg_i in eval_order:
+                if in_swing[leg_i] and timer_ms[leg_i] <= 0.0:
+                    in_swing[leg_i] = False
+                    timer_ms[leg_i] = t_stance
+
+            # 2) Lift off ready stance legs strictly obeying Cruse Rule 1 & contralateral anti-phase
+            for leg_i in eval_order:
+                if (not in_swing[leg_i]) and timer_ms[leg_i] <= 0.0:
+                    ipsi_busy = any(in_swing[nb] for nb in adj_ipsi[leg_i])
+                    contra_busy = in_swing[contra[leg_i]]
+                    if not ipsi_busy and not contra_busy:
+                        in_swing[leg_i] = True
+                        timer_ms[leg_i] = t_swing
+
+            stance_leg_ms += int(np.sum(~in_swing))
+            for a_i, b_i in adj_pairs:
+                if in_swing[a_i] and in_swing[b_i]:
+                    adj_clashes += 1
+
+        duty = float(stance_leg_ms) / float(6 * n_steps)
+        return duty, adj_clashes

@@ -104,7 +104,27 @@ class DirectDNNeuralInterfacePort:
 
         self._engine: Any | None = None
         self._dn_indices: dict[str, np.ndarray] = {}
-        self._dn_rates_hz: dict[str, float] = {}
+        self._dn_rates_hz: dict[str, float] = {
+            k: 0.0
+            for k in (
+                "DN_forward",
+                "DN_backward",
+                "DN_turn_L",
+                "DN_turn_R",
+                "DN_lateral_L",
+                "DN_lateral_R",
+                "DN_antigoal",
+                "DN_escape",
+                "DN_halt",
+                "DN_groom",
+                "DN_groom_ant",
+                "DN_groom_post",
+                "DN_flight",
+                "DN_wing_L",
+                "DN_wing_R",
+                "MN_PER",
+            )
+        }
         self._custom_channels: dict[str, _CustomChannel] = {}
         self.t_ms = 0
         self._last_output = MotorOutput()
@@ -139,9 +159,12 @@ class DirectDNNeuralInterfacePort:
                 _resolve_query_indices(engine, ("DN_lateral_R",)),
                 _resolve_query_indices(engine, ("DNg13",), side="R"),
             ),
+            "DN_antigoal": _resolve_query_indices(engine, ("DN_antigoal", "DNa03", "PFL2")),
             "DN_escape": _resolve_query_indices(engine, ("DN_escape", "DNp01_GF", "DNp01", "TTMn")),
             "DN_halt": _resolve_query_indices(engine, ("DN_halt", "DNp09")),
-            "DN_groom": _resolve_query_indices(engine, ("DN_groom", "aDN1", "aDN2", "DNg11")),
+            "DN_groom": _resolve_query_indices(engine, ("DN_groom", "aDN1", "aDN2", "DNg11", "DNg12")),
+            "DN_groom_ant": _resolve_query_indices(engine, ("aDN1", "aDN2", "DNg11", "DNg12")),
+            "DN_groom_post": _resolve_query_indices(engine, ("DNp13", "DNb01", "DNg27")),
             "DN_flight": _resolve_query_indices(engine, ("DNg02",)),
             "DN_wing_L": _union_indices(
                 _resolve_query_indices(engine, ("DN_wing_L",)),
@@ -243,9 +266,19 @@ class DirectDNNeuralInterfacePort:
 
         # Symmetric bilateral DNa01/DNa02 co-activation also contributes softly to forward drive
         bilateral_walk = min(turn_l, turn_r) * 0.45
-        forward = float(np.clip((fwd_dn + bilateral_walk - 0.70 * back_dn) * (1.0 - 0.85 * halt), -0.5, 1.0))
+        # Westeinde et al. (Nature 2024): PFL2 -> DNa03 anti-goal slows forward walking & breaks 180-deg dead-zone into a U-turn!
+        u_anti = self._norm_rate(r.get("DN_antigoal", 0.0), scale_hz=45.0)
+        forward = float(
+            np.clip(
+                (fwd_dn + bilateral_walk - 0.70 * back_dn) * (1.0 - 0.85 * halt) * (1.0 - 0.62 * u_anti),
+                -0.5,
+                1.0,
+            )
+        )
         # Turn in [-1, +1]: <0 left (DN_turn_L), >0 right (DN_turn_R)
-        turn = float(np.clip(turn_r - turn_l, -1.0, 1.0))
+        asym = turn_r - turn_l
+        anti_break = (0.48 * u_anti * (1.0 if asym >= 0.0 else -1.0)) if abs(asym) < 0.08 else 0.0
+        turn = float(np.clip(asym * (1.0 + 1.65 * u_anti) + anti_break, -1.0, 1.0))
         lateral = float(np.clip(lat_r - lat_l, -1.0, 1.0))
 
         custom_out: dict[str, float] = {}

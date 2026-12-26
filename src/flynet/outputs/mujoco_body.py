@@ -1078,6 +1078,8 @@ class MuJoCoFlyBodyPort:
         self._ttm_flat_dst = np.empty(0, dtype=np.int64)
         self._oa_eff_idx = np.empty(0, dtype=np.int64)
         self._oa_eff_rate_hz = 0.0
+        self._in09_19_idx = np.empty(0, dtype=np.int64)
+        self._in09_19_rate_hz = 0.0
         self._sn_flat_idx = np.empty(0, dtype=np.int64)
         self._sn_flat_ch = np.empty(0, dtype=np.int64)
         self._sn_has_dups = False
@@ -1181,6 +1183,7 @@ class MuJoCoFlyBodyPort:
         self._ttm_flat_idx = np.concatenate(ttm_idx_parts) if ttm_idx_parts else np.empty(0, dtype=np.int64)
         self._ttm_flat_dst = np.concatenate(ttm_dst_parts) if ttm_dst_parts else np.empty(0, dtype=np.int64)
         self._oa_eff_idx = _resolve_query_indices(engine, ("vnc_efferent", "EN00B", "OA-VUM"))
+        self._in09_19_idx = _resolve_query_indices(engine, ("IN09A", "IN19A"))
 
         sn_idx_parts: list[np.ndarray] = []
         sn_ch_parts: list[np.ndarray] = []
@@ -1469,6 +1472,12 @@ class MuJoCoFlyBodyPort:
         self.jump_force_uN = 0.0
         self._jump_leg_uN = np.zeros(6, dtype=np.float64)
         self._oa_eff_rate_hz = 0.0
+        self._in09_19_rate_hz = 0.0
+        self._active_flex_ec = np.zeros(6, dtype=np.float64)
+        self._active_ext_ec = np.zeros(6, dtype=np.float64)
+        self._body_dust_5 = np.zeros(5, dtype=np.float64)
+        self._groom_act_5 = np.zeros(5, dtype=np.float64)
+        self._groom_phase_rad = 0.0
         self.muscle_torque_uNmm = np.zeros((6, 12), dtype=np.float64)
         self.muscle_force_uN = np.zeros((6, 12), dtype=np.float64)
         self._v_short_filt = np.zeros((6, 12), dtype=np.float64)
@@ -1524,6 +1533,11 @@ class MuJoCoFlyBodyPort:
         self.aero_pitch_torque_uN_mm = 0.0
         self.aero_roll_torque_uN_mm = 0.0
         self._aero_body_wrench = np.zeros(6, dtype=np.float64)
+        self._aero_drag_power_uW = 0.0
+        self._resilin_stroke_torque_peak_uN_mm = 0.0
+        self._flight_power_uW = 0.0
+        self._leg_power_uW = 0.0
+        self._saccade_omega_ec = np.zeros(3, dtype=np.float64)
         self.haltere_coriolis_uN = np.zeros(3, dtype=np.float64)
         self.haltere_coriolis_LR_uN = np.zeros((2, 3), dtype=np.float64)
         self._haltere_omega_hat = np.zeros(3, dtype=np.float64)
@@ -1584,6 +1598,12 @@ class MuJoCoFlyBodyPort:
         self._sn_delay[:] = self.g_mech_6x10[None, :, :]
         self._organ_sn_delay[:] = self.organ_g_mech_6[None, :]
         self._last_output = self._build_motor_output()
+
+    def set_body_dust(self, dust_5: Sequence[float] | np.ndarray | float) -> np.ndarray:
+        """Set 5-zone cuticular dust load `(eyes_head, antennae, abdomen, wings, thorax)` in `[0, 1]` (Seeds et al. eLife 2014)."""
+        arr = np.broadcast_to(np.asarray(dust_5, dtype=np.float64), (5,))
+        self._body_dust_5[:] = np.clip(arr, 0.0, 1.0)
+        return self._body_dust_5.copy()
 
     # -----------------------------------------------------------------------
     # MN Spike Decoding & 3-Tier Hill Muscle Physics (14 MaleCNS Pools -> 42/42 DOFs)
@@ -1815,6 +1835,14 @@ class MuJoCoFlyBodyPort:
         self.muscle_torque_uNmm[:] = act_weighted * _MUSCLE_MAX_TORQUE_UNMM[None, :]
         self.muscle_force_uN[:] = self.muscle_torque_uNmm / _MUSCLE_LEVER_MM[None, :]
 
+        # Dallmann et al. (Nature 2025): premotor + IN09A/19A direction-selective efference copy for FeCO Hook gating!
+        act_iso = (self.activation * self._tier_w[None, None, :]).sum(axis=2)
+        gaba_boost = 1.0 + 0.35 * min(1.0, self._in09_19_rate_hz / 40.0)
+        self._active_flex_ec[:] = np.clip(act_iso[:, 2] * 1.35 * gaba_boost, 0.0, 1.5)
+        self._active_ext_ec[:] = np.clip(act_iso[:, 3] * 1.35 * gaba_boost, 0.0, 1.5)
+        leg_mech_uW = float(np.sum(np.abs(self.muscle_torque_uNmm) * np.abs(v_raw)) * 1e-3)
+        self._leg_power_uW = leg_mech_uW / 0.12
+
         t_m = self.muscle_torque_uNmm
         # Independent actuation of all 42 leg DOFs (7 joints x 6 legs):
         #   - ThC yaw: independent ThC_rem (7) - ThC_prom (6) enables MDN 3D backward walking!
@@ -1829,6 +1857,61 @@ class MuJoCoFlyBodyPort:
         tau_cxtr_roll = self._side_sign * t_m[:, 11]
         tau_ft = (t_m[:, 2] - t_m[:, 3]) - 0.65 * self._jump_leg_uN
         tau_ta = t_m[:, 4] - t_m[:, 5]
+
+        # Seeds et al. (eLife 2014) 5-zone anterior-to-posterior grooming suppression hierarchy & 3D T1/T3 sweeps!
+        groom_dn = float(np.clip(1.0 - math.exp(-self._aux_rates_hz.get("groom", 0.0) / 60.0), 0.0, 1.0))
+        if float(np.max(self._body_dust_5)) > 0.01 or float(np.max(self._groom_act_5)) > 0.01 or groom_dn > 0.15:
+            s_drv = self._body_dust_5.copy()
+            if groom_dn > 0.15:
+                s_drv[0] = max(s_drv[0], 0.65 * groom_dn)
+                s_drv[1] = max(s_drv[1], 0.55 * groom_dn)
+            a_g = 1.0 - math.exp(-1.0 / 18.0)
+            prev_act = self._groom_act_5.copy()
+            for z_i in range(5):
+                ant_inh = 7.5 * float(np.sum(prev_act[:z_i])) + 4.5 * float(np.sum(s_drv[:z_i]))
+                tgt_z = (1.35 * s_drv[z_i]) / (1.0 + ant_inh) if s_drv[z_i] > 0.02 else 0.0
+                self._groom_act_5[z_i] += a_g * (float(np.clip(tgt_z, 0.0, 1.0)) - self._groom_act_5[z_i])
+
+            ant_act = max(float(self._groom_act_5[0]), float(self._groom_act_5[1]))
+            post_act = float(np.max(self._groom_act_5[2:5]))
+            if max(ant_act, post_act) > 0.12:
+                self._groom_phase_rad = (self._groom_phase_rad + 2.0 * math.pi * 7.5 * 0.001) % (2.0 * math.pi)
+                sw = math.sin(self._groom_phase_rad)
+                rb = math.cos(self._groom_phase_rad)
+                if ant_act >= post_act:
+                    # T1_L (0) & T1_R (2) foreleg head/antennal sweeps + bilateral rubbing; 4 posterior legs anchor in tetrapod stance!
+                    tau_cxtr[[0, 2]] -= 82.0 * ant_act
+                    tau_thc_yaw[0] -= 60.0 * ant_act
+                    tau_thc_yaw[2] += 60.0 * ant_act
+                    tau_thc_pitch[[0, 2]] += 26.0 * ant_act * max(0.0, rb)
+                    tau_ft[[0, 2]] += 86.0 * ant_act * sw
+                    tau_cxtr[[1, 3]] += 6.0 * ant_act
+                    tau_cxtr[[4, 5]] += 26.0 * ant_act
+                    self.ltm_activation[[1, 3, 4, 5]] = np.maximum(self.ltm_activation[[1, 3, 4, 5]], 0.55 * ant_act)
+                    v_t1 = 0.5 * (abs(float(v_ft[0])) + abs(float(v_ft[2])))
+                    for z_i in (0, 1):
+                        if self._groom_act_5[z_i] > 0.25 and self._body_dust_5[z_i] > 0.0:
+                            self._body_dust_5[z_i] = max(
+                                0.0,
+                                self._body_dust_5[z_i] - 0.26 * self._groom_act_5[z_i] * min(2.0, 0.4 + v_t1 / 4.0) * 0.001,
+                            )
+                else:
+                    # T3_L (4) & T3_R (5) hindleg abdomen/wing/thorax sweeps + bilateral rubbing; 4 anterior legs anchor in stance!
+                    tau_cxtr[[4, 5]] -= 82.0 * post_act
+                    tau_thc_yaw[4] += 52.0 * post_act
+                    tau_thc_yaw[5] -= 52.0 * post_act
+                    tau_thc_pitch[[4, 5]] += 24.0 * post_act * max(0.0, rb)
+                    tau_ft[[4, 5]] += 86.0 * post_act * sw
+                    tau_cxtr[[0, 2]] += 22.0 * post_act
+                    tau_cxtr[[1, 3]] += 8.0 * post_act
+                    self.ltm_activation[[0, 1, 2, 3]] = np.maximum(self.ltm_activation[[0, 1, 2, 3]], 0.55 * post_act)
+                    v_t3 = 0.5 * (abs(float(v_ft[4])) + abs(float(v_ft[5])))
+                    for z_i in (2, 3, 4):
+                        if self._groom_act_5[z_i] > 0.25 and self._body_dust_5[z_i] > 0.0:
+                            self._body_dust_5[z_i] = max(
+                                0.0,
+                                self._body_dust_5[z_i] - 0.26 * self._groom_act_5[z_i] * min(2.0, 0.4 + v_t3 / 4.0) * 0.001,
+                            )
         return tau_thc_yaw, tau_thc_pitch, tau_thc_roll, tau_cxtr, tau_cxtr_roll, tau_ft, tau_ta
 
     def _apply_passive_cuticular_recoil(self) -> None:
@@ -1855,6 +1938,24 @@ class MuJoCoFlyBodyPort:
         self.data.qfrc_applied[self._cxtr_v] = tau_nl_cxtr
         self.data.qfrc_applied[self._ft_v] = tau_nl_ft
         self.data.qfrc_applied[self._ta_v] = tau_nl_ta
+
+        # Weis-Fogh (1960) & Dickinson & Lighton (Science 1995): clutch-engaged pleural wing-hinge resilin elastic recoil
+        # stores & returns ~82% of wing stroke/pitch inertial reversal energy!
+        res_peak = 0.0
+        if not self._wing_is_courtship:
+            q_w = self.data.qpos[self._wing_q]
+            for s_i in (0, 1):
+                drv_s = self._wing_drive_L if s_i == 0 else self._wing_drive_R
+                clutch_g = float(np.clip(max(abs(self._ifm_x[s_i]), drv_s) / 0.25, 0.0, 1.0))
+                if clutch_g > 0.04 and (abs(self._ifm_x[s_i]) > 0.02 or abs(self._ifm_v[s_i]) > 5.0):
+                    off = s_i * 3
+                    phi_center = float(np.clip(1.35 + self._wing_steer_off[s_i], 0.55, 1.85))
+                    tau_res_phi = -82.0 * clutch_g * (float(q_w[off]) - phi_center)
+                    tau_res_pit = -38.0 * clutch_g * float(q_w[off + 2])
+                    self.data.qfrc_applied[self._wing_v[off]] += tau_res_phi
+                    self.data.qfrc_applied[self._wing_v[off + 2]] += tau_res_pit
+                    res_peak = max(res_peak, abs(tau_res_phi))
+        self._resilin_stroke_torque_peak_uN_mm = max(0.88 * self._resilin_stroke_torque_peak_uN_mm, res_peak)
 
     def _apply_tarsal_adhesion(self) -> None:
         """Apply directional -n_hat tarsal pulvillus/claw adhesion + TTMn takeoff impulse in terrain mode."""
@@ -1959,14 +2060,23 @@ class MuJoCoFlyBodyPort:
         a_pitL, a_pitR = _n(r[20], 35.0), _n(r[21], 35.0)   # hg1-4, iii3 (pitch/AoA & longitudinal CoP)
         a_frqL, a_frqR = _n(r[22], 40.0), _n(r[23], 40.0)   # ps1-2, tp1-2, tpn (box stiffness / frequency)
 
-        self._wing_steer_amp[0] = 0.26 * a_posL + 0.18 * a_wdL - 0.38 * a_negL
-        self._wing_steer_amp[1] = 0.26 * a_posR + 0.18 * a_wdR - 0.38 * a_negR
+        # Fast <4 ms haltere Coriolis yaw counter-brake during high-rate yaw saccades (>6 rad/s; Dickinson 1999) + 3D efference copy!
+        oh_yaw = float(np.clip(self._haltere_omega_hat[2], -30.0, 30.0))
+        halt_yaw_brake = 0.004 * oh_yaw if abs(oh_yaw) > 6.0 else 0.0
+        self._wing_steer_amp[0] = 0.26 * a_posL + 0.18 * a_wdL - 0.38 * a_negL + halt_yaw_brake
+        self._wing_steer_amp[1] = 0.26 * a_posR + 0.18 * a_wdR - 0.38 * a_negR - halt_yaw_brake
         self._wing_steer_off[0] = 0.22 * a_posL - 0.20 * a_negL + 0.15 * a_pitL
         self._wing_steer_off[1] = 0.22 * a_posR - 0.20 * a_negR + 0.15 * a_pitR
         self._wing_steer_pit[0] = 0.28 * a_pitL - 0.10 * a_negL
         self._wing_steer_pit[1] = 0.28 * a_pitR - 0.10 * a_negR
         self._wing_box_stiff[0] = 1.0 + 0.28 * a_frqL
         self._wing_box_stiff[1] = 1.0 + 0.28 * a_frqR
+
+        steer_asym = (a_posL - a_negL) - (a_posR - a_negR)
+        pitch_cmd = (a_pitL + a_pitR) - 0.5 * (a_negL + a_negR)
+        self._saccade_omega_ec[0] = 5.0 * steer_asym
+        self._saccade_omega_ec[1] = 3.5 * pitch_cmd
+        self._saccade_omega_ec[2] = -18.0 * steer_asym
 
         # Spike-driven male courtship pulse & sine song envelopes (ZERO hardcoded `t_ms % 35`!)
         for s_i, p_idx, s_idx in ((0, 10, 24), (1, 11, 25)):
@@ -2122,6 +2232,7 @@ class MuJoCoFlyBodyPort:
         tau_z_tot = 0.0
         tau_y_tot = 0.0
         tau_x_tot = 0.0
+        aero_mech_power_uW = 0.0
         strain_lr = [0.0, 0.0]
 
         sin_tilt = math.sin(_WING_STROKE_TILT_RAD)
@@ -2185,6 +2296,10 @@ class MuJoCoFlyBodyPort:
             tau_z_tot += tau_z
             tau_y_tot += tau_y
             tau_x_tot += tau_x
+            # Blade-element 3rd-moment aerodynamic drag power (Lehmann & Dickinson 1997: ~2.6 uW mechanical -> ~24-28 uW metabolic!)
+            u_eff_p = min(u_t, 1550.0)
+            f_drag_p = half_rho_s * (u_eff_p * u_eff_p) * cd * 0.42
+            aero_mech_power_uW += (f_drag_p * u_eff_p) * 1e-3
             strain_lr[s_i] = f_z + f_drag_t
 
         self.aero_lift_uN = f_z_tot
@@ -2193,6 +2308,9 @@ class MuJoCoFlyBodyPort:
         self.aero_yaw_torque_uN_mm = tau_z_tot
         self.aero_pitch_torque_uN_mm = tau_y_tot
         self.aero_roll_torque_uN_mm = tau_x_tot
+        self._aero_drag_power_uW = aero_mech_power_uW
+        # Lehmann & Dickinson (1997): ~18% residual non-resilin inertial work + aero drag power / 0.11 IFM metabolic efficiency -> ~24-28 uW hover!
+        self._flight_power_uW = 0.80 * self._flight_power_uW + 0.20 * ((1.18 * aero_mech_power_uW) / 0.11)
         self._aero_body_wrench[0] = f_x_tot
         self._aero_body_wrench[1] = f_y_tot
         self._aero_body_wrench[2] = f_z_tot
@@ -2354,8 +2472,22 @@ class MuJoCoFlyBodyPort:
             v_pit_tgt = -amp_pit * om_eff * x_n
             a_pit_ff = -3.8e-5 * (om_eff * om_eff) * pit_osc
 
+            if self._wing_is_courtship:
+                tau_res_comp_phi = 0.0
+                tau_res_comp_pit = 0.0
+            else:
+                drv_s = self._wing_drive_L if s_i == 0 else self._wing_drive_R
+                clutch_g = float(np.clip(max(abs(self._ifm_x[s_i]), drv_s) / 0.25, 0.0, 1.0))
+                if clutch_g > 0.04 and (abs(self._ifm_x[s_i]) > 0.02 or abs(self._ifm_v[s_i]) > 5.0):
+                    tau_res_comp_phi = -82.0 * clutch_g * (float(q_w[off]) - center)
+                    tau_res_comp_pit = -38.0 * clutch_g * float(q_w[off + 2])
+                else:
+                    tau_res_comp_phi = 0.0
+                    tau_res_comp_pit = 0.0
+
+            # Passive hinge resilin supplies tau_res_comp in qfrc_applied; active IFM supplies exact residual (a_ff - tau_res_comp)!
             self.data.ctrl[self._act_wing[off]] = (
-                a_phi_ff + 2.0 * phi_tgt + 0.030 * v_phi_tgt
+                (a_phi_ff - tau_res_comp_phi) + 2.0 * phi_tgt + 0.030 * v_phi_tgt
                 + 50.0 * (phi_tgt - float(q_w[off])) + 0.055 * (v_phi_tgt - float(v_w[off]))
             )
             self.data.ctrl[self._act_wing[off + 1]] = (
@@ -2363,7 +2495,7 @@ class MuJoCoFlyBodyPort:
                 + 32.0 * (dev_tgt - float(q_w[off + 1])) + 0.040 * (v_dev_tgt - float(v_w[off + 1]))
             )
             self.data.ctrl[self._act_wing[off + 2]] = (
-                a_pit_ff + 1.8 * pit_tgt + 0.020 * v_pit_tgt
+                (a_pit_ff - tau_res_comp_pit) + 1.8 * pit_tgt + 0.020 * v_pit_tgt
                 + 28.0 * (pit_tgt - float(q_w[off + 2])) + 0.030 * (v_pit_tgt - float(v_w[off + 2]))
             )
 
@@ -2467,12 +2599,12 @@ class MuJoCoFlyBodyPort:
         g[:, 0] = 1.48 / (1.0 + np.exp((theta_eff - 76.5) / 14.5))
         # Ch 1: claw_ext (SNpp51)
         g[:, 1] = 1.48 / (1.0 + np.exp((103.5 - theta_eff) / 14.5))
-        # Ch 2: hook_flex (SNpp41)
+        # Ch 2: hook_flex (SNpp41) — Dallmann et al. (Nature 2025) IN09A/19A selective reafference cancellation (Claw Ch 0/1 100% spared!)
         v_flx = np.maximum(0.0, qdot_ft) ** 1.2
-        g[:, 2] = 1.85 * (v_flx / (3.2 ** 1.2 + v_flx))
+        g[:, 2] = (1.85 * (v_flx / (3.2 ** 1.2 + v_flx))) / (1.0 + 4.5 * np.clip(self._active_flex_ec, 0.0, 1.5))
         # Ch 3: hook_ext (SNpp39)
         v_ext = np.maximum(0.0, -qdot_ft) ** 1.2
-        g[:, 3] = 1.85 * (v_ext / (3.2 ** 1.2 + v_ext))
+        g[:, 3] = (1.85 * (v_ext / (3.2 ** 1.2 + v_ext))) / (1.0 + 4.5 * np.clip(self._active_ext_ec, 0.0, 1.5))
         # Ch 4: club (100-400 Hz vibration + bidirectional joint movement)
         club_in = np.abs(qdot_ft) / 6.0 + np.abs(qddot_ft) / 300.0 + 1.35 * self.club_vibration_env
         club_p = club_in ** 1.1
@@ -2643,6 +2775,13 @@ class MuJoCoFlyBodyPort:
         body_pose["jump_force_uN"] = float(self.jump_force_uN)
         body_pose["haltere_coriolis_uN"] = self.haltere_coriolis_uN.astype(np.float32)
         body_pose["haltere_omega_hat_rad_s"] = self._haltere_omega_hat.astype(np.float32)
+        body_pose["resilin_stroke_torque_peak_uN_mm"] = float(self._resilin_stroke_torque_peak_uN_mm)
+        body_pose["flight_power_uW"] = float(self._flight_power_uW)
+        body_pose["leg_power_uW"] = float(self._leg_power_uW)
+        body_pose["muscle_power_uW"] = float(self._flight_power_uW + self._leg_power_uW)
+        body_pose["saccade_omega_ec_rad_s"] = self._saccade_omega_ec.astype(np.float32)
+        body_pose["groom_zone_activity_5"] = self._groom_act_5.astype(np.float32)
+        body_pose["body_dust_5"] = self._body_dust_5.astype(np.float32)
 
         # Physical proboscis extension in [0, 1] directly from 3D rostrum + haustellum unfolding
         ext_ros = float(np.clip(float(prob_ang[0]) / math.radians(74.0), 0.0, 1.0))
@@ -2708,12 +2847,18 @@ class MuJoCoFlyBodyPort:
             spikes_1d = _as_numpy_1d(spikes).astype(np.float64, copy=False)
             counts, ltm_counts, ttm_counts = self._extract_mn_from_spikes(spikes_1d)
 
-        # Peripheral EN00B* (OA-VUM) VNC octopaminergic efferent muscle gain modulation
+        # Peripheral EN00B* (OA-VUM) VNC octopaminergic efferent muscle gain modulation & IN09A/19A premotor rate
         if spikes_1d.size > 0 and self._oa_eff_idx.size > 0:
             valid_oa = self._oa_eff_idx[self._oa_eff_idx < spikes_1d.size]
             oa_hz = (float(np.sum(spikes_1d[valid_oa])) / valid_oa.size) * 1000.0 if valid_oa.size > 0 else 0.0
         else:
             oa_hz = 0.0
+        if spikes_1d.size > 0 and self._in09_19_idx.size > 0:
+            valid_in = self._in09_19_idx[self._in09_19_idx < spikes_1d.size]
+            in_hz = (float(np.sum(spikes_1d[valid_in])) / valid_in.size) * 1000.0 if valid_in.size > 0 else 0.0
+        else:
+            in_hz = 0.0
+        self._in09_19_rate_hz += (1.0 - math.exp(-1.0 / 18.0)) * (in_hz - self._in09_19_rate_hz)
         self._oa_eff_rate_hz += (1.0 - math.exp(-1.0 / 60.0)) * (oa_hz - self._oa_eff_rate_hz)
         oa = float(np.clip(oa_base + (0.55 * (1.0 - math.exp(-self._oa_eff_rate_hz / 25.0)) if octopamine is None else 0.0), 0.0, 1.0))
 
