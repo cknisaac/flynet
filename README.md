@@ -12,17 +12,16 @@ Hook **any input** (camera frames, 2D/3D game screens, stereo audio, odor plumes
 
 Most embodied AI agents start as blank-slate neural networks trained from scratch with millions of gradient updates. **FlyNet starts with a real animal**: the complete single-specimen Janelia `MaleCNS v1.0` electron-microscopy connectome — optic lobes, central brain, intact neck connective (zero female-on-male neck stitching), and ventral nerve cord — paired with a biophysically scaled `0.820 mg` adult male 6-legged body.
 
-Out of the box, your digital fly already has:
-- **Real visual motion & looming detection** (`4,109` photoreceptors → `89,384` graded/spiking optic-lobe neurons → `9,200` Visual Projection Neurons with exact `MaleCNS` EM `ol_intrinsic → VPN` receptive fields).
-- **3D Janelia `.swc` & ROI multi-branch dendritic arbors with `Mg2+` NMDA spikes** (`2,998` 3D `.swc` hub skeletons + `88.4M`-row whole-CNS neuropil ROI parcellation into `4` electrotonic Rall cable branches/neuron with `dNR1/dNR2` NMDA supralinearity).
-- **An internal 360° heading compass with visual landmark learning** (`ER → EPG` anti-Hebbian ring plasticity in the Central Complex).
-- **Active stereo hearing** (Hopf-oscillator arista mechanics tuned to *Drosophila* courtship & acoustic bands).
-- **53-glomerulus olfaction, odor habituation & associative learning** (`4,064` Kenyon Cells, 5-zone subcellular Mushroom Body plasticity, `53,823` Pan-CNS plastic edges across `CX` / `AL` / `VNC`, `PAM` reward & `PPL1` punishment dopamine, and `DPM`/`Orb2` prion long-term memory consolidation).
-- **All 32 *Drosophila* neuropeptide GPCR systems** (burst-frequency Hill `n = 2` dense-core vesicle release + `2–60 s` peptidase decay across `sNPF`, `dNPF`, `PDF`, `AstA/C`, `MIP`, `SIFa`, `Tk`, `DH44/31`, `Lk`, `Proctolin`, `ITP`, `amn`, `dILP2/3/5`, `AKH`, and more).
-- **16-region glial `[K+]_o` buffering, `ATP`/lactate shuttle & `dFB/R5` homeostatic sleep** (`fly.sleep(seconds=...)` toggles the `Sandman` K2P sleep switch, clears `[K+]_o`, and restores `ATP`).
-- **Crop viscera, hunger/thirst hormones, heartbeat & 24h circadian clock** (microliter crop tank, `Piezo` `ENS` stretch satiety, `dILP` / `AKH` / `sNPF` state-dependent reward motivation, `PER/TIM` + `PDF` `s-LNv/DN1p` 24h clock, and dorsal-vessel cardiac hydraulics).
-- **57-DOF whole-body neuromechanics & Dickinson aerodynamics** (`42` leg DOFs + `3` neck gaze DOFs + `6` flapping/courtship wing DOFs + `2` vibrating halteres with real 3D Coriolis gyroscopes + `2` proboscis feeding DOFs + `2` abdomen DOFs).
-- **Optional `25 µs` `Para` `Na+` spike waveforms & ephaptic coupling** (`enable_subms_hh=True` for Hodgkin-Huxley action-potential broadening + sensillum/fascicle ephaptic fields).
+Out of the box, your digital fly (`FlyNet v2.0`) already has:
+- **Unipolar 3-compartment `Soma–Dendrite–SIZ` biophysics & active ion channels** (`I_NaP`, `Ca-α1T` rebound, `DmIh` sag, `GABA_B`/`DmGluRA`/`mAChR-A/B` GPCRs, `Atpα` pump sAHP, dynamic `KCC` $E_{\text{Cl}}$, axo-axonic presynaptic gating, and exact Schur 3D multi-branch `dNR1/dNR2` glutamate-only NMDA dendrites).
+- **Real compound-eye & `92.4k` optic-lobe vision** (`4,109` `R1–R8` photoreceptors with `30,000` microvilli, `70:30` `Rh3–Rh6` pale/yellow color opponency, `DRA` sky polarization, `92,389` active graded/spiking optic-lobe neurons → `9,200` `MaleCNS` EM Visual Projection Neurons, and `Rh2` dorsal ocelli).
+- **An internal 360° heading compass & `FB → FC2` goal memory** (`ER → EPG` anti-Hebbian ring plasticity, locomotion-gated `PEN` angular integration, and `FC2` working-memory goal vectors steering `PFL3/PFL2`).
+- **Active stereo hearing & 3D `1g` graviception** (Hopf-oscillator arista mechanics + `JO-A..F` auditory, wind, and 3D gravitational tilt subpopulations).
+- **Stereo `(2, 53)` `DoOR 2.0` olfaction, 20-sensillum ephaptics & 5-organ 8-chemical taste** (bilateral stereo odor plumes, `V_TEP` sensillum ephaptic lateral inhibition, labellar/tarsal/pharyngeal/wing/ovipositor taste + `ppk23/ppk25` courtship pheromones, and `VP1–VP5` `dT/dt` thermo/hygrosensation).
+- **5-zone Mushroom Body Rescorla–Wagner `RPE`, `cGMP` LTP & spaced `Orb2` prion LTM** (`4,064` KCs, `MBON → FBN → DAN` prediction-error blocking & parallel extinction, `KC → DAN` & `DAN → APL` gates, `Csw/ERK/CREB` spacing vs. `Radish` ARM, and `53,823` Pan-CNS plastic edges).
+- **All 32 *Drosophila* neuropeptide GPCRs, 16-region glial `BBB`/sleep & ectotherm $Q_{10}$ viscera** (per-peptide DCV kinetics, autonomous 3-stage `1 Hz` `R5` / `0.5 Hz` `PES` sleep + `SHY` downscaling, closed-loop `MN9 + MN11/12` cibarial suction, `DH44` post-ingestive caloric sensing, `PPM1201 → FB4` protein hunger, tracheal `DGC` respiration, and ectotherm $Q_{10}$ / `>38.8 °C` $\text{CT}_{\max}$ `[K+]_o` coma).
+- **57-DOF whole-body neuromechanics, `0.05 ms` Machin–Pringle `dSA` flight & `14`-pool `42/42`-DOF legs** (asynchronous `3–12 Hz` `DLMn/DVMn` stretch-activated `~200 Hz` wingbeats, signed `18`-MN sclerite steering, unsteady 6-DOF aerodynamics, `~485 µN` `TTMn` takeoff jump, `MDN` 3D backward walking, and directional $-\hat{\mathbf{n}}$ wall/ceiling adhesion).
+- **Optional `25 µs` `Para` `Na+` spike waveforms & `O(N)` ephaptic coupling** (`enable_subms_hh=True` with live $Q_{10}$ waveform scaling & `[K+]_o` depolarization block).
 - **A built-in virtual optogenetics rig** (`CsChrimson` stimulation, `GtACR1` silencing, and live population electrophysiology).
 
 ---
@@ -71,9 +70,9 @@ Scale seamlessly from rapid laptop prototyping to the entire single-animal `Male
 
 | Preset | Traced Neurons | Optic Lobe | Hardware Target | Best For |
 | :--- | ---: | :--- | :--- | :--- |
-| **`full_malecns`** | **164,587** | Native EM (`4,109` R1–R8 → `89,384` graded/spiking optic lobe) | CUDA GPU (≥4 GB VRAM) | Publication-grade whole-CNS physiology, optogenetics, retinal-to-motor studies |
-| **`fast_75k`** *(default)* | **71,094** | Fast analytical GPU/CPU retina → native `9,200` EM VPNs | Entry-level GPU or desktop CPU | Closed-loop RL, VR arenas, rapid multi-episode conditioning |
-| **`lite_6k`** | **6,461** | Compact canonical retina + sensory → MB/CX/LAL → DN/VNC subcircuit | Any laptop CPU (~200+ sim-Hz) | Unit tests, starter examples, interactive game adapters in seconds |
+| **`full_malecns`** | **164,587** | Native EM (`4,109` R1–R8 → `92,389` active graded/spiking optic lobe) | CUDA GPU (≥4 GB VRAM) | Publication-grade whole-CNS physiology, optogenetics, retinal-to-motor studies |
+| **`fast_75k`** *(default)* | **71,094** | Biophysical `BoxEye` + `ON/OFF` EMD + surround retina → native `9,200` EM VPNs | Entry-level GPU or desktop CPU | Closed-loop RL, VR arenas, rapid multi-episode conditioning |
+| **`lite_6k`** | **7,725** | Compact canonical retina + 53-glom stereo sensory → MB/CX/LAL → 14-pool DN/VNC | Any laptop CPU (~200+ sim-Hz) | Unit tests, starter examples, interactive game adapters in seconds |
 
 Inspect available presets and requirements at runtime with `from flynet import list_presets; print(list_presets())`.
 

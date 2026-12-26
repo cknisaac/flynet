@@ -546,11 +546,15 @@ class SubMsHHEphapticSolver:
         # 3-4. Slow metabotropic receptors, signed GPCRs, mAChR-B & axo-axonic bouton gates
         eng._prepare_modulators_and_metabotropic(tri_ach, tri_gaba, tri_glucl)
 
-        # 5. Dynamic Nernst Cl- reversals + Electrogenic Na+/K+-ATPase pump sAHP
+        # 5. Dynamic Nernst Cl- & K+ reversals + Electrogenic Na+/K+-ATPase pump sAHP + Ectotherm Q10
+        q10 = float(getattr(eng, "q10_kin", 1.0))
         e_glucl_i = -eng.nernst_rtf * torch.log(100.0 / torch.clamp(eng.cl_i, 1.5, 45.0))
         e_gaba_i = -eng.nernst_rtf * torch.log(100.0 / torch.clamp(eng.cl_i + 0.95, 2.0, 46.0))
         eng.e_gaba_vec.copy_(e_gaba_i)
         eng.e_glucl_vec.copy_(e_glucl_i)
+        k_ext_clamped = torch.clamp(eng.k_ext_neuron_mM, 2.5, 45.0)
+        de_k_vec = eng.nernst_rtf * torch.log(k_ext_clamped * (1.0 / 4.5))
+        e_k_vec = self.e_k + de_k_vec
 
         na3 = eng.na_i * eng.na_i * eng.na_i
         i_pump_out = eng.ipump_max * torch.clamp(na3 / (na3 + eng.na_k3) - eng.na_phi_rest, min=0.0)
@@ -581,13 +585,13 @@ class SubMsHHEphapticSolver:
 
         ge_base = eng.ge_bg + eng.g_tonic + eng._ge_mod
         g_d_const = g_ld_eff + ge_base + eng.gi_bg + eng._ggap_d_tot + eng.g_c
-        i_d_const = g_ld_el_eff + eng.gi_bg * e_gaba_i + eng._igap_d - 0.40 * i_pump_out
+        i_d_const = g_ld_el_eff + 0.55 * g_ld_eff * de_k_vec + eng.gi_bg * e_gaba_i + eng._igap_d - 0.40 * i_pump_out
         if tree_active:
             g_d_const = g_d_const + eng._tree_g_eff
             i_d_const = i_d_const + eng._tree_i_rev
 
         g_s_const = eng.g_ls + eng._ggap_s_tot + eng.g_c
-        i_s_const = eng.g_ls_el + eng._igap_s - 0.60 * i_pump_out
+        i_s_const = eng.g_ls_el + 0.60 * eng.g_ls * de_k_vec + eng._igap_s - 0.60 * i_pump_out
         i_soma_rhs_const = eng.g_lsoma_el
         if eng._has_ext_input:
             i_d_const = i_d_const + eng._ext_i_d_pA
@@ -610,7 +614,38 @@ class SubMsHHEphapticSolver:
         self._last_spike_offset_col.fill_(-1.0)
 
         e_na = self.e_na
-        e_k = self.e_k
+        e_k = e_k_vec
+        dt_sub_kin = dt_sub * q10
+        if abs(q10 - 1.0) > 1e-3:
+            q_ach_s = self.q_ach_sub ** q10
+            q_gaba_s = self.q_gaba_vec_sub.pow(q10)
+            q_glucl_s = self.q_glucl_sub ** q10
+            q_ma_s = self.q_ma_sub ** q10
+            q_ha_s = self.q_ha_sub ** q10
+            q_shab_s = self.q_shab_sub ** q10
+            q_nap_s = self.q_nap_sub ** q10
+            q_cat_m_s = self.q_cat_m_sub ** q10
+            q_cat_h_s = self.q_cat_h_sub ** q10
+            q_cal_s = self.q_cal_sub ** q10
+            q_ih_s = self.q_ih_sub ** q10
+            q_bk_s = self.q_bk_sub ** q10
+            q_dsk_s = self.q_dsk_sub ** q10
+            q_kcnq_s = self.q_kcnq_sub ** q10
+        else:
+            q_ach_s = self.q_ach_sub
+            q_gaba_s = self.q_gaba_vec_sub
+            q_glucl_s = self.q_glucl_sub
+            q_ma_s = self.q_ma_sub
+            q_ha_s = self.q_ha_sub
+            q_shab_s = self.q_shab_sub
+            q_nap_s = self.q_nap_sub
+            q_cat_m_s = self.q_cat_m_sub
+            q_cat_h_s = self.q_cat_h_sub
+            q_cal_s = self.q_cal_sub
+            q_ih_s = self.q_ih_sub
+            q_bk_s = self.q_bk_sub
+            q_dsk_s = self.q_dsk_sub
+            q_kcnq_s = self.q_kcnq_sub
         e_ca = eng.e_ca
         e_h = eng.e_h
         na_vh_m = float(p["na_v_half_m_mv"])
@@ -665,8 +700,8 @@ class SubMsHHEphapticSolver:
         # 7. `substeps` x `25 us` Rush-Larsen HH + Substep Rectifying Gap + Ephaptic + 3-Comp Solve
         for k in range(n_sub):
             if tree_active:
-                eng.g_ach_ext.mul_(self.q_ach_sub).add_(self._tri_ach_sub)
-                eng.g_gaba_ext.mul_(self.q_gaba_vec_sub).add_(self._tri_gaba_sub)
+                eng.g_ach_ext.mul_(q_ach_s).add_(self._tri_ach_sub)
+                eng.g_gaba_ext.mul_(q_gaba_s).add_(self._tri_gaba_sub)
                 g_ach_d = eng.g_ach_ext
                 g_gaba_d = eng.g_gaba_ext
                 g_glucl_d = self._tri_glucl_sub
@@ -675,16 +710,16 @@ class SubMsHHEphapticSolver:
                 eng.g_gaba.copy_(br_gaba_sum + eng.g_gaba_ext)
                 eng.g_glucl.copy_(br_glucl_sum)
             else:
-                eng.g_ach.mul_(self.q_ach_sub).add_(self._tri_ach_sub)
-                eng.g_gaba.mul_(self.q_gaba_vec_sub).add_(self._tri_gaba_sub)
-                eng.g_glucl.mul_(self.q_glucl_sub).add_(self._tri_glucl_sub)
+                eng.g_ach.mul_(q_ach_s).add_(self._tri_ach_sub)
+                eng.g_gaba.mul_(q_gaba_s).add_(self._tri_gaba_sub)
+                eng.g_glucl.mul_(q_glucl_s).add_(self._tri_glucl_sub)
                 g_ach_d = eng.g_ach
                 g_gaba_d = eng.g_gaba
                 g_glucl_d = eng.g_glucl
 
-            eng.g_bk.mul_(self.q_bk_sub)
-            eng.g_dsk.mul_(self.q_dsk_sub)
-            eng.g_kcnq.mul_(self.q_kcnq_sub)
+            eng.g_bk.mul_(q_bk_s)
+            eng.g_dsk.mul_(q_dsk_s)
+            eng.g_kcnq.mul_(q_kcnq_s)
 
             vs = eng._v_s
             vd = eng._v_d
@@ -704,45 +739,45 @@ class SubMsHHEphapticSolver:
                 self._ggap_s_rect_sub.squeeze(1).index_add_(0, eng.rect_s_v, g_r)
                 self._ggap_s_rect_sub.squeeze(1).index_add_(0, eng.rect_s_u, g_r)
 
-            # Fast SIZ Para (DmNav) & Shab/Shaw Kv Rush-Larsen updates
+            # Fast SIZ Para (DmNav) & Shab/Shaw Kv Rush-Larsen updates (Q10 temperature-scaled!)
             m_inf = torch.sigmoid((v_eff - na_vh_m) * na_inv_km)
             tau_m = na_tm_min + na_tm_span * torch.sigmoid(-(v_eff - na_tm_v) * na_tm_inv_k)
-            self.m_na.sub_(m_inf).mul_(torch.exp(-dt_sub / tau_m)).add_(m_inf)
+            self.m_na.sub_(m_inf).mul_(torch.exp(-dt_sub_kin / tau_m)).add_(m_inf)
 
             h_inf = torch.sigmoid(-(v_eff - na_vh_h) * na_inv_kh)
             tau_h = na_th_min + na_th_span * torch.sigmoid(-(v_eff - na_th_v) * na_th_inv_k)
-            self.h_na.sub_(h_inf).mul_(torch.exp(-dt_sub / tau_h)).add_(h_inf)
+            self.h_na.sub_(h_inf).mul_(torch.exp(-dt_sub_kin / tau_h)).add_(h_inf)
 
             n_inf = torch.sigmoid((v_eff - kv_vh_n) * kv_inv_kn)
             tau_n = kv_tn_min + kv_tn_span * torch.sigmoid(-(v_eff - kv_tn_v) * kv_tn_inv_k)
-            self.n_kv.sub_(n_inf).mul_(torch.exp(-dt_sub / tau_n)).add_(n_inf)
+            self.n_kv.sub_(n_inf).mul_(torch.exp(-dt_sub_kin / tau_n)).add_(n_inf)
 
             hkv_inf = kv_h_floor + kv_h_span * torch.sigmoid(-(v_eff - kv_vh_h) * kv_inv_kh)
             tau_hkv = kv_th_min + kv_th_span * torch.sigmoid(-(v_eff - kv_th_v) * kv_th_inv_k)
-            self.h_kv.sub_(hkv_inf).mul_(torch.exp(-dt_sub / tau_hkv)).add_(hkv_inf)
+            self.h_kv.sub_(hkv_inf).mul_(torch.exp(-dt_sub_kin / tau_hkv)).add_(hkv_inf)
 
             # Somatodendritic Shal, Shab, Ca-alpha1T, Dmca1D, DmIh & SIZ I_NaP
             ma_inf = torch.sigmoid((vd - eng.shal_v_half_m) * eng.shal_inv_k_m)
             ha_inf = torch.sigmoid(-(vd - eng.shal_v_half_h) * eng.shal_inv_k_h)
-            eng.m_a.sub_(ma_inf).mul_(self.q_ma_sub).add_(ma_inf)
-            eng.h_a.sub_(ha_inf).mul_(self.q_ha_sub).add_(ha_inf)
+            eng.m_a.sub_(ma_inf).mul_(q_ma_s).add_(ma_inf)
+            eng.h_a.sub_(ha_inf).mul_(q_ha_s).add_(ha_inf)
 
             ms_inf = torch.sigmoid((vd - eng.shab_v_half) * eng.shab_inv_k)
-            eng.m_shab.sub_(ms_inf).mul_(self.q_shab_sub).add_(ms_inf)
+            eng.m_shab.sub_(ms_inf).mul_(q_shab_s).add_(ms_inf)
 
             mn_inf = torch.sigmoid((vs - eng.nap_v_half) * eng.nap_inv_k)
-            eng.m_nap.sub_(mn_inf).mul_(self.q_nap_sub).add_(mn_inf)
+            eng.m_nap.sub_(mn_inf).mul_(q_nap_s).add_(mn_inf)
 
             mct_inf = torch.sigmoid((vd - eng.cat_v_half_m) * eng.cat_inv_k_m)
             hct_inf = torch.sigmoid(-(vd - eng.cat_v_half_h) * eng.cat_inv_k_h)
-            eng.m_cat.sub_(mct_inf).mul_(self.q_cat_m_sub).add_(mct_inf)
-            eng.h_cat.sub_(hct_inf).mul_(self.q_cat_h_sub).add_(hct_inf)
+            eng.m_cat.sub_(mct_inf).mul_(q_cat_m_s).add_(mct_inf)
+            eng.h_cat.sub_(hct_inf).mul_(q_cat_h_s).add_(hct_inf)
 
             mcl_inf = torch.sigmoid((vd - eng.cal_v_half) * eng.cal_inv_k)
-            eng.m_cal.sub_(mcl_inf).mul_(self.q_cal_sub).add_(mcl_inf)
+            eng.m_cal.sub_(mcl_inf).mul_(q_cal_s).add_(mcl_inf)
 
             rh_inf = torch.sigmoid(-(vd - eng.ih_v_half) * eng.ih_inv_k)
-            eng.r_ih.sub_(rh_inf).mul_(self.q_ih_sub).add_(rh_inf)
+            eng.r_ih.sub_(rh_inf).mul_(q_ih_s).add_(rh_inf)
 
             g_na = self.gbar_na * (self.m_na * self.m_na * self.m_na) * self.h_na + eng.gbar_nap * eng.m_nap
             n2 = self.n_kv * self.n_kv
@@ -787,7 +822,8 @@ class SubMsHHEphapticSolver:
                 )
                 # Include GluCla in lamina cartridge extracellular current balance!
                 i_lam_in = g_ach_m * (-vd_m) + i_ext_d_m + g_gaba_m * (e_gaba_m - vd_m) + g_glucl_m * (e_glucl_m - vd_m)
-                i_axon_in = g_na_m * (e_na - vs_m) + g_kv_m * (e_k - vs_m)
+                e_k_m = e_k.squeeze(1).index_select(0, e_idx)
+                i_axon_in = g_na_m * (e_na - vs_m) + g_kv_m * (e_k_m - vs_m)
 
                 i_in_m = torch.where(
                     self._eph_is_sens,

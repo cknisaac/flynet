@@ -504,7 +504,8 @@ class MaleCNSEngine:
         self.preset: PresetName = preset if preset is not None else cfg.preset
         dev_arg = device if device is not None else cfg.device
         if isinstance(dev_arg, str) and dev_arg.lower() == "auto":
-            self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+            use_cuda = (self.preset != "lite_6k") and torch.cuda.is_available()
+            self.device = torch.device("cuda" if use_cuda else "cpu")
         else:
             self.device = torch.device(dev_arg)
 

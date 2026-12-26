@@ -642,6 +642,13 @@ class WorldAndNaturalRLPort:
             r_spec = odor.get("right", odor.get("R"))
             self._parse_single_side_odor(l_spec, s_pos[0], s_neg[0])
             self._parse_single_side_odor(r_spec, s_pos[1], s_neg[1])
+        elif (
+            isinstance(odor, (tuple, list))
+            and len(odor) == 2
+            and (isinstance(odor[0], Mapping) or isinstance(odor[1], Mapping) or odor[0] is None or odor[1] is None)
+        ):
+            self._parse_single_side_odor(odor[0], s_pos[0], s_neg[0])
+            self._parse_single_side_odor(odor[1], s_pos[1], s_neg[1])
         elif not isinstance(odor, Mapping):
             arr = np.asarray(odor, dtype=np.float64)
             if arr.ndim == 2 and arr.shape[0] == 2:

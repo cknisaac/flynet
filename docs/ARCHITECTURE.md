@@ -1,6 +1,6 @@
 # FlyNet Architecture Deep Dive
 
-This document details the biological, anatomical, biophysical, and biomechanical architecture of **`FlyNet` v1.0** — a single-specimen whole-organism *Drosophila melanogaster* simulator grounded in the Janelia **`MaleCNS v1.0`** electron-microscopy connectome (`164,587` traced neurons) and a Froude-scaled `0.820 mg` adult male 6-legged `MuJoCo` body.
+This document details the biological, anatomical, biophysical, and biomechanical architecture of **`FlyNet` v2.0** — a single-specimen whole-organism *Drosophila melanogaster* simulator grounded in the Janelia **`MaleCNS v1.0`** electron-microscopy connectome (`164,587` traced neurons) and a Froude-scaled `0.820 mg` `57-DOF` adult male 6-legged `MuJoCo` body.
 
 ---
 
@@ -155,7 +155,7 @@ When using `body="mujoco_treadmill"` or `body="mujoco_terrain"`, the VNC control
 | Six legs combined mass fraction | `10.98%` (`T1`: `1.72 mm`, `T2`: `2.05 mm`, `T3`: `2.481 mm`) |
 | Single-leg peak isometric force | `140.0 µN` (recommended actuation threshold `~35.0 µN`) |
 | Male dimorphism | `11` T1 sex-comb bristles per foreleg |
-| Classified leg motor neurons (`MNs`) | `387` across `T1_L, T2_L, T1_R, T2_R, T3_L, T3_R` (`Ti_ext`, `Ti_flex`, `Tr_dep`, `Tr_lev`, `Ta_dep`, `Ta_lev`, `LTM`) partitioned into **Slow / Intermediate / Fast (`S/I/F`)** recruitment tiers (Azevedo et al., 2020) |
+| Classified leg motor neurons (`MNs`) | `387+` across `T1_L, T2_L, T1_R, T2_R, T3_L, T3_R` spanning all **`14` anatomical pools** (`Tr_dep`, `Tr_lev`, `Ti_flex`, `Ti_ext`, `Ta_dep`, `Ta_lev`, `LTM`, `ThC_prom`, `ThC_rem`, `ThC_add`, `ThC_rot_ant`, `ThC_rot_post`, `Fe_red`, `TTM_jump`) across **Slow / Intermediate / Fast (`S/I/F`)** recruitment tiers (Azevedo et al., 2020), driving all `42/42` leg DOFs independently plus `~485 µN` `TTMn` escape jumps and directional $-\hat{\mathbf{n}}$ wall/ceiling adhesion |
 | Mapped 10-channel leg sensory neurons | `4,147` (`NOMPC`/`Piezo` Femoral Chordotonal Organ `FeCO`: `claw_flex`, `claw_ext`, `hook_flex`, `hook_ext`, `club`, plus `hp_cx`, `hp_tr`, `cs_load`, `tactile_ta`, `bristle`) |
 | Presynaptic sensory gating interneurons | `1,079` GABAergic `IN19A/09A` neurons (`54,389` synapses) suppressing self-generated reafference during active leg swing |
 
@@ -167,4 +167,4 @@ All three presets expose the **exact same `FlyNet` Python API, sensory ports, mo
 
 1. **`full_malecns` (`164,587` neurons)**: Loads the complete `6,156,022`-synapse sparse graph including all `4,109` photoreceptors and `~89,384` graded/spiking optic-lobe neurons. Best run on CUDA GPUs.
 2. **`fast_75k` (`~75,000` neurons)**: Preserves the entire central brain, Mushroom Body, Central Complex, intact neck connective, and VNC at full EM resolution, while replacing the early lamina/medulla pixel-level layers with a fast analytical retinotopic stage that directly drives the native `9,200` EM Visual Projection Neurons (`LC4`, `LC10`, `LPLC`, `MeTu`, `LPTC`).
-3. **`lite_6k` (`~6,000` neurons)**: Extracts a balanced, anatomically verified canonical subcircuit spanning vision, stereo hearing, 51-glomerulus olfaction, sparse KCs/MBONs/DANs/APL/DPM, `EPG` compass, key steering/escape DNs, and leg/wing/proboscis motor pools. Runs at interactive speed on any laptop CPU while faithfully demonstrating every behavioral and learning mechanism in the SDK.
+3. **`lite_6k` (`7,725` neurons)**: Extracts a balanced, anatomically verified canonical subcircuit spanning vision, stereo hearing, 53-glomerulus stereo olfaction, 5-organ taste, sparse KCs/MBONs/DANs/APL/DPM, `EPG`/`FC2` compass & goal memory, key steering/escape DNs, and all 14 leg/wing/proboscis motor pools. Runs at interactive speed on any laptop CPU while faithfully demonstrating every behavioral and learning mechanism in the SDK.
