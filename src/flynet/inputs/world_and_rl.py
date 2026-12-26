@@ -1,27 +1,39 @@
-"""Multi-modal chemosensory, thermo/hygro, tactile, and natural sensory RL port for FlyNet.
+"""Multi-modal stereo olfaction (53 glom + 20-sensillum V_TEP ephaptics), 5-organ 8-chemical taste,
+7-subpopulation thermo/hygro, somatotopic mechanoreception & natural sensory RL port for FlyNet (v2.0).
 
-Implements `WorldAndNaturalRLPort`:
-  1. **51-Glomerulus Nagel-Wilson Kinetic Olfaction**:
-     - Two-step receptor binding + Ca2+/Orco Weber-Fechner adaptation ODE (`R*`) +
-       35 ms differentiating filter across all 51 *Drosophila* olfactory glomeruli.
-     - Built-in dictionary of 14 real biological odorant profiles from Hallem & Carlson (2006)
-       and DoOR 2.0 (Münch & Galizia 2016): `"apple_cider_vinegar"`, `"banana_isoamyl_acetate"`,
-       `"ethyl_acetate"`, `"ethyl_butyrate"`, `"benzaldehyde"`, `"3_octanol"`,
-       `"4_methylcyclohexanol"`, `"geosmin"`, `"CO2"`, `"cVA_pheromone"`, `"ethanol"`, `"yeast"`,
-       `"acetic_acid"`, `"putrescine"`.
-     - Also accepts direct glomerulus names (`"DM1"`, `"DA1"`, `"DL5"`, `"V"`, `"VA1v"`, `"DC2"`,
-       with or without `"ORN_"` prefix) OR raw `(51,)` numpy arrays.
-  2. **Thermo/Hygro (`VP1-VP5`) & Tactile (`LgAG` / bristles)**:
-     - Encodes `temperature_c` (cold `VP3` `< 20 C`, warm `VP2` `> 26 C`, cooling `VP1`),
-       `humidity_rel` (`VP4` dry / `VP5` moist), and 6-leg external `tactile` contacts.
-  3. **Natural Sensory Reinforcement Learning (`GRN / Nociceptor -> SEZ -> PAM / PPL1`)**:
-     - Strictly biophysical conductance-based sensory pathways (ZERO artificial weight hacking):
-       * Appetitive (`sugar > 0` or `water > 0`): excites `"GRN_sweet"` / `"GRN_water"` primary
-         gustatory afferents and recruits the disynaptic `"SEZ"` appetitive relay onto `"PAM"`
-         reward dopamine neurons (Burke et al. 2012; Huetteroth et al. 2015).
-       * Aversive (`bitter > 0`, `heat_nociception > 0`, or `temperature_c >= 35.0`): excites
-         `"GRN_bitter"` / `"nociceptor"` primary afferents and ascending aversive relays onto
-         `"PPL1"` punishment dopamine neurons (Galili et al. 2014; Masek et al. 2015).
+Implements `WorldAndNaturalRLPort` (v2.0):
+  1. **Bilateral Stereo `(2, 53)` `[Left, Right]` Olfaction (`DoOR 2.0` + 20-Sensillum Ephaptics)**:
+     - Covers all **53 MaleCNS v1.0 `ORN_*` glomeruli** (`ORN_VM6l`, `ORN_VM6m`, `ORN_VM6v` distinct!),
+       preserving Gaudry et al. (*Nature* 2013) stereo osmotropotaxis and Kadakia et al. (*Nature* 2022)
+       bilateral odor-packet motion correlation.
+     - Receptor-class-specific transduction kinetics:
+         * `Or/Orco`: exact Gorur-Shandilya Weber-Fechner integral `Ca2+` adaptation + `35 ms`
+           differentiating filter (fixing v1.0's `4x` recovery leak and spurious Cl- `g_inh`).
+         * `Ir8a/Ir25a` (`VL2a/p, VM1, VM4, VC5, DP1l/m, DC4, DL2d/v, VL1, VM6l/m/v`): non-adapting
+           tonic acid/amine/ammonia integrators (Cao et al. *Curr. Biol.* 2016; Vulpe et al. 2021).
+         * `Gr21a/Gr63a` (`V` `CO2`): low-adaptation tonic alarm kinetics.
+     - Analytic `1 ms` **20-sensillum transepithelial potential (`V_TEP`) ephaptic lateral inhibition**
+       with Zhang et al. (*Nat. Commun.* 2019) morphometric `A > B` asymmetry (`w_A = 1.80 > w_B = 1.00`),
+       sharing the exact Couto et al. (2005) / Task et al. (2022) `OLFACTORY_SENSILLA_MAP` with
+       `SubMsHHEphapticSolver` (`at1` `DA1` solitary!).
+     - Built-in dictionary of **42 biological odorant profiles** (`DoOR 2.0` + deorphanized `Ir`/`Amt`/
+       pheromone ligands) covering **100% (`53/53`)** of MaleCNS olfactory glomeruli.
+  2. **5-Organ 8-Chemical Somatotopic Gustation, Contact Pheromones (`ppk23/ppk25`) & Modality-Partitioned RL**:
+     - Routes 8 chemical tastants (`sugar, water, salt_mM` biphasic, `bitter`, `sour_acid`,
+       `amino_acid`, `fatty_acid`, `carbonation`) with `OBP49a` peripheral bitter-on-sweet inhibition
+       (Jeong et al. *Neuron* 2013) and `>300 mOsm` osmotic water inhibition (Cameron et al. *Nature* 2010)
+       across all **5 MaleCNS gustatory organs** (`tarsal LgLG/LgAG`, `labellar LB1..4`, `taste-peg tpGRN`,
+       `pharyngeal PhG1..16`, `wing WG1..4`; Tastekin et al. *Cell* 2026).
+     - Fixes v1.0 cross-modality miswirings: routes `female_pheromone_7_11_hd` / `male_pheromone_7_t`
+       exclusively onto `idx_pheromone_F` (`ppk25+`) / `idx_pheromone_M` (`ppk23+`), routes 6-leg
+       `tactile` strictly per-leg onto `SNta*` (`tactile_ta`), deletes indiscriminate `idx_AN` (`1,846`)
+       and valence-collapsed `idx_SEZ` (`2,164`) broadcasts, and partitions sub-saturating ascending US
+       drives across `PAM_sweet_STM`, `PAM_water` (`PAM04`), and `PPL1_punish` (sparing `PAM11` alpha1
+       LTM for post-ingestive `Dh44` caloric absorption!).
+  3. **7-Population `VP` Phasic-Tonic Thermo/Hygro (`0.06 C/s` `dT/dt` Sensitivity)**:
+     - Splits opponent dry (`HRN_VP1d`, `HRN_VP4`), moist (`HRN_VP1l`, `HRN_VP5`), evaporative
+       hygrocooling (`TRN_VP1m`), aristal warm (`TRN_VP2`), and aristal cooling (`TRN_VP3a`, `TRN_VP3b`)
+       populations (Marin et al. 2020; Budelli et al. 2019; Alpert et al. 2020).
 """
 from __future__ import annotations
 
@@ -31,11 +43,14 @@ from typing import Any, Mapping, Sequence
 
 import numpy as np
 
+from flynet.core.subms_hh_ephaptic import OLFACTORY_SENSILLA_MAP
+from flynet.data.loader import LEG_NAMES_6
+
 # ---------------------------------------------------------------------------
-# Canonical 51 Drosophila Olfactory Glomeruli & DoOR 2.0 / Hallem-Carlson Profiles
+# Canonical 53 MaleCNS v1.0 Olfactory Glomeruli (VM6l, VM6m, VM6v segregated!)
 # ---------------------------------------------------------------------------
 
-CANONICAL_51_GLOMERULI: tuple[str, ...] = (
+CANONICAL_53_GLOMERULI: tuple[str, ...] = (
     "D", "DA1", "DA2", "DA3", "DA4l", "DA4m",
     "DC1", "DC2", "DC3", "DC4",
     "DL1", "DL2d", "DL2v", "DL3", "DL4", "DL5",
@@ -45,18 +60,33 @@ CANONICAL_51_GLOMERULI: tuple[str, ...] = (
     "VA1d", "VA1v", "VA2", "VA3", "VA4", "VA5", "VA6", "VA7l", "VA7m",
     "VC1", "VC2", "VC3", "VC4", "VC5",
     "VL1", "VL2a", "VL2p",
-    "VM1", "VM2", "VM3", "VM4", "VM5d", "VM5v", "VM6", "VM7d", "VM7v",
+    "VM1", "VM2", "VM3", "VM4", "VM5d", "VM5v", "VM6l", "VM6m", "VM6v", "VM7d", "VM7v",
 )
-assert len(CANONICAL_51_GLOMERULI) == 51
-GLOM_TO_IDX: dict[str, int] = {g: i for i, g in enumerate(CANONICAL_51_GLOMERULI)}
-_GLOM_LOWER_TO_IDX: dict[str, int] = {g.lower(): i for i, g in enumerate(CANONICAL_51_GLOMERULI)}
+assert len(CANONICAL_53_GLOMERULI) == 53
+
+# Backward-compatible 51-glomerulus tuple alias
+CANONICAL_51_GLOMERULI: tuple[str, ...] = (
+    *CANONICAL_53_GLOMERULI[:48],
+    "VM6",
+    *CANONICAL_53_GLOMERULI[51:],
+)
+
+GLOM_TO_IDX: dict[str, int] = {g: i for i, g in enumerate(CANONICAL_53_GLOMERULI)}
+_GLOM_LOWER_TO_IDX: dict[str, int] = {g.lower(): i for i, g in enumerate(CANONICAL_53_GLOMERULI)}
+
+# Ionotropic Receptor (`Ir8a` / `Ir25a` / `Amt`) non-adapting tonic glomeruli (Cao et al. 2016; Task et al. 2022)
+IR_TONIC_GLOMERULI: frozenset[str] = frozenset({
+    "DC4", "DL2d", "DL2v", "DP1l", "DP1m", "VC5", "VL1", "VL2a", "VL2p",
+    "VM1", "VM4", "VM6l", "VM6m", "VM6v",
+})
 
 # Clean-air spontaneous firing rates (Hz) per glomerulus (Hallem & Carlson 2006; Wilson 2013)
 GLOM_SPONTANEOUS_HZ: dict[str, float] = {
     "DA2": 2.0, "V": 3.5, "DC4": 3.5, "DL4": 3.0, "DA4l": 3.5, "DA4m": 3.5, "VA5": 3.0,
     "DM1": 8.0, "DM2": 10.5, "DM3": 8.5, "DM4": 9.0, "DM5": 7.5, "DM6": 7.0,
     "VA2": 9.5, "VA3": 7.0, "VA4": 6.5, "VA6": 6.0, "VA7l": 6.0, "VA7m": 6.5,
-    "VM2": 7.5, "VM3": 7.0, "VM5d": 8.5, "VM5v": 7.0, "VM6": 6.2, "VM7d": 9.0, "VM7v": 8.0,
+    "VM2": 7.5, "VM3": 7.0, "VM5d": 8.5, "VM5v": 7.0,
+    "VM6l": 6.0, "VM6m": 6.2, "VM6v": 6.8, "VM7d": 9.0, "VM7v": 8.0,
     "DC1": 7.5, "DC2": 6.5, "DL1": 7.0, "DL2d": 5.5, "DL2v": 5.5, "DL5": 6.5, "D": 7.0,
     "VC1": 6.5, "VC2": 8.0, "VC3": 8.5, "VC4": 7.0, "DA3": 6.5,
     "VA1v": 16.0, "DA1": 12.0, "VA1d": 13.0, "DL3": 10.0, "DC3": 8.5,
@@ -64,17 +94,18 @@ GLOM_SPONTANEOUS_HZ: dict[str, float] = {
     "DP1l": 6.0, "DP1m": 7.5, "VC5": 5.5,
 }
 
-# 14 Real Biological Odorant Profiles (Hallem & Carlson 2006; Münch & Galizia 2016 DoOR 2.0)
-# Positive affinities = agonist excitation; negative affinities = inhibitory off-target suppression!
+# 42 Literature-Verified Biological Odorant Profiles (DoOR 2.0 Münch & Galizia 2016; Hallem & Carlson 2006;
+# Silbering et al. 2011; Ronderos et al. 2014; Dweck et al. 2015; Vulpe et al. 2021; Task et al. 2022)
+# Covers 100% (53 / 53) of MaleCNS olfactory glomeruli!
 BIOLOGICAL_ODOR_PROFILES: dict[str, dict[str, float]] = {
     "apple_cider_vinegar": {
         "DM1": 0.95, "DM2": 0.85, "DM4": 0.82, "VA2": 0.78, "VM2": 0.68,
         "DP1m": 0.58, "DP1l": 0.52, "VM7d": 0.50, "VM7v": 0.44, "VC3": 0.42,
-        "DM3": 0.38, "VM5d": 0.36, "DA2": -0.22,
+        "DM3": 0.38, "VM5d": 0.36, "DC4": 0.48, "DA2": -0.22,
     },
     "banana_isoamyl_acetate": {
         "DM2": 0.94, "DM3": 0.88, "VM5d": 0.82, "DM6": 0.76, "DM1": 0.72,
-        "VM7d": 0.68, "VA2": 0.64, "VC3": 0.52, "VM2": 0.46, "VM5v": 0.44,
+        "VM7d": 0.68, "VA2": 0.64, "VC3": 0.52, "VM2": 0.46, "VM5v": 0.44, "VA3": 0.38,
     },
     "ethyl_acetate": {
         "DM1": 0.96, "DM4": 0.88, "DM2": 0.78, "VA2": 0.68, "VM7d": 0.56,
@@ -82,21 +113,81 @@ BIOLOGICAL_ODOR_PROFILES: dict[str, dict[str, float]] = {
     },
     "ethyl_butyrate": {
         "DM2": 0.96, "VM5d": 0.90, "VM5v": 0.84, "DM1": 0.78, "DM6": 0.72,
-        "VA2": 0.68, "DM3": 0.58, "VC3": 0.50, "VM2": 0.44,
+        "VA2": 0.68, "DM3": 0.58, "VC3": 0.50, "VM2": 0.44, "VA4": 0.40,
+    },
+    "ethyl_hexanoate": {
+        "DM2": 0.95, "VM5d": 0.88, "DM3": 0.76, "VM2": 0.68, "VA6": 0.52, "VC4": 0.48,
+    },
+    "pentyl_acetate": {
+        "DM3": 0.92, "DM2": 0.86, "VM5v": 0.80, "DA4l": 0.62, "VA3": 0.58, "VM7d": 0.64,
+    },
+    "propyl_acetate": {
+        "DM4": 0.92, "DM1": 0.88, "DM2": 0.76, "VM7d": 0.62, "VA2": 0.54,
+    },
+    "geranyl_acetate": {
+        "VA6": 0.95, "DM3": 0.52, "VA4": 0.74, "VM7v": 0.48, "D": 0.44,
+    },
+    "methyl_salicylate": {
+        "DL1": 0.94, "VC2": 0.72, "DA4m": 0.58, "VA7m": 0.54, "DM2": -0.25,
     },
     "benzaldehyde": {
         "DC2": 0.90, "DL1": 0.86, "DL5": 0.80, "DM5": 0.68, "VA3": 0.62,
-        "DL4": 0.42, "VA5": 0.38, "VC3": 0.36,
-        # Classic Hallem & Carlson (2006) inhibitory off-target suppression below spontaneous baseline
+        "DL4": 0.42, "VA5": 0.38, "VC3": 0.36, "DA4l": 0.44,
         "DM4": -0.65, "VA2": -0.55, "VM2": -0.45,
     },
     "3_octanol": {
         "DC2": 0.92, "DM3": 0.84, "VM2": 0.76, "VM3": 0.70, "DL1": 0.64,
         "DM6": 0.58, "VA7l": 0.50, "VC1": 0.46, "DL5": 0.42, "DM2": 0.38,
     },
+    "1_octen_3_ol": {
+        "DC1": 0.92, "DC2": 0.86, "VA7m": 0.74, "DA4m": 0.66, "DL5": 0.54, "VC3": 0.48,
+    },
+    "1_hexanol": {
+        "DM2": 0.86, "VC3": 0.88, "VM5v": 0.78, "DL5": 0.74, "DA3": 0.62, "VA3": 0.52, "VM3": 0.64,
+    },
+    "2_heptanone": {
+        "VM7d": 0.94, "DM3": 0.86, "VM2": 0.80, "VC1": 0.72, "VA4": 0.66, "DA4l": 0.54,
+    },
+    "2_butanone": {
+        "VM7d": 0.90, "DM1": 0.74, "DM4": 0.70, "VC2": 0.52,
+    },
+    "diacetyl": {
+        "VA2": 0.96, "DM1": 0.62, "VM2": 0.54, "VM7v": 0.58,
+    },
+    "acetoin": {
+        "VA2": 0.92, "DM4": 0.58, "DP1m": 0.46, "VC3": 0.40,
+    },
     "4_methylcyclohexanol": {
         "DC2": 0.86, "VM2": 0.82, "DM2": 0.74, "DL1": 0.68, "VC2": 0.64,
         "DM3": 0.58, "VA6": 0.54, "DM5": 0.48, "VM3": 0.42, "DL5": 0.36,
+    },
+    "farnesol": {
+        # Citrus peel Or83c -> DC3 labeled-line attractant (Ronderos et al. 2014)
+        "DC3": 0.97, "DA3": 0.24, "D": 0.30,
+    },
+    "linalool": {
+        # Or69a -> D floral/kairomone terpene alcohol (Lebreton et al. 2017)
+        "D": 0.94, "DC1": 0.68, "VA7l": 0.56, "VA5": 0.48, "VC1": 0.52,
+    },
+    "limonene": {
+        # Citrus Or19a -> DC1 oviposition attractant (Dweck et al. 2013)
+        "DC1": 0.96, "D": 0.54, "DA4m": 0.42, "VA7m": 0.38,
+    },
+    "alpha_pinene": {
+        "DC1": 0.84, "D": 0.66, "DA4l": 0.58, "VA7m": 0.62, "DL4": 0.48,
+    },
+    "beta_caryophyllene": {
+        "DC1": 0.90, "VA7m": 0.72, "DA4m": 0.56, "DA3": 0.44,
+    },
+    "4_ethylguaiacol": {
+        # Yeast phenolic Or71a -> VC2 antioxidant marker (Dweck et al. 2015)
+        "VC2": 0.96, "VC1": 0.68, "VA7l": 0.78, "VA4": 0.44,
+    },
+    "fenchone": {
+        "VC1": 0.94, "VA7l": 0.64, "VA5": 0.58, "DL4": 0.52,
+    },
+    "2_methylphenol": {
+        "VA7l": 0.95, "VC1": 0.74, "DA3": 0.68, "DL4": 0.54,
     },
     "geosmin": {
         # Labeled-line toxic mold channel Or56a -> DA2 (Stensmyr et al. 2012)
@@ -107,8 +198,52 @@ BIOLOGICAL_ODOR_PROFILES: dict[str, dict[str, float]] = {
         "V": 0.98, "DC4": 0.20, "DM1": -0.18,
     },
     "cVA_pheromone": {
-        # cis-Vaccenyl acetate pheromone Or67d -> DA1 + Or65a -> DL3 (Kurtovic et al. 2007)
-        "DA1": 0.98, "DL3": 0.52, "VA1v": 0.18, "VA1d": 0.12,
+        # cis-Vaccenyl acetate Or67d -> DA1 (at1) + Or65a -> DL3 (at4C) (Kurtovic et al. 2007)
+        "DA1": 0.98, "DL3": 0.52, "VA1v": 0.12, "VA1d": 0.08,
+    },
+    "methyl_laurate": {
+        # Or47b -> VA1v (at4A) + Or88a -> VA1d (at4B) aggregation/mating pheromone (Dweck et al. 2015)
+        "VA1v": 0.96, "VA1d": 0.88,
+    },
+    "palmitoleic_acid": {
+        "VA1v": 0.92, "VA1d": 0.64,
+    },
+    "methyl_myristate": {
+        "VA1d": 0.95, "VA1v": 0.58,
+    },
+    "phenylacetic_acid": {
+        # Food-modulated courtship enhancer Ir84a -> VL2a (Grosjean et al. 2011 Nature)
+        "VL2a": 0.96, "DP1m": 0.36, "DC4": 0.28,
+    },
+    "propionic_acid": {
+        # Ir75a/b/c -> DP1l, DL2d, DL2v fermented short-chain acid (Prieto-Godino et al. 2017)
+        "DL2d": 0.94, "DL2v": 0.92, "DP1l": 0.88, "DP1m": 0.64, "DC4": 0.58, "VL1": 0.42,
+    },
+    "butyric_acid": {
+        "DL2d": 0.90, "DL2v": 0.95, "DP1l": 0.78, "VC3": 0.52, "VM6l": 0.48,
+    },
+    "2_oxopentanoic_acid": {
+        # Ir31a -> VL2p keto-acid channel (Silbering et al. 2011)
+        "VL2p": 0.96, "DP1l": 0.48, "VM6m": 0.44,
+    },
+    "lactic_acid": {
+        "DC4": 0.88, "DP1m": 0.82, "VM6l": 0.72, "VM6m": 0.64,
+    },
+    "acetic_acid": {
+        "DC4": 0.92, "DP1m": 0.88, "DP1l": 0.82, "VL2a": 0.52, "DL2d": 0.46, "DM1": 0.38,
+    },
+    "ammonia": {
+        # Amt/Rh50 sacculus III -> VM6v + Ir92a -> VM1 ammonia/amine pathway (Min 2013; Vulpe 2021)
+        "VM6v": 0.98, "VM1": 0.95, "VM6m": 0.68, "VM6l": 0.52, "VL1": 0.58,
+    },
+    "trimethylamine": {
+        "VM1": 0.94, "VM6v": 0.76, "VM4": 0.68, "VC5": 0.54,
+    },
+    "phenylethylamine": {
+        "VM1": 0.88, "VM4": 0.84, "VL2a": 0.62, "VC5": 0.58,
+    },
+    "putrescine": {
+        "VC5": 0.94, "VL1": 0.86, "VM4": 0.84, "VM1": 0.62, "VM6v": 0.48,
     },
     "ethanol": {
         "VM7d": 0.88, "DM1": 0.76, "DM4": 0.72, "DM5": 0.60, "VM2": 0.54,
@@ -117,12 +252,7 @@ BIOLOGICAL_ODOR_PROFILES: dict[str, dict[str, float]] = {
     "yeast": {
         "VC2": 0.92, "DC1": 0.88, "VA6": 0.84, "VM7v": 0.76, "DM2": 0.64,
         "DM1": 0.58, "VL1": 0.52, "VM4": 0.48, "VC4": 0.62, "VM5v": 0.56,
-    },
-    "acetic_acid": {
-        "DC4": 0.90, "DP1m": 0.86, "DP1l": 0.80, "VL2a": 0.68, "DM1": 0.45,
-    },
-    "putrescine": {
-        "VC5": 0.92, "VL1": 0.86, "VM4": 0.82, "VL2a": 0.74, "VM1": 0.60,
+        "VM6v": 0.54, "DL2d": 0.48,
     },
 }
 
@@ -131,56 +261,88 @@ _ODOR_PROFILE_LOWER: dict[str, dict[str, float]] = {
 }
 
 
-def _canonical_glom_index(name: str) -> int | None:
-    """Resolve `"DM1"`, `"ORN_DM1"`, `"dm1"`, or sub-glomerulus `"VM6l"` to `[0..50]`."""
+def _resolve_glom_indices(name: str) -> tuple[int, ...]:
+    """Resolve `"DM1"`, `"ORN_DM1"`, `"VM6v"`, or umbrella `"VM6"` to tuple of `[0..52]` indices."""
     s = name.strip()
     if s.upper().startswith("ORN_"):
         s = s[4:]
     low = s.lower()
     if low in _GLOM_LOWER_TO_IDX:
-        return _GLOM_LOWER_TO_IDX[low]
-    if low.startswith("vm6"):
-        return GLOM_TO_IDX["VM6"]
-    return None
+        return (_GLOM_LOWER_TO_IDX[low],)
+    if low == "vm6":
+        return (GLOM_TO_IDX["VM6l"], GLOM_TO_IDX["VM6m"], GLOM_TO_IDX["VM6v"])
+    return ()
+
+
+def _build_sensillum_ephaptic_tables() -> tuple[list[tuple[np.ndarray, np.ndarray]], np.ndarray]:
+    """Precompute 20-sensillum co-housed index & Zhang et al. (2019) morphometric `A > B > C > D` weights."""
+    morph_ranks = (1.80, 1.00, 0.85, 0.75)
+    sens_list: list[tuple[np.ndarray, np.ndarray]] = []
+    in_sens = np.zeros(53, dtype=bool)
+    for _, gloms in OLFACTORY_SENSILLA_MAP.items():
+        idxs: list[int] = []
+        wts: list[float] = []
+        for rank_i, gname in enumerate(gloms):
+            for gi in _resolve_glom_indices(gname):
+                if not in_sens[gi]:
+                    idxs.append(gi)
+                    wts.append(morph_ranks[min(rank_i, len(morph_ranks) - 1)])
+                    in_sens[gi] = True
+        if len(idxs) >= 2:
+            sens_list.append((np.asarray(idxs, dtype=np.int64), np.asarray(wts, dtype=np.float64)))
+    return sens_list, in_sens
+
+
+_SENSILLUM_EPHAPTIC_TABLES, _GLOM_HAS_SENSILLUM = _build_sensillum_ephaptic_tables()
 
 
 @dataclass
 class WorldRLConfig:
-    """Biophysical parameters for `WorldAndNaturalRLPort`."""
+    """Biophysical parameters for `WorldAndNaturalRLPort` (v2.0)."""
 
     ambient_world_noise: bool = True
-    # Nagel-Wilson kinetic olfaction
+    # Nagel-Wilson / Gorur-Shandilya / Cao receptor-class kinetic olfaction
     orn_k_on: float = 0.025
     orn_k_off: float = 2.0
-    orn_tau_bind_ms: float = 8.0
+    orn_tau_bind_or_ms: float = 8.0
+    orn_tau_bind_ir_ms: float = 22.0
     orn_tau_adapt_ms: float = 250.0
     orn_tau_rec_ms: float = 1800.0
     orn_tau_hp_ms: float = 35.0
     orn_g_exc_max_ns: float = 9.5
-    orn_g_inh_supp_ns: float = 2.8
+    # 20-sensillum transepithelial endolymph (V_TEP) ephaptic shunting (Su 2012; Zhang 2019)
+    ephaptic_kappa_lymph: float = 0.42
+    ephaptic_baseline_supp: float = 0.72
 
-    # Thermo/Hygro VP1-VP5
-    vp_g_exc_max_ns: float = 7.5
-    vp_g_inh_max_ns: float = 2.2
+    # 7-Population VP Thermo/Hygro (Budelli 2019; Alpert 2020; Marin 2020)
+    vp_tau_fast_ms: float = 60.0
+    vp_tau_slow_ms: float = 4000.0
+    vp_k_dt_c_per_s: float = 0.06
+    vp_g_exc_max_ns: float = 7.2
 
-    # Tactile 6-leg LgAG & bristles
+    # Somatotopic 6-leg SNta tactile & head/mouthpart bristles
     tactile_tau_adapt_ms: float = 40.0
     tactile_g_exc_max_ns: float = 7.5
 
-    # Natural sensory RL (GRN / Nociceptor -> SEZ -> PAM / PPL1)
+    # 5-Organ 8-Chemical Gustation, Contact Pheromones & Sub-Saturating Modality-Partitioned RL
     grn_tau_rise_ms: float = 8.0
     grn_tau_decay_ms: float = 160.0
     sez_relay_tau_ms: float = 12.0
-    grn_g_exc_max_ns: float = 11.5
-    noci_g_exc_max_ns: float = 12.5
-    sez_g_exc_max_ns: float = 8.5
-    dan_pam_g_exc_max_ns: float = 9.5
-    dan_ppl1_g_exc_max_ns: float = 10.5
+    grn_g_exc_max_ns: float = 11.0
+    pheromone_g_exc_max_ns: float = 9.5
+    noci_g_exc_max_ns: float = 11.5
+    obp49a_bitter_supp: float = 3.2      # Jeong et al. (Neuron 2013) OBP49a peripheral bitter-on-sweet block
+    acid_sweet_supp: float = 1.4
+    water_osm_half_mOsm: float = 300.0   # Cameron et al. (Nature 2010) ppk28 osmotic inhibition
+    # Sub-saturating ascending US relays (~2x g_Ld) so MBON->FBN->DAN GABA feedback cancels predicted US (RPE!)
+    dan_pam_sweet_stm_ns: float = 1.95
+    dan_pam_water_ns: float = 1.85
+    dan_ppl1_punish_ns: float = 2.05
     heat_nociception_threshold_c: float = 35.0
 
 
 class WorldAndNaturalRLPort:
-    """Olfaction (51 glom Nagel-Wilson), thermo/hygro (VP1-VP5), tactile, and natural sensory RL."""
+    """Stereo `(2, 53)` olfaction + 20-sensillum ephaptics, 5-organ taste, 7-VP thermo/hygro & natural RL."""
 
     def __init__(
         self,
@@ -193,39 +355,68 @@ class WorldAndNaturalRLPort:
         self.seed = int(seed)
 
         self._spont_hz = np.array(
-            [GLOM_SPONTANEOUS_HZ.get(g, 6.5) for g in CANONICAL_51_GLOMERULI],
+            [GLOM_SPONTANEOUS_HZ.get(g, 6.5) for g in CANONICAL_53_GLOMERULI],
             dtype=np.float64,
         )
-        # Resting baseline activity a_0 in (0, 1) and free-energy epsilon_0 per glomerulus
-        self._a0 = np.clip(self._spont_hz / 165.0, 0.01, 0.20)
-        self._eps0 = np.log((1.0 - self._a0) / self._a0)
+        self._a0 = np.clip(self._spont_hz / 165.0, 0.01, 0.20)  # (53,)
+        self._eps0 = np.log((1.0 - self._a0) / self._a0)        # (53,)
+
+        # Receptor-class vectors (1, 53): Or/Orco vs Ir8a/Ir25a vs Gr21a/Gr63a (V)
+        is_ir = np.array([g in IR_TONIC_GLOMERULI for g in CANONICAL_53_GLOMERULI], dtype=bool)
+        is_v = np.array([g == "V" for g in CANONICAL_53_GLOMERULI], dtype=bool)
+        tau_bind = np.where(is_ir, self.cfg.orn_tau_bind_ir_ms, self.cfg.orn_tau_bind_or_ms)
+        self._a_bind_vec = (-np.expm1(-1.0 / np.maximum(tau_bind, 1.0)))[None, :]
+        self._wf_alpha_vec = np.where(is_ir, 0.08, np.where(is_v, 0.25, 1.00))[None, :]
+        self._hp_beta_vec = np.where(is_ir, 0.40, np.where(is_v, 0.85, 2.80))[None, :]
 
         self._engine_cache_id: int | None = None
-        self._orn_glom_indices: list[np.ndarray] = [np.zeros(0, dtype=np.int64) for _ in range(51)]
+        self._orn_lr_indices: list[list[np.ndarray]] = [
+            [np.zeros(0, dtype=np.int64) for _ in range(53)],
+            [np.zeros(0, dtype=np.int64) for _ in range(53)],
+        ]
+        self._orn_lr_gain: np.ndarray = np.ones((2, 53), dtype=np.float64)
+        self._leg_tactile_sn: list[np.ndarray] = [np.zeros(0, dtype=np.int64) for _ in range(6)]
+        self._leg_grn_sn: list[np.ndarray] = [np.zeros(0, dtype=np.int64) for _ in range(6)]
         self._bindings: dict[str, np.ndarray] = {}
         self.reset()
 
     def reset(self) -> None:
         self._rng = np.random.default_rng(self.seed + 303)
-        # 51-glomerulus Nagel-Wilson kinetic state
-        self._r_star = self._a0.copy()         # Active bound receptor state R*
-        self._orn_eps = self._eps0.copy()      # Ca2+/Orco Weber-Fechner adaptation free energy
-        self._orn_a_bar = self._a0.copy()      # 35 ms differentiating filter baseline
+        # Bilateral `(2, 53)` `[Left, Right]` receptor & Weber-Fechner states
+        self._r_star = np.stack([self._a0, self._a0], axis=0).copy()
+        self._orn_eps = np.stack([self._eps0, self._eps0], axis=0).copy()
+        self._orn_a_bar = np.stack([self._a0, self._a0], axis=0).copy()
+        self.last_v_tep_lr = np.ones((2, 53), dtype=np.float64)
+        self.last_orn_g_lr = np.zeros((2, 53), dtype=np.float64)
 
-        # Thermo/Hygro derivative filter state
-        self._temp_lp = 23.0
-        self._rh_lp = 0.55
+        # Two-filter phasic-tonic thermal & humidity derivatives (Budelli 2019; Alpert 2020)
+        self._temp_prev: float | None = None
+        self._dt_fast = 0.0
+        self._dt_adapt = 0.0
+        self._rh_prev: float | None = None
+        self._drh_fast = 0.0
+        self._drh_adapt = 0.0
 
-        # 6-leg tactile adaptation state
+        # 6-leg somatotopic tactile adaptation state
         self._tactile_adapt = np.zeros(6, dtype=np.float64)
 
-        # Natural sensory RL receptor & disynaptic SEZ relay states
+        # 8-chemical & contact-pheromone kinetic envelopes
         self._sweet_state = 0.0
         self._water_state = 0.0
         self._bitter_state = 0.0
+        self._low_salt_state = 0.0
+        self._high_salt_state = 0.0
+        self._amino_state = 0.0
+        self._fatty_state = 0.0
+        self._sour_state = 0.0
+        self._carb_state = 0.0
+        self._pher_f_state = 0.0
+        self._pher_m_state = 0.0
         self._noci_state = 0.0
-        self._sez_appetitive = 0.0
-        self._sez_aversive = 0.0
+
+        self._us_sweet_stm = 0.0
+        self._us_water_stm = 0.0
+        self._us_punish = 0.0
 
     def _resolve_first_nonempty(self, engine: Any, queries: Sequence[str], side: str | None = None) -> np.ndarray:
         for q in queries:
@@ -240,161 +431,324 @@ class WorldAndNaturalRLPort:
             return
         self._engine_cache_id = eid
 
-        # 1. ORN 51-glomerulus binding via engine.get_orn_glomerulus_map() + fallback
-        self._orn_glom_indices = [np.zeros(0, dtype=np.int64) for _ in range(51)]
+        # 1. Bilateral `(2, 53)` `[Left, Right]` ORN bindings + L/R truncation count compensation
+        self._orn_lr_indices = [
+            [np.zeros(0, dtype=np.int64) for _ in range(53)],
+            [np.zeros(0, dtype=np.int64) for _ in range(53)],
+        ]
+        self._orn_lr_gain = np.ones((2, 53), dtype=np.float64)
         gmap = engine.get_orn_glomerulus_map() if hasattr(engine, "get_orn_glomerulus_map") else {}
+        sides_arr = getattr(engine, "sides", None)
         mapped_count = 0
+
         if gmap:
-            buckets: list[list[np.ndarray]] = [[] for _ in range(51)]
+            buckets_lr: list[list[list[np.ndarray]]] = [[[] for _ in range(53)], [[] for _ in range(53)]]
             for raw_name, arr in gmap.items():
-                gi = _canonical_glom_index(str(raw_name))
+                gis = _resolve_glom_indices(str(raw_name))
                 idx = np.asarray(arr, dtype=np.int64)
-                if gi is not None and len(idx) > 0:
-                    buckets[gi].append(idx)
+                if not gis or len(idx) == 0:
+                    continue
+                for gi in gis:
+                    if sides_arr is not None:
+                        l_m = np.array([sides_arr[int(ii)] != "R" for ii in idx], dtype=bool)
+                        if np.any(l_m):
+                            buckets_lr[0][gi].append(idx[l_m])
+                        if np.any(~l_m):
+                            buckets_lr[1][gi].append(idx[~l_m])
+                    else:
+                        mid = max(1, len(idx) // 2)
+                        buckets_lr[0][gi].append(idx[:mid])
+                        buckets_lr[1][gi].append(idx[mid:])
                     mapped_count += len(idx)
-            for gi in range(51):
-                if buckets[gi]:
-                    self._orn_glom_indices[gi] = np.unique(np.concatenate(buckets[gi]))
+
+            for gi in range(53):
+                for s_i in (0, 1):
+                    if buckets_lr[s_i][gi]:
+                        self._orn_lr_indices[s_i][gi] = np.unique(np.concatenate(buckets_lr[s_i][gi]))
+                nl = len(self._orn_lr_indices[0][gi])
+                nr = len(self._orn_lr_indices[1][gi])
+                if nl > 0 and nr > 0:
+                    n_mean = 0.5 * (nl + nr)
+                    self._orn_lr_gain[0, gi] = float(np.clip((n_mean / nl) ** 0.35, 0.75, 1.35))
+                    self._orn_lr_gain[1, gi] = float(np.clip((n_mean / nr) ** 0.35, 0.75, 1.35))
 
         if mapped_count == 0:
             all_orn = np.asarray(engine.resolve_indices("ORN"), dtype=np.int64)
             if len(all_orn) > 0:
-                for gi in range(51):
-                    self._orn_glom_indices[gi] = all_orn[gi::51]
+                for gi in range(53):
+                    sub = all_orn[gi::53]
+                    mid = len(sub) // 2
+                    self._orn_lr_indices[0][gi] = sub[:mid]
+                    self._orn_lr_indices[1][gi] = sub[mid:]
 
-        # 2. Thermo/Hygro VP1-VP5
-        vp1 = self._resolve_first_nonempty(engine, ("VP1", "HRN_VP1", "TRN_VP1"))
-        vp2 = self._resolve_first_nonempty(engine, ("VP2", "TRN_VP2", "thermo_warm"))
-        vp3 = self._resolve_first_nonempty(engine, ("VP3", "TRN_VP3", "TRN_VP3a", "thermo_cold"))
-        vp4 = self._resolve_first_nonempty(engine, ("VP4", "HRN_VP4", "hygro_dry"))
-        vp5 = self._resolve_first_nonempty(engine, ("VP5", "HRN_VP5", "hygro_moist"))
+        # 2. All 8 Distinct MaleCNS VP Thermo/Hygro Subpopulations (Marin et al. 2020)
+        vp1d = self._resolve_first_nonempty(engine, ("HRN_VP1d",))
+        vp1l = self._resolve_first_nonempty(engine, ("HRN_VP1l",))
+        vp1m = self._resolve_first_nonempty(engine, ("TRN_VP1m", "VP1"))
+        vp2 = self._resolve_first_nonempty(engine, ("TRN_VP2", "VP2"))
+        vp3a = self._resolve_first_nonempty(engine, ("TRN_VP3a", "VP3"))
+        vp3b = self._resolve_first_nonempty(engine, ("TRN_VP3b",))
+        vp4 = self._resolve_first_nonempty(engine, ("HRN_VP4", "VP4"))
+        vp5 = self._resolve_first_nonempty(engine, ("HRN_VP5", "VP5"))
 
-        # 3. Tactile (tarsal LgAG + bristles BM)
-        lgag_l = self._resolve_first_nonempty(engine, ("LgAG", "tarsal"), side="left")
-        lgag_r = self._resolve_first_nonempty(engine, ("LgAG", "tarsal"), side="right")
-        lgag_all = self._resolve_first_nonempty(engine, ("LgAG", "tarsal", "tactile"))
-        bm_all = self._resolve_first_nonempty(engine, ("BM", "bristle", "mechanosensory"))
+        # 3. Strictly Somatotopic 6-Leg SNta Tactile (`tactile_ta`) & Head/Mouthpart Bristles
+        self._leg_tactile_sn = [np.zeros(0, dtype=np.int64) for _ in range(6)]
+        if hasattr(engine, "get_leg_sn_channels"):
+            sn_map = engine.get_leg_sn_channels()
+            for l_i, lname in enumerate(LEG_NAMES_6):
+                ch_dict = sn_map.get(lname, {})
+                self._leg_tactile_sn[l_i] = np.asarray(ch_dict.get("tactile_ta", []), dtype=np.int64)
 
-        # 4. Natural sensory RL primary afferents & disynaptic SEZ -> PAM / PPL1 relays
-        grn_sweet = self._resolve_first_nonempty(engine, ("GRN_sweet", "GRN_sugar", "Gr5a", "Gr64f"))
-        grn_water = self._resolve_first_nonempty(engine, ("GRN_water", "ppk28"))
-        grn_bitter = self._resolve_first_nonempty(engine, ("GRN_bitter", "Gr66a"))
-        nociceptor = self._resolve_first_nonempty(engine, ("nociceptor", "TrpA1", "ppk", "C4da"))
-        sez = self._resolve_first_nonempty(engine, ("SEZ", "SEZ_relay", "GNG"))
-        asc_noci = self._resolve_first_nonempty(engine, ("AN", "sensory_ascending"))
-        pam = self._resolve_first_nonempty(engine, ("PAM", "PAM_DAN"))
-        ppl1 = self._resolve_first_nonempty(engine, ("PPL1", "PPL1_DAN"))
+        bm_eye_head = np.unique(
+            np.concatenate(
+                [
+                    np.asarray(engine.resolve_indices(q), dtype=np.int64)
+                    for q in ("BM_InOm", "BM_Vt_PoOc", "BM_vOcci_vPoOr", "BM_Vib")
+                ]
+            )
+        )
+        bm_mouth_tex = np.unique(
+            np.concatenate(
+                [
+                    np.asarray(engine.resolve_indices(q), dtype=np.int64)
+                    for q in ("BM_Taste", "TPMN1", "TPMN2", "BM_Hau", "BM_MaPa")
+                ]
+            )
+        )
+        bm_pharynx_flow = np.asarray(engine.resolve_indices("aPhM"), dtype=np.int64)
+
+        # 4. 5-Organ Gustatory System (`Tastekin et al. Cell 2026`), Contact Pheromones & Nociceptors
+        grn_sweet_lb1 = self._resolve_first_nonempty(engine, ("GRN_sweet", "LB1"))
+        grn_water_lb3 = self._resolve_first_nonempty(engine, ("GRN_water", "LB3"))
+        grn_bitter_lb2 = self._resolve_first_nonempty(engine, ("GRN_bitter", "LB2"))
+        grn_yeast_lb4 = self._resolve_first_nonempty(engine, ("GRN_yeast_salt", "LB4"))
+        tp_claw = np.asarray(engine.resolve_indices("claw_tpGRN"), dtype=np.int64)
+        tp_dorsal = np.asarray(engine.resolve_indices("dorsal_tpGRN"), dtype=np.int64)
+        grn_phg = self._resolve_first_nonempty(engine, ("PhG",))
+        grn_wing = self._resolve_first_nonempty(engine, ("WG",))
+        grn_lgag_l = self._resolve_first_nonempty(engine, ("LgAG",), side="left")
+        grn_lgag_r = self._resolve_first_nonempty(engine, ("LgAG",), side="right")
+        grn_lglg_l = self._resolve_first_nonempty(engine, ("LgLG",), side="left")
+        grn_lglg_r = self._resolve_first_nonempty(engine, ("LgLG",), side="right")
+
+        self._leg_grn_sn = [
+            grn_lgag_l, grn_lglg_l[0::2] if len(grn_lglg_l) else grn_lgag_l,
+            grn_lgag_r, grn_lglg_r[0::2] if len(grn_lglg_r) else grn_lgag_r,
+            grn_lglg_l[1::2] if len(grn_lglg_l) > 1 else grn_lgag_l,
+            grn_lglg_r[1::2] if len(grn_lglg_r) > 1 else grn_lgag_r,
+        ]
+
+        pheromone_f = self._resolve_first_nonempty(engine, ("pheromone_F",))
+        pheromone_m = self._resolve_first_nonempty(engine, ("pheromone_M",))
+        nociceptor = self._resolve_first_nonempty(engine, ("nociceptor",))
+
+        # 5. Modality-Partitioned Sub-Saturating Reward (`PAM`) & Punishment (`PPL1`) Subtypes
+        #    (Strictly excludes PAM11 alpha1 caloric LTM from raw sweet taste!)
+        pam_sweet_parts = [
+            np.asarray(engine.resolve_indices(q), dtype=np.int64)
+            for q in ("PAM01", "PAM02", "PAM06", "PAM08", "PAM10", "PAM12", "PAM13", "PAM14", "PAM15")
+        ]
+        pam_sweet_stm = np.unique(np.concatenate(pam_sweet_parts)) if pam_sweet_parts else np.zeros(0, dtype=np.int64)
+        if len(pam_sweet_stm) == 0:
+            pam_all = self._resolve_first_nonempty(engine, ("PAM",))
+            pam11_set = set(int(x) for x in engine.resolve_indices("PAM11"))
+            pam_sweet_stm = np.array([int(x) for x in pam_all if int(x) not in pam11_set], dtype=np.int64)
+
+        pam_water_parts = [
+            np.asarray(engine.resolve_indices(q), dtype=np.int64)
+            for q in ("PAM03", "PAM04", "PAM05")
+        ]
+        pam_water = np.unique(np.concatenate(pam_water_parts)) if pam_water_parts else np.zeros(0, dtype=np.int64)
+        if len(pam_water) == 0:
+            pam_water = pam_sweet_stm
+
+        oa_vuma = self._resolve_first_nonempty(engine, ("OA-VUMa",))
+        ppl1_punish = self._resolve_first_nonempty(engine, ("PPL1",))
 
         self._bindings = {
-            "vp1": vp1, "vp2": vp2, "vp3": vp3, "vp4": vp4, "vp5": vp5,
-            "lgag_l": lgag_l, "lgag_r": lgag_r, "lgag_all": lgag_all, "bm_all": bm_all,
-            "grn_sweet": grn_sweet, "grn_water": grn_water,
-            "grn_bitter": grn_bitter, "nociceptor": nociceptor,
-            "sez": sez, "asc_noci": asc_noci,
-            "pam": pam, "ppl1": ppl1,
+            "vp1d": vp1d, "vp1l": vp1l, "vp1m": vp1m, "vp2": vp2,
+            "vp3a": vp3a, "vp3b": vp3b, "vp4": vp4, "vp5": vp5,
+            "bm_eye_head": bm_eye_head, "bm_mouth_tex": bm_mouth_tex, "bm_pharynx_flow": bm_pharynx_flow,
+            "grn_sweet_lb1": grn_sweet_lb1, "grn_water_lb3": grn_water_lb3,
+            "grn_bitter_lb2": grn_bitter_lb2, "grn_yeast_lb4": grn_yeast_lb4,
+            "tp_claw": tp_claw, "tp_dorsal": tp_dorsal,
+            "grn_phg": grn_phg, "grn_wing": grn_wing,
+            "grn_lgag_l": grn_lgag_l, "grn_lgag_r": grn_lgag_r,
+            "pheromone_f": pheromone_f, "pheromone_m": pheromone_m,
+            "nociceptor": nociceptor,
+            "oa_vuma": oa_vuma,
+            "pam_sweet_stm": pam_sweet_stm,
+            "pam_water": pam_water,
+            "ppl1_punish": ppl1_punish,
         }
 
-    def parse_odor_input(
-        self,
-        odor: np.ndarray | Mapping[str, float] | None,
-    ) -> tuple[np.ndarray, np.ndarray]:
-        """Parse `odor` into `(51,)` positive agonist & `(51,)` inhibitory antagonist vectors."""
-        s_pos = np.zeros(51, dtype=np.float64)
-        s_neg = np.zeros(51, dtype=np.float64)
-
-        if self.cfg.ambient_world_noise:
-            # Trace ambient room 400 ppm CO2 + gentle olfactory micro-turbulence
-            s_pos[GLOM_TO_IDX["V"]] += 0.012
-            s_pos += self._rng.uniform(0.0, 0.004, size=51)
-
-        if odor is None:
-            return s_pos, s_neg
-
-        if isinstance(odor, Mapping):
-            for key, raw_val in odor.items():
+    def _parse_single_side_odor(self, spec: Any, s_pos_1d: np.ndarray, s_neg_1d: np.ndarray) -> None:
+        if spec is None:
+            return
+        if isinstance(spec, Mapping):
+            for key, raw_val in spec.items():
                 val = float(raw_val)
                 if not math.isfinite(val) or val == 0.0:
                     continue
                 k_str = str(key).strip()
-                # Check biological odorant profile first
                 prof = BIOLOGICAL_ODOR_PROFILES.get(k_str) or _ODOR_PROFILE_LOWER.get(k_str.lower())
                 if prof is not None:
                     conc = max(0.0, val)
                     for gname, aff in prof.items():
-                        gi = _canonical_glom_index(gname)
-                        if gi is not None:
+                        for gi in _resolve_glom_indices(gname):
                             if aff >= 0.0:
-                                s_pos[gi] += conc * aff
+                                s_pos_1d[gi] += conc * aff
                             else:
-                                s_neg[gi] += conc * (-aff)
+                                s_neg_1d[gi] += conc * (-aff)
                     continue
-                # Direct glomerulus name ("DM1", "DA1", "ORN_DL5", "V", "VA1v", "DC2", ...)
-                gi = _canonical_glom_index(k_str)
-                if gi is not None:
+                for gi in _resolve_glom_indices(k_str):
                     if val >= 0.0:
-                        s_pos[gi] += val
+                        s_pos_1d[gi] += val
                     else:
-                        s_neg[gi] += -val
+                        s_neg_1d[gi] += -val
         else:
-            arr = np.asarray(odor, dtype=np.float64).reshape(-1)
-            n = min(len(arr), 51)
-            vals = np.nan_to_num(arr[:n], nan=0.0, posinf=1.0, neginf=0.0)
-            s_pos[:n] += np.maximum(0.0, vals)
-            s_neg[:n] += np.maximum(0.0, -vals)
+            arr = np.nan_to_num(np.asarray(spec, dtype=np.float64).reshape(-1), nan=0.0, posinf=1.0, neginf=0.0)
+            if len(arr) == 51:
+                # Backward-compatible 51-glomerulus ordering (slot 48 = VM6 -> VM6l/m/v)
+                for idx51, gname in enumerate(CANONICAL_51_GLOMERULI):
+                    v = float(arr[idx51])
+                    for gi in _resolve_glom_indices(gname):
+                        if v >= 0.0:
+                            s_pos_1d[gi] += v
+                        else:
+                            s_neg_1d[gi] += -v
+            else:
+                n = min(len(arr), 53)
+                s_pos_1d[:n] += np.maximum(0.0, arr[:n])
+                s_neg_1d[:n] += np.maximum(0.0, -arr[:n])
+
+    def parse_odor_input(
+        self,
+        odor: np.ndarray | Mapping[str, Any] | None,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Parse mono or stereo `odor` into `(2, 53)` `[Left, Right]` agonist & inverse-agonist matrices."""
+        s_pos = np.zeros((2, 53), dtype=np.float64)
+        s_neg = np.zeros((2, 53), dtype=np.float64)
+
+        if self.cfg.ambient_world_noise:
+            s_pos[:, GLOM_TO_IDX["V"]] += 0.012
+            s_pos += self._rng.uniform(0.0, 0.004, size=(2, 53))
+
+        if odor is None:
+            return s_pos, s_neg
+
+        if isinstance(odor, Mapping) and ("left" in odor or "right" in odor or "L" in odor or "R" in odor):
+            l_spec = odor.get("left", odor.get("L"))
+            r_spec = odor.get("right", odor.get("R"))
+            self._parse_single_side_odor(l_spec, s_pos[0], s_neg[0])
+            self._parse_single_side_odor(r_spec, s_pos[1], s_neg[1])
+        elif not isinstance(odor, Mapping):
+            arr = np.asarray(odor, dtype=np.float64)
+            if arr.ndim == 2 and arr.shape[0] == 2:
+                self._parse_single_side_odor(arr[0], s_pos[0], s_neg[0])
+                self._parse_single_side_odor(arr[1], s_pos[1], s_neg[1])
+            else:
+                p1 = np.zeros(53, dtype=np.float64)
+                n1 = np.zeros(53, dtype=np.float64)
+                self._parse_single_side_odor(arr, p1, n1)
+                s_pos += p1[None, :]
+                s_neg += n1[None, :]
+        else:
+            p1 = np.zeros(53, dtype=np.float64)
+            n1 = np.zeros(53, dtype=np.float64)
+            self._parse_single_side_odor(odor, p1, n1)
+            s_pos += p1[None, :]
+            s_neg += n1[None, :]
 
         return np.clip(s_pos, 0.0, 5.0), np.clip(s_neg, 0.0, 5.0)
 
     def _step_olfaction_1ms(
         self,
         engine: Any,
-        odor: np.ndarray | Mapping[str, float] | None,
+        odor: np.ndarray | Mapping[str, Any] | None,
+        *,
+        protein_hunger: float = 0.0,
     ) -> dict[str, Any]:
         c = self.cfg
         s_pos, s_neg = self.parse_odor_input(odor)
 
-        # Stage 1: Nagel-Wilson / Gorur-Shandilya two-step receptor binding + adaptation ODE (R*)
+        # Protein hunger selectively sensitizes yeast/fermentation amino-acid channels (Steck 2018; Münch 2022)
+        if protein_hunger > 0.35:
+            p_boost = 1.0 + 0.45 * (protein_hunger - 0.35) / 0.65
+            for yg in ("VC2", "DC1", "VA6", "VM7v", "VL1", "VM6v"):
+                s_pos[:, GLOM_TO_IDX[yg]] *= p_boost
+
+        a0_row = self._a0[None, :]
+        eps0_row = self._eps0[None, :]
+
+        # Stage 1: Receptor-class binding (`Or` 8 ms vs `Ir` 22 ms) + inverse-agonist channel closure
         ratio = (1.0 + s_pos / c.orn_k_off) / (1.0 + s_pos / c.orn_k_on)
         a_inf_exc = 1.0 / (1.0 + np.exp(np.clip(self._orn_eps, -12.0, 12.0)) * ratio)
-        a_inh = 0.85 * (s_neg / (0.14 + s_neg)) * self._a0
+        a_inh = 0.92 * (s_neg / (0.14 + s_neg)) * a0_row
         r_inf = np.clip(a_inf_exc - a_inh, 0.0, 1.0)
+        self._r_star += self._a_bind_vec * (r_inf - self._r_star)
 
-        a_bind = -math.expm1(-1.0 / c.orn_tau_bind_ms)
-        self._r_star += a_bind * (r_inf - self._r_star)
-
-        # Weber-Fechner Ca2+/Orco adaptation free-energy ODE
+        # Exact Gorur-Shandilya Weber-Fechner integral adaptation (no leak during sustained odor;
+        # recovery with true `orn_tau_rec_ms` ONLY when R* drops back near/below a0!)
+        below_mask = (self._r_star <= (a0_row + 0.008)).astype(np.float64)
         d_eps = (
-            2.6 * (self._r_star - self._a0)
-            - (self._orn_eps - self._eps0) * (1000.0 / c.orn_tau_rec_ms)
-        ) * (1.0 / c.orn_tau_adapt_ms)
+            self._wf_alpha_vec * (2.6 * (self._r_star - a0_row) / c.orn_tau_adapt_ms)
+            - below_mask * ((self._orn_eps - eps0_row) / c.orn_tau_rec_ms)
+        )
         self._orn_eps = np.clip(self._orn_eps + d_eps, -4.0, 10.0)
 
-        # Stage 2: Nagel-Wilson 35 ms differentiating filter
+        # Stage 2: Differentiating filter (`2.8` on phasic Or/Orco vs `0.40` on tonic Ir8a/Ir25a!)
         a_hp = -math.expm1(-1.0 / c.orn_tau_hp_ms)
         self._orn_a_bar += a_hp * (self._r_star - self._orn_a_bar)
-        drive = np.clip(self._r_star + 2.8 * (self._r_star - self._orn_a_bar), 0.0, 1.5)
+        drive_raw = np.clip(self._r_star + self._hp_beta_vec * (self._r_star - self._orn_a_bar), 0.0, 1.5)
 
-        # Convert receptor drive relative to spontaneous baseline into g_exc / g_inh (nS)
-        delta_drive = drive - self._a0
-        g_exc_51 = np.clip(c.orn_g_exc_max_ns * np.maximum(0.0, drive), 0.0, 15.0)
-        g_inh_51 = np.clip(c.orn_g_inh_supp_ns * np.maximum(0.0, -delta_drive / np.maximum(self._a0, 0.02)), 0.0, 6.0)
+        g_trans = np.clip(c.orn_g_exc_max_ns * drive_raw, 0.0, 15.0)  # (2, 53)
+        g0_base = c.orn_g_exc_max_ns * a0_row
 
+        # Stage 3: Analytic 20-Sensillum Transepithelial Endolymph (V_TEP) Ephaptic Lateral Inhibition
+        #          (Su et al. Nature 2012; Zhang et al. Nat. Commun. 2019: morphometric w_A=1.80 > w_B=1.00!)
+        v_tep = np.ones((2, 53), dtype=np.float64)
+        g_eff = g_trans.copy()
+        kap = c.ephaptic_kappa_lymph
+        gam_e = c.ephaptic_baseline_supp
+        for idxs, morph_w in _SENSILLUM_EPHAPTIC_TABLES:
+            # Excess transduction current above clean-air baseline draws down shared sensillum lymph V_TEP
+            dg_pos = np.maximum(0.0, g_trans[:, idxs] - g0_base[:, idxs])  # (2, K)
+            i_lymph = (dg_pos * morph_w[None, :]).sum(axis=1, keepdims=True)
+            vt_s = 1.0 / (1.0 + kap * (i_lymph / c.orn_g_exc_max_ns))      # (2, 1) in (0, 1]
+            v_tep[:, idxs] = vt_s
+            # Dominant A neuron has higher dendritic input conductance, resisting ephaptic suppression more than B!
+            vuln = 1.0 / np.sqrt(morph_w)[None, :]
+            g_eff[:, idxs] = np.clip(
+                g_trans[:, idxs] * (vt_s ** vuln) - gam_e * vuln * (1.0 - vt_s) * g0_base[:, idxs],
+                0.0,
+                15.0,
+            )
+
+        self.last_v_tep_lr = v_tep
+        self.last_orn_g_lr = g_eff
+
+        # Inject bilateral cation transduction conductance (g_inh_nS=None: inverse agonists close cation channels!)
         n_driven = 0
-        for gi in range(51):
-            idx = self._orn_glom_indices[gi]
-            if len(idx) == 0:
-                continue
-            ge = float(g_exc_51[gi])
-            gi_val = float(g_inh_51[gi])
-            if ge > 1e-4 or gi_val > 1e-4:
-                engine.add_external_conductance(idx, g_exc_nS=ge, g_inh_nS=gi_val if gi_val > 1e-4 else None)
-                n_driven += len(idx)
+        for s_i in (0, 1):
+            for gi in range(53):
+                idx = self._orn_lr_indices[s_i][gi]
+                if len(idx) == 0:
+                    continue
+                ge = float(g_eff[s_i, gi] * self._orn_lr_gain[s_i, gi])
+                if ge > 1e-4:
+                    engine.add_external_conductance(idx, g_exc_nS=ge)
+                    n_driven += len(idx)
 
+        mean_r = 0.5 * (self._r_star[0] + self._r_star[1])
         return {
             "n_orn_driven": n_driven,
             "r_star_max": float(self._r_star.max()),
-            "orn_g_exc_max_nS": float(g_exc_51.max()),
-            "orn_g_inh_max_nS": float(g_inh_51.max()),
-            "top_glomerulus": CANONICAL_51_GLOMERULI[int(np.argmax(self._r_star - self._a0))],
+            "orn_g_exc_max_nS": float(g_eff.max()),
+            "orn_g_left_mean_nS": float(g_eff[0].mean()),
+            "orn_g_right_mean_nS": float(g_eff[1].mean()),
+            "min_sensillum_v_tep": float(v_tep.min()),
+            "top_glomerulus": CANONICAL_53_GLOMERULI[int(np.argmax(mean_r - self._a0))],
         }
 
     def _step_thermo_hygro_tactile_1ms(
@@ -404,45 +758,55 @@ class WorldAndNaturalRLPort:
         temperature_c: float,
         humidity_rel: float,
         tactile: np.ndarray | Sequence[float] | None,
+        head_dust: float = 0.0,
     ) -> dict[str, Any]:
         c = self.cfg
         b = self._bindings
         t_c = float(temperature_c)
         rh = float(np.clip(humidity_rel, 0.0, 1.0))
 
-        # Phasic temperature & humidity derivatives
-        dtemp_dt = (t_c - self._temp_lp) / 0.25
-        drh_dt = (rh - self._rh_lp) / 0.50
-        self._temp_lp += (-math.expm1(-1.0 / 250.0)) * (t_c - self._temp_lp)
-        self._rh_lp += (-math.expm1(-1.0 / 500.0)) * (rh - self._rh_lp)
+        # Two-filter phasic-tonic thermal & humidity derivatives (Budelli 2019; Alpert 2020; Marin 2020)
+        # Fast 60 ms derivative filter responds within ~100 ms of walking into a 0.05 C/s gradient,
+        # while slow 4000 ms cellular adaptation prevents permanent saturation!
+        af_t = -math.expm1(-1.0 / c.vp_tau_fast_ms)
+        as_t = -math.expm1(-1.0 / c.vp_tau_slow_ms)
+        d_inst_t = 0.0 if self._temp_prev is None else (t_c - self._temp_prev) * 1000.0
+        self._temp_prev = t_c
+        self._dt_fast += af_t * (d_inst_t - self._dt_fast)
+        self._dt_adapt += as_t * (self._dt_fast - self._dt_adapt)
+        dt_eff = self._dt_fast - 0.65 * self._dt_adapt  # C/s
+
+        d_inst_rh = 0.0 if self._rh_prev is None else (rh - self._rh_prev) * 1000.0
+        self._rh_prev = rh
+        self._drh_fast += af_t * (d_inst_rh - self._drh_fast)
+        self._drh_adapt += as_t * (self._drh_fast - self._drh_adapt)
+        drh_eff = self._drh_fast - 0.65 * self._drh_adapt  # RH/s
 
         sig = lambda x: 1.0 / (1.0 + math.exp(-max(-20.0, min(20.0, x))))
+        k_dt = c.vp_k_dt_c_per_s
+        phasic_t = (2.2 * dt_eff) / (k_dt + abs(dt_eff))
 
-        # Cold VP3 (< 20 C strong), Warm VP2 (> 26 C strong), Evaporative/Cooling VP1
-        cold_act = sig((21.5 - t_c) / 1.8) + 0.35 * max(0.0, -dtemp_dt)
-        warm_act = sig((t_c - 25.5) / 1.8) + 0.35 * max(0.0, dtemp_dt)
-        vp1_act = (1.0 - rh) * sig((24.0 - t_c) / 2.2) + 0.25 * max(0.0, -dtemp_dt)
-        dry_act = max(0.0, (0.55 - rh) / 0.55) + 0.45 * max(0.0, -drh_dt)
-        moist_act = max(0.0, (rh - 0.45) / 0.55) + 0.45 * max(0.0, drh_dt)
+        # Pure excitatory cation open-probability modulation around ~15-20 Hz resting tone (zero Cl- g_inh!)
+        g_vp2 = c.vp_g_exc_max_ns * sig(-1.25 + phasic_t + 0.32 * (t_c - 25.0))            # Aristal warm dT/dt > 0
+        g_vp3a = c.vp_g_exc_max_ns * sig(-1.25 - phasic_t + 0.25 * (23.0 - t_c))           # Aristal phasic cooling
+        g_vp3b = c.vp_g_exc_max_ns * sig(-1.35 - 0.55 * phasic_t + 0.55 * (21.5 - t_c))    # Tonic cold
+        # Sacculus opponent triad: VP1d/VP4 dry vs VP1l/VP5 moist vs VP1m evaporative hygrocooling
+        phasic_rh = (1.8 * drh_eff) / (0.04 + abs(drh_eff))
+        g_vp1d = c.vp_g_exc_max_ns * sig(-1.10 - phasic_rh + 2.6 * (0.50 - rh))
+        g_vp4 = c.vp_g_exc_max_ns * sig(-1.15 - 0.8 * phasic_rh + 2.8 * (0.52 - rh))
+        g_vp1l = c.vp_g_exc_max_ns * sig(-1.10 + phasic_rh + 2.6 * (rh - 0.50))
+        g_vp5 = c.vp_g_exc_max_ns * sig(-1.15 + 0.8 * phasic_rh + 2.8 * (rh - 0.48))
+        g_vp1m = c.vp_g_exc_max_ns * sig(-1.25 - 0.75 * phasic_t + 1.4 * (1.0 - rh) + 0.22 * (23.5 - t_c))
 
-        g_vp3 = min(c.vp_g_exc_max_ns, c.vp_g_exc_max_ns * cold_act)
-        g_vp2 = min(c.vp_g_exc_max_ns, c.vp_g_exc_max_ns * warm_act)
-        g_vp1 = min(c.vp_g_exc_max_ns, c.vp_g_exc_max_ns * vp1_act)
-        g_vp4 = min(c.vp_g_exc_max_ns, c.vp_g_exc_max_ns * dry_act)
-        g_vp5 = min(c.vp_g_exc_max_ns, c.vp_g_exc_max_ns * moist_act)
+        for k_vp, gv in (
+            ("vp1d", g_vp1d), ("vp1l", g_vp1l), ("vp1m", g_vp1m),
+            ("vp2", g_vp2), ("vp3a", g_vp3a), ("vp3b", g_vp3b),
+            ("vp4", g_vp4), ("vp5", g_vp5),
+        ):
+            if len(b[k_vp]) > 0 and gv > 1e-4:
+                engine.add_external_conductance(b[k_vp], g_exc_nS=float(gv))
 
-        if len(b["vp3"]) > 0:
-            engine.add_external_conductance(b["vp3"], g_exc_nS=g_vp3, g_inh_nS=min(c.vp_g_inh_max_ns, 0.3 * g_vp2))
-        if len(b["vp2"]) > 0:
-            engine.add_external_conductance(b["vp2"], g_exc_nS=g_vp2, g_inh_nS=min(c.vp_g_inh_max_ns, 0.3 * g_vp3))
-        if len(b["vp1"]) > 0 and g_vp1 > 0.05:
-            engine.add_external_conductance(b["vp1"], g_exc_nS=g_vp1)
-        if len(b["vp4"]) > 0:
-            engine.add_external_conductance(b["vp4"], g_exc_nS=g_vp4, g_inh_nS=min(c.vp_g_inh_max_ns, 0.3 * g_vp5))
-        if len(b["vp5"]) > 0:
-            engine.add_external_conductance(b["vp5"], g_exc_nS=g_vp5, g_inh_nS=min(c.vp_g_inh_max_ns, 0.3 * g_vp4))
-
-        # 6-leg tactile encoding [T1_L, T2_L, T1_R, T2_R, T3_L, T3_R] onto LgAG & bristles
+        # Strictly somatotopic 6-leg tactile routing onto per-leg SNta (`tactile_ta`) — ZERO LgAG/head-BM cross-bleed!
         g_tact_mean = 0.0
         if tactile is not None:
             t_vec = np.clip(np.asarray(tactile, dtype=np.float64).reshape(-1), 0.0, 1.0)
@@ -458,107 +822,195 @@ class WorldAndNaturalRLPort:
             g_legs = c.tactile_g_exc_max_ns * t_phasic
             g_tact_mean = float(g_legs.mean())
 
-            # Left legs: indices 0, 1, 4; Right legs: indices 2, 3, 5
-            g_left = float(g_legs[[0, 1, 4]].mean())
-            g_right = float(g_legs[[2, 3, 5]].mean())
-            if len(b["lgag_l"]) > 0 and g_left > 1e-4:
-                engine.add_external_conductance(b["lgag_l"], g_exc_nS=g_left)
-            if len(b["lgag_r"]) > 0 and g_right > 1e-4:
-                engine.add_external_conductance(b["lgag_r"], g_exc_nS=g_right)
-            if len(b["lgag_l"]) == 0 and len(b["lgag_r"]) == 0 and len(b["lgag_all"]) > 0 and g_tact_mean > 1e-4:
-                engine.add_external_conductance(b["lgag_all"], g_exc_nS=g_tact_mean)
-            if len(b["bm_all"]) > 0 and g_tact_mean > 1e-4:
-                engine.add_external_conductance(b["bm_all"], g_exc_nS=0.6 * g_tact_mean)
+            for l_i in range(6):
+                gl = float(g_legs[l_i])
+                sn_idx = self._leg_tactile_sn[l_i]
+                if len(sn_idx) > 0 and gl > 1e-4:
+                    engine.add_external_conductance(sn_idx, g_exc_nS=gl)
         else:
             self._tactile_adapt *= math.exp(-1.0 / c.tactile_tau_adapt_ms)
 
+        if head_dust > 1e-4 and len(b["bm_eye_head"]) > 0:
+            engine.add_external_conductance(b["bm_eye_head"], g_exc_nS=float(c.tactile_g_exc_max_ns * min(1.0, head_dust)))
+
         return {
+            "g_vp1d_dry_nS": g_vp1d,
+            "g_vp1l_moist_nS": g_vp1l,
             "g_vp2_warm_nS": g_vp2,
-            "g_vp3_cold_nS": g_vp3,
+            "g_vp3_cold_nS": g_vp3a,
             "g_vp4_dry_nS": g_vp4,
             "g_vp5_moist_nS": g_vp5,
+            "dtemp_dt_eff_c_s": dt_eff,
             "g_tactile_mean_nS": g_tact_mean,
         }
 
-    def _step_natural_rl_1ms(
+    def _step_gustation_pheromones_and_rl_1ms(
         self,
         engine: Any,
         *,
         sugar: float,
         water: float,
         bitter: float,
+        salt_mM: float,
+        amino_acid: float,
+        fatty_acid: float,
+        sour_acid: float,
+        carbonation: float,
+        tarsal_taste: np.ndarray | Sequence[float] | None,
+        female_pheromone_7_11_hd: float,
+        male_pheromone_7_t: float,
         heat_nociception: float,
         temperature_c: float,
+        protein_hunger: float,
+        salt_hunger: float,
+        osmolality_mOsm: float,
+        per_contact_gate: float,
+        swallowing_gate: float,
     ) -> dict[str, Any]:
-        """Natural sensory RL: `GRN / Nociceptor -> SEZ -> PAM / PPL1` (zero weight hacking!)."""
+        """5-organ 8-chemical taste, `OBP49a` peripheral gating, `ppk23/25` pheromones & modality-partitioned RL."""
         c = self.cfg
         b = self._bindings
 
-        s_in = float(np.clip(sugar, 0.0, 1.0))
-        w_in = float(np.clip(water, 0.0, 1.0))
-        bit_in = float(np.clip(bitter, 0.0, 1.0))
+        c_sug = float(np.clip(sugar, 0.0, 1.0))
+        c_wat = float(np.clip(water, 0.0, 1.0))
+        c_bit = float(np.clip(bitter, 0.0, 1.0))
+        c_na = max(0.0, float(salt_mM))
+        c_aa = float(np.clip(amino_acid, 0.0, 1.0))
+        c_fat = float(np.clip(fatty_acid, 0.0, 1.0))
+        c_aci = float(np.clip(sour_acid, 0.0, 1.0))
+        c_co2 = float(np.clip(carbonation, 0.0, 1.0))
 
-        # TrpA1 noxious heat threshold at >= 35.0 C
+        # 1. Peripheral OBP49a bitter-on-sweet inhibition (Jeong et al. 2013) & osmotic ppk28 inhibition (Cameron 2010)
+        sweet_eff = c_sug / (1.0 + c.obp49a_bitter_supp * c_bit + c.acid_sweet_supp * c_aci)
+        solute_mOsm = 340.0 * c_sug + 2.0 * c_na + 120.0 * c_aa
+        water_eff = c_wat / (1.0 + (solute_mOsm / c.water_osm_half_mOsm) ** 2.5 + 1.8 * c_bit)
+
+        # 2. Biphasic Na+ salt coding (Jaeger et al. eLife 2018): low-salt (<100 mM) appetitive vs high-salt (>200 mM) aversive
+        low_salt_eff = (0.45 + 1.25 * np.clip(salt_hunger, 0.0, 1.0)) * (c_na / (25.0 + c_na)) * math.exp(-c_na / 135.0)
+        low_salt_eff = float(np.clip(low_salt_eff / (1.0 + 2.0 * c_bit), 0.0, 1.0))
+        high_na_exc = max(0.0, c_na - 150.0)
+        high_salt_eff = float((high_na_exc * high_na_exc) / (120.0 * 120.0 + high_na_exc * high_na_exc))
+
+        # 3. Protein-state-modulated amino acid (Steck 2018), medium-chain fatty acid, sour & carbonation
+        aa_eff = float(np.clip(c_aa * (0.55 + 1.15 * np.clip(protein_hunger, 0.0, 1.0)), 0.0, 1.0))
+        fat_eff = float(np.clip(c_fat / (1.0 + 2.0 * c_bit), 0.0, 1.0))
+        sour_app = float(c_aci * math.exp(-3.0 * c_aci) * 0.45)
+        sour_av = float((c_aci * c_aci) / (0.30 + c_aci * c_aci))
+
+        # 4. True TrpA1 / C4da thermal & mechanical nociception (strictly decoupled from ppk23/25 pheromones!)
         if temperature_c >= c.heat_nociception_threshold_c:
             heat_from_temp = 0.25 + 0.75 * min(1.0, (temperature_c - c.heat_nociception_threshold_c) / 5.0)
         else:
             heat_from_temp = 0.0
         noci_in = max(float(np.clip(heat_nociception, 0.0, 1.0)), heat_from_temp)
 
-        # Receptor kinetic envelopes (fast onset, physiological adaptation decay)
         def _upd(state: float, inp: float) -> float:
             tau = c.grn_tau_rise_ms if inp > state else c.grn_tau_decay_ms
             return state + (-math.expm1(-1.0 / tau)) * (inp - state)
 
-        self._sweet_state = _upd(self._sweet_state, s_in)
-        self._water_state = _upd(self._water_state, w_in)
-        self._bitter_state = _upd(self._bitter_state, bit_in)
+        self._sweet_state = _upd(self._sweet_state, sweet_eff)
+        self._water_state = _upd(self._water_state, water_eff)
+        self._bitter_state = _upd(self._bitter_state, c_bit)
+        self._low_salt_state = _upd(self._low_salt_state, low_salt_eff)
+        self._high_salt_state = _upd(self._high_salt_state, high_salt_eff)
+        self._amino_state = _upd(self._amino_state, aa_eff)
+        self._fatty_state = _upd(self._fatty_state, fat_eff)
+        self._sour_state = _upd(self._sour_state, sour_av)
+        self._carb_state = _upd(self._carb_state, c_co2)
+        self._pher_f_state = _upd(self._pher_f_state, float(np.clip(female_pheromone_7_11_hd, 0.0, 1.0)))
+        self._pher_m_state = _upd(self._pher_m_state, float(np.clip(male_pheromone_7_t, 0.0, 1.0)))
         self._noci_state = _upd(self._noci_state, noci_in)
 
-        # Disynaptic SEZ / ascending relay integration
-        app_drive = max(self._sweet_state, 0.85 * self._water_state)
-        av_drive = max(self._bitter_state, self._noci_state)
-        a_sez = -math.expm1(-1.0 / c.sez_relay_tau_ms)
-        self._sez_appetitive += a_sez * (app_drive - self._sez_appetitive)
-        self._sez_aversive += a_sez * (av_drive - self._sez_aversive)
+        # 5. Route across the 5 anatomical MaleCNS gustatory organs (Tastekin et al. Cell 2026)
+        #    - Organ 1: 6-leg tarsal GRNs (`LgLG` + `LgAG`) detect substrate tastants immediately on foot contact!
+        if tarsal_taste is not None:
+            tt = np.clip(np.asarray(tarsal_taste, dtype=np.float64).reshape(-1), 0.0, 1.0)
+            for l_i in range(min(6, tt.size)):
+                if tt[l_i] > 1e-4 and len(self._leg_grn_sn[l_i]) > 0:
+                    engine.add_external_conductance(self._leg_grn_sn[l_i], g_exc_nS=float(c.grn_g_exc_max_ns * tt[l_i]))
+        else:
+            tarsal_chem = max(self._sweet_state, self._water_state, self._bitter_state, self._amino_state, self._low_salt_state)
+            if tarsal_chem > 1e-4:
+                if len(b["grn_lgag_l"]) > 0:
+                    engine.add_external_conductance(b["grn_lgag_l"], g_exc_nS=float(0.80 * c.grn_g_exc_max_ns * tarsal_chem))
+                if len(b["grn_lgag_r"]) > 0:
+                    engine.add_external_conductance(b["grn_lgag_r"], g_exc_nS=float(0.80 * c.grn_g_exc_max_ns * tarsal_chem))
 
-        g_grn_sweet = c.grn_g_exc_max_ns * self._sweet_state
-        g_grn_water = c.grn_g_exc_max_ns * self._water_state
-        g_grn_bitter = c.grn_g_exc_max_ns * self._bitter_state
+        #    - Organ 2 & 3: External labellar bristles (`LB1..4`) & labellar taste pegs (`claw_tpGRN` / `dorsal_tpGRN`)
+        g_lb1 = c.grn_g_exc_max_ns * per_contact_gate * min(1.0, self._sweet_state + 0.65 * self._fatty_state + 0.35 * self._low_salt_state)
+        g_lb3 = c.grn_g_exc_max_ns * per_contact_gate * self._water_state
+        g_lb2 = c.grn_g_exc_max_ns * per_contact_gate * min(1.0, self._bitter_state + 0.85 * self._high_salt_state + 0.65 * self._sour_state)
+        g_lb4 = c.grn_g_exc_max_ns * per_contact_gate * min(1.0, self._amino_state + 0.80 * self._low_salt_state + sour_app)
+        g_tp_claw = c.grn_g_exc_max_ns * per_contact_gate * min(1.0, 0.90 * self._carb_state + 0.75 * self._amino_state + 0.55 * self._fatty_state)
+        g_tp_dors = c.grn_g_exc_max_ns * per_contact_gate * min(1.0, 0.80 * self._bitter_state + 0.75 * self._high_salt_state)
+
+        #    - Organ 4: Internal pharyngeal `PhG1..16` + `aPhM` bolus mechanoreceptors (strictly gated by swallowing!)
+        g_phg = c.grn_g_exc_max_ns * swallowing_gate * min(
+            1.0, self._sweet_state + 0.8 * self._amino_state + 0.8 * self._water_state + self._bitter_state
+        )
+        g_aphm = 0.65 * g_phg
+
+        for key_b, gv in (
+            ("grn_sweet_lb1", g_lb1),
+            ("grn_water_lb3", g_lb3),
+            ("grn_bitter_lb2", g_lb2),
+            ("grn_yeast_lb4", g_lb4),
+            ("tp_claw", g_tp_claw),
+            ("tp_dorsal", g_tp_dors),
+            ("grn_phg", g_phg),
+            ("bm_pharynx_flow", g_aphm),
+        ):
+            if len(b[key_b]) > 0 and gv > 1e-4:
+                engine.add_external_conductance(b[key_b], g_exc_nS=float(gv))
+
+        # 6. Foreleg/Wing Contact Pheromones (`ppk25+` F-cells vs `ppk23+/ppk25-` M-cells) & True Nociceptors
+        g_pher_f = c.pheromone_g_exc_max_ns * self._pher_f_state
+        g_pher_m = c.pheromone_g_exc_max_ns * self._pher_m_state
         g_noci = c.noci_g_exc_max_ns * self._noci_state
-        g_sez = c.sez_g_exc_max_ns * max(self._sez_appetitive, self._sez_aversive)
-        g_pam = c.dan_pam_g_exc_max_ns * self._sez_appetitive
-        g_ppl1 = c.dan_ppl1_g_exc_max_ns * self._sez_aversive
 
-        # 1. Primary gustatory & nociceptive sensory afferents
-        if len(b["grn_sweet"]) > 0 and g_grn_sweet > 1e-4:
-            engine.add_external_conductance(b["grn_sweet"], g_exc_nS=g_grn_sweet)
-        if len(b["grn_water"]) > 0 and g_grn_water > 1e-4:
-            engine.add_external_conductance(b["grn_water"], g_exc_nS=g_grn_water)
-        if len(b["grn_bitter"]) > 0 and g_grn_bitter > 1e-4:
-            engine.add_external_conductance(b["grn_bitter"], g_exc_nS=g_grn_bitter)
+        if len(b["pheromone_f"]) > 0 and g_pher_f > 1e-4:
+            engine.add_external_conductance(b["pheromone_f"], g_exc_nS=float(g_pher_f))
+        if len(b["pheromone_m"]) > 0 and g_pher_m > 1e-4:
+            engine.add_external_conductance(b["pheromone_m"], g_exc_nS=float(g_pher_m))
         if len(b["nociceptor"]) > 0 and g_noci > 1e-4:
-            engine.add_external_conductance(b["nociceptor"], g_exc_nS=g_noci)
+            engine.add_external_conductance(b["nociceptor"], g_exc_nS=float(g_noci))
 
-        # 2. Disynaptic SEZ & ascending relays (Burke 2012; Galili 2014; Huetteroth 2015)
-        if len(b["sez"]) > 0 and g_sez > 1e-4:
-            engine.add_external_conductance(b["sez"], g_exc_nS=g_sez)
-        if len(b["asc_noci"]) > 0 and g_noci > 1e-4:
-            engine.add_external_conductance(b["asc_noci"], g_exc_nS=0.75 * g_noci)
+        # 7. Sub-Saturating Modality-Partitioned Ascending Reinforcement (`OA-VUMa -> PAM_STM`, `PAM_water`, `PPL1`)
+        #    Deletes the indiscriminate 2,164-cell `idx_SEZ` & 1,846-cell `idx_AN` clamps!
+        sweet_nutr_us = min(1.0, self._sweet_state + 0.80 * self._amino_state + 0.70 * self._fatty_state + 0.55 * self._low_salt_state + 0.30 * self._carb_state)
+        water_us = self._water_state * float(np.clip((osmolality_mOsm - 292.0) / 35.0, 0.25, 1.40))
+        punish_us = min(1.0, max(self._bitter_state, self._high_salt_state, self._sour_state, self._noci_state))
 
-        # 3. Natural recruitment of PAM (reward) & PPL1 (punishment) dopaminergic neurons
-        if len(b["pam"]) > 0 and g_pam > 1e-4:
-            engine.add_external_conductance(b["pam"], g_exc_nS=g_pam)
-        if len(b["ppl1"]) > 0 and g_ppl1 > 1e-4:
-            engine.add_external_conductance(b["ppl1"], g_exc_nS=g_ppl1)
+        a_sez = -math.expm1(-1.0 / c.sez_relay_tau_ms)
+        self._us_sweet_stm += a_sez * (sweet_nutr_us - self._us_sweet_stm)
+        self._us_water_stm += a_sez * (min(1.0, water_us) - self._us_water_stm)
+        self._us_punish += a_sez * (punish_us - self._us_punish)
+
+        g_pam_sweet = c.dan_pam_sweet_stm_ns * self._us_sweet_stm
+        g_pam_water = c.dan_pam_water_ns * self._us_water_stm
+        g_ppl1 = c.dan_ppl1_punish_ns * self._us_punish
+
+        if len(b["oa_vuma"]) > 0 and self._us_sweet_stm > 1e-4:
+            engine.add_external_conductance(b["oa_vuma"], g_exc_nS=float(2.4 * self._us_sweet_stm))
+        if len(b["pam_sweet_stm"]) > 0 and g_pam_sweet > 1e-4:
+            engine.add_external_conductance(b["pam_sweet_stm"], g_exc_nS=float(g_pam_sweet))
+        if len(b["pam_water"]) > 0 and g_pam_water > 1e-4:
+            engine.add_external_conductance(b["pam_water"], g_exc_nS=float(g_pam_water))
+        if len(b["ppl1_punish"]) > 0 and g_ppl1 > 1e-4:
+            engine.add_external_conductance(b["ppl1_punish"], g_exc_nS=float(g_ppl1))
 
         return {
-            "g_grn_sweet_nS": g_grn_sweet,
-            "g_grn_water_nS": g_grn_water,
-            "g_grn_bitter_nS": g_grn_bitter,
+            "g_grn_sweet_nS": g_lb1,
+            "g_grn_water_nS": g_lb3,
+            "g_grn_bitter_nS": g_lb2,
+            "g_grn_yeast_salt_nS": g_lb4,
+            "g_grn_pharyngeal_nS": g_phg,
+            "g_pheromone_f_nS": g_pher_f,
+            "g_pheromone_m_nS": g_pher_m,
             "g_nociceptor_nS": g_noci,
-            "g_sez_nS": g_sez,
-            "g_pam_nS": g_pam,
+            "g_pam_nS": max(g_pam_sweet, g_pam_water),
+            "g_pam_sweet_stm_nS": g_pam_sweet,
+            "g_pam_water_nS": g_pam_water,
             "g_ppl1_nS": g_ppl1,
             "heat_nociception_effective": noci_in,
         }
@@ -567,36 +1019,63 @@ class WorldAndNaturalRLPort:
         self,
         engine: Any,
         *,
-        odor: np.ndarray | Mapping[str, float] | None = None,
+        odor: np.ndarray | Mapping[str, Any] | None = None,
         temperature_c: float = 23.0,
         humidity_rel: float = 0.55,
         tactile: np.ndarray | Sequence[float] | None = None,
         sugar: float = 0.0,
         water: float = 0.0,
         bitter: float = 0.0,
+        salt_mM: float = 0.0,
+        amino_acid: float = 0.0,
+        fatty_acid: float = 0.0,
+        sour_acid: float = 0.0,
+        carbonation: float = 0.0,
+        tarsal_taste: np.ndarray | Sequence[float] | None = None,
+        female_pheromone_7_11_hd: float = 0.0,
+        male_pheromone_7_t: float = 0.0,
         heat_nociception: float = 0.0,
+        protein_hunger: float = 0.35,
+        salt_hunger: float = 0.35,
+        osmolality_mOsm: float = 310.0,
+        per_contact_gate: float = 1.0,
+        swallowing_gate: float = 0.0,
+        head_dust: float = 0.0,
         custom_currents_pA: Mapping[int | str, float] | None = None,
     ) -> dict[str, Any]:
-        """Advance all world chemosensory, thermo/hygro, tactile & natural RL channels by `1 ms`."""
+        """Advance stereo olfaction, 7-VP thermo/hygro, somatotopic touch, 5-organ taste & natural RL by `1 ms`."""
         self._ensure_engine_bindings(engine)
 
-        olf_info = self._step_olfaction_1ms(engine, odor=odor)
+        olf_info = self._step_olfaction_1ms(engine, odor=odor, protein_hunger=protein_hunger)
         th_info = self._step_thermo_hygro_tactile_1ms(
             engine,
             temperature_c=temperature_c,
             humidity_rel=humidity_rel,
             tactile=tactile,
+            head_dust=head_dust,
         )
-        rl_info = self._step_natural_rl_1ms(
+        rl_info = self._step_gustation_pheromones_and_rl_1ms(
             engine,
             sugar=sugar,
             water=water,
             bitter=bitter,
+            salt_mM=salt_mM,
+            amino_acid=amino_acid,
+            fatty_acid=fatty_acid,
+            sour_acid=sour_acid,
+            carbonation=carbonation,
+            tarsal_taste=tarsal_taste,
+            female_pheromone_7_11_hd=female_pheromone_7_11_hd,
+            male_pheromone_7_t=male_pheromone_7_t,
             heat_nociception=heat_nociception,
             temperature_c=temperature_c,
+            protein_hunger=protein_hunger,
+            salt_hunger=salt_hunger,
+            osmolality_mOsm=osmolality_mOsm,
+            per_contact_gate=per_contact_gate,
+            swallowing_gate=swallowing_gate,
         )
 
-        # Optional direct somatic current injections from SensoryInput.custom_currents_pA
         n_custom = 0
         if custom_currents_pA:
             for key, current_val in custom_currents_pA.items():

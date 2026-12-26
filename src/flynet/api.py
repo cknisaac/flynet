@@ -392,16 +392,20 @@ class FlyNet:
         self.audition_port.set_step_input(
             audio=s.audio,
             wind_vec=s.wind_vec,
+            gravity_vec=s.gravity_vec,
             step_ms=n_substeps,
             sample_rate_hz=self.config.audio_sample_rate_hz,
         )
 
-        salience_dishab = float(max(s.sugar, s.water, s.bitter, s.heat_nociception))
+        salience_dishab = float(
+            max(s.sugar, s.water, s.bitter, s.amino_acid, s.heat_nociception, 1.0 if s.salt_mM > 200.0 else 0.0)
+        )
         total_spikes = 0
         mbon_app_spikes = 0.0
         mbon_avd_spikes = 0.0
         dn_spike_sums: dict[str, float] = {k: 0.0 for k in self._dn_telemetry_groups}
         motor_out: MotorOutput | None = None
+        last_pose: dict[str, Any] = getattr(self.body_port, "last_body_pose", {}) or {}
 
         for _ in range(n_substeps):
             if s.vision is not None or s.sky_pol_degree > 0.0:
@@ -413,11 +417,17 @@ class FlyNet:
                 )
             if s.vision is not None or s.ocelli is not None:
                 self.ocelli_port.step_1ms(self.engine, ocelli=s.ocelli, vision=s.vision)
-            if s.audio is not None or s.wind_vec is not None:
-                self.audition_port.step_1ms(self.engine)
+
+            # Active Hopf aristae + 3D 1g graviception + wind adaptation run continuously every 1 ms!
+            self.audition_port.step_1ms(self.engine, body_pose=last_pose)
 
             eff_sugar = float(s.sugar) * (self.viscera.reward_motivation_gain if self.viscera is not None else 1.0)
             eff_water = float(s.water) * (self.viscera.water_motivation_gain if self.viscera is not None else 1.0)
+            prot_h = float(getattr(self.viscera, "protein_hunger", 0.35)) if self.viscera is not None else 0.35
+            salt_h = float(getattr(self.viscera, "salt_hunger", 0.35)) if self.viscera is not None else 0.35
+            osm_v = float(getattr(self.viscera, "osmolality_mOsm", 310.0)) if self.viscera is not None else 310.0
+            swallow_g = float(getattr(self.viscera, "swallowing_gate", 0.0)) if self.viscera is not None else 0.0
+
             self.world_port.step_1ms(
                 self.engine,
                 odor=s.odor,
@@ -427,7 +437,19 @@ class FlyNet:
                 sugar=min(1.0, eff_sugar),
                 water=min(1.0, eff_water),
                 bitter=s.bitter,
+                salt_mM=s.salt_mM,
+                amino_acid=s.amino_acid,
+                fatty_acid=s.fatty_acid,
+                sour_acid=s.sour_acid,
+                carbonation=s.carbonation,
+                tarsal_taste=s.tarsal_taste,
+                female_pheromone_7_11_hd=s.female_pheromone_7_11_hd,
+                male_pheromone_7_t=s.male_pheromone_7_t,
                 heat_nociception=s.heat_nociception,
+                protein_hunger=prot_h,
+                salt_hunger=salt_h,
+                osmolality_mOsm=osm_v,
+                swallowing_gate=swallow_g,
                 custom_currents_pA=s.custom_currents_pA,
             )
             self.opto.step_1ms(self.engine)
@@ -461,6 +483,8 @@ class FlyNet:
                 octopamine=oa_val,
                 inject_proprioception=True,
             )
+            if motor_out.body_pose:
+                last_pose = motor_out.body_pose
 
         assert motor_out is not None
         telemetry = self._build_telemetry(

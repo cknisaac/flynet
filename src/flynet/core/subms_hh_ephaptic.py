@@ -29,28 +29,28 @@ import torch
 from flynet.core.malecns_engine import MaleCNSEngine
 
 # Complete biologically grounded Drosophila co-housed olfactory sensilla (Couto et al. 2005; Su et al. 2012; Task et al. 2022)
-#Ordered (Large-A dominant -> Small-B..D subordinate) per sensillum!
+# Ordered (Large-A dominant -> Small-B..D subordinate) per sensillum; solitary at1 (DA1) & ai1 (VA6l) excluded!
 OLFACTORY_SENSILLA_MAP: Final[dict[str, tuple[str, ...]]] = {
     "ab1": ("DM1", "VA2", "V", "DL1"),
     "ab2": ("DM4", "DM5"),
-    "ab3": ("DM2", "DL5"),
-    "ab4": ("DA2", "VA1d"),
+    "ab3": ("DM2", "VM5d"),
+    "ab4": ("DL5", "DA2"),
     "ab5": ("VA6", "DM3"),
-    "ab6": ("VC2", "DC2"),
-    "ab7": ("VM5d", "VC4"),
-    "ab8": ("VM5v", "DM3"),
+    "ab6": ("VA5", "DC2"),
+    "ab7": ("VM5v", "VC4"),
+    "ab8": ("VM2", "VM3"),
     "ab9": ("VA3", "D"),
     "ab10": ("DL4", "DM6"),
-    "at4": ("DA1", "VA1v", "DL3"),
-    "ai2": ("DC3", "DA4l"),
-    "ai3": ("DA4m", "DC1", "VA7m"),
-    "ac1": ("VL2p", "VM1"),
-    "ac2": ("VL1", "VM4"),
-    "ac3": ("DL2d", "DL2v", "VL2a"),
-    "ac4": ("VC5", "DP1m", "VL1"),
-    "pb1": ("VM7d", "VA4"),
+    "at4": ("VA1v", "VA1d", "DL3"),
+    "ai2": ("DC3", "DA3"),
+    "ai3": ("DC1", "DA4m", "DA4l"),
+    "ac1": ("VL2p", "VL1", "VM6v"),
+    "ac2": ("DP1l", "VL1", "VC5"),
+    "ac3": ("DL2d", "DL2v", "VC3"),
+    "ac4": ("VL2a", "VL1", "VM4"),
+    "pb1": ("VM7d", "VC2"),
     "pb2": ("VC1", "VA7l"),
-    "pb3": ("VM7v", "VA5"),
+    "pb3": ("VM7v", "VA4"),
 }
 
 _STRUCT_SENSILLUM: Final[int] = 0
