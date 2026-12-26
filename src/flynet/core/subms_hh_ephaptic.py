@@ -1,35 +1,22 @@
-"""Sub-Millisecond (25 us) Hodgkin-Huxley & Ephaptic Electric-Field Solver for FlyNet.
+"""Sub-Millisecond (25 us) Unipolar Hodgkin-Huxley & Ephaptic Electric-Field Solver for FlyNet (v2.0).
 
-Replaces coarse 1.0 ms threshold-and-reset spiking on `MaleCNSEngine` with:
+Replaces 1.0 ms threshold-and-reset spiking on `MaleCNSEngine` with:
   1. Unconditionally stable Rush-Larsen `Para` (`DmNav`) fast Na+ + `Shab/Shaw`
-     delayed-rectifier K+ (`Kv`) action-potential waveform dynamics grounded in
-     adult Drosophila electrophysiology (Gunay et al., J Neurosci 2015), integrated
-     at configurable `dt_sub = 1.0 / substeps` (default `substeps=40` -> `0.025 ms`
-     = `25 us`, supporting `10`, `20`, `40`, etc.) via coupled 2x2 semi-implicit
-     backward-Euler `(V_d, V_s)` solves.
-     - Measures genuine upward `0.0 mV` action-potential crossings, exact sub-ms
-       spike offset `[0, 1.0)` ms at `25 us` precision, AP peak voltage (`> +10 mV`),
-       and AP width above `-25 mV` (`~0.35-0.60 ms` isolated, dynamically broadening
-       during high-frequency bursts via cumulative `Shab` Kv / `Shal` I_A / `Para`
-       inactivation to scale presynaptic Ca2+ release efficacy `ap_ca_factor` in
-       `[0.8, 1.45]`).
-     - Non-spiking graded neurons (`is_graded_bool`: `R1-R8`, `L1-L5`, `Mi/Tm/T4/T5`,
-       `APL`, `DPM`) carry `gbar_na = 0`, `gbar_kv = 0` (`0` Na+ spikes, smooth
-       `25 us` passive + graded vesicular release integration).
-  2. Strictly `O(N)` biological ephaptic electric-field coupling (zero dense `N x N`
-     matrices) across three experimentally established Drosophila extracellular
-     micro-compartments:
-     - A. Co-housed Olfactory Sensilla (Su, Menuz, Reisert & Carlson, Nature 2012):
-          `ab1` (`DM1+VA2+DL1+V`), `ab2` (`DM4+DM5`), `ab3` (`DM2+DL5`),
-          `ab4` (`DA2+VA1d`), `ab5` (`VA6+DM3`), `at1/at4` (`DA1+VA1v+DL3`),
-          `ac3` (`DL2d+DC3+VL2a`), split Left/Right antenna.
-     - B. Optic-Lobe Lamina Cartridges (Weckstrom & Laughlin 2010):
-          `R1-R6` + `L1/L2/L3` grouped by `(side, hex1, hex2)` (active on
-          `full_malecns` and any preset with optic-lobe cartridges).
-     - C. Tightly Fasciculated White-Matter Axon Bundles (Anastassiou et al.,
-          Nat Neurosci 2011): Left/Right Mushroom Body peduncle bundles (`KCg`,
-          `KCab-p`, `KCab`, `KCapbp`) and Left/Right Cervical Giant-Fiber / fast
-          descending neck tracts (`DNp01` + cervical `DN` fascicles).
+     delayed-rectifier K+ (`Kv`) action-potential waveform dynamics on the compact
+     distal Spike Initiation Zone (`V_siz`, `0.45..3.2 pF`), coupled via exact
+     Schur elimination to the primary dendritic trunk (`V_dend`), passive cell body
+     (`V_soma` via `g_cbf`), and optional `B = 4` `MultiBranchDendriticTree` at
+     `dt_sub = 1.0 / substeps` (default `40` -> `25 us`; Gunay et al. *J. Neurosci.* 2015).
+  2. Substep-resolved rectifying `ShakB(N+16)/ShakB(L)` electrical transmission
+     (`DNp01 -> TTMn / PSI` evaluated at every `25 us` substep on `V_siz`) plus all
+     v2.0 active subthreshold currents (`Shal`, `Shab`, `I_NaP`, `Ca-alpha1T`,
+     `Dmca1D`, `DmIh`, `Atpalpha` electrogenic pump sAHP, dynamic `E_Cl`).
+  3. Strictly `O(N)` biological ephaptic electric-field coupling across:
+     - A. All 20 multi-neuron antennal & maxillary-palp olfactory sensilla
+          (`ab1..ab10, at4, ai2, ai3, ac1..ac4, pb1..pb3`; Couto et al. 2005;
+          Su et al. *Nature* 2012; Zhang et al. *Nat. Commun.* 2019; Task et al. 2022)
+     - B. Optic-lobe lamina cartridges (`R1-R6 + L1/L2/L3`, incl. `GluCla`; Weckstrom & Laughlin 2010)
+     - C. Fasciculated white-matter axon bundles (`MB` peduncle & cervical `DN` neck tracts; Anastassiou 2011)
 """
 from __future__ import annotations
 
@@ -41,52 +28,58 @@ import torch
 
 from flynet.core.malecns_engine import MaleCNSEngine
 
-# Canonical Drosophila antennal sensillum pairings (Su, Menuz, Reisert & Carlson, Nature 2012)
+# Complete biologically grounded Drosophila co-housed olfactory sensilla (Couto et al. 2005; Su et al. 2012; Task et al. 2022)
+#Ordered (Large-A dominant -> Small-B..D subordinate) per sensillum!
 OLFACTORY_SENSILLA_MAP: Final[dict[str, tuple[str, ...]]] = {
-    "ab1": ("DM1", "VA2", "DL1", "V"),
+    "ab1": ("DM1", "VA2", "V", "DL1"),
     "ab2": ("DM4", "DM5"),
     "ab3": ("DM2", "DL5"),
     "ab4": ("DA2", "VA1d"),
     "ab5": ("VA6", "DM3"),
-    "at1_at4": ("DA1", "VA1v", "DL3"),
-    "ac3": ("DL2d", "DC3", "VL2a"),
+    "ab6": ("VC2", "DC2"),
+    "ab7": ("VM5d", "VC4"),
+    "ab8": ("VM5v", "DM3"),
+    "ab9": ("VA3", "D"),
+    "ab10": ("DL4", "DM6"),
+    "at4": ("DA1", "VA1v", "DL3"),
+    "ai2": ("DC3", "DA4l"),
+    "ai3": ("DA4m", "DC1", "VA7m"),
+    "ac1": ("VL2p", "VM1"),
+    "ac2": ("VL1", "VM4"),
+    "ac3": ("DL2d", "DL2v", "VL2a"),
+    "ac4": ("VC5", "DP1m", "VL1"),
+    "pb1": ("VM7d", "VA4"),
+    "pb2": ("VC1", "VA7l"),
+    "pb3": ("VM7v", "VA5"),
 }
 
-# Ephaptic structure type codes
 _STRUCT_SENSILLUM: Final[int] = 0
 _STRUCT_LAMINA_CARTRIDGE: Final[int] = 1
 _STRUCT_AXON_BUNDLE: Final[int] = 2
 
-# Default biophysical constants for Gunay et al. (2015) adult Drosophila Para/Kv + Ephaptic solver
 SUBMS_HH_DEFAULTS: Final[dict[str, float]] = {
-    # Reversal potentials (mV)
     "e_na_mv": 55.0,
     "e_k_mv": -80.0,
-    # Specific active conductance densities (nS / pF == ms^-1), capacitance-matched across all 24 families
     "rho_na_ns_per_pf": 62.0,
     "rho_kv_ns_per_pf": 44.0,
-    # Para (DmNav) activation m^3 kinetics (anchored to V_th = -45 mV via per-neuron shift)
     "na_v_half_m_mv": -29.8,
     "na_k_m_mv": 4.0,
     "na_tau_m_min_ms": 0.035,
     "na_tau_m_span_ms": 0.16,
     "na_tau_m_v_mv": -30.0,
     "na_tau_m_k_mv": 8.0,
-    # Para (DmNav) inactivation h kinetics (high availability at rest & slow ramps across all 24 families)
     "na_v_half_h_mv": -39.5,
     "na_k_h_mv": 5.5,
     "na_tau_h_min_ms": 0.22,
     "na_tau_h_span_ms": 2.20,
     "na_tau_h_v_mv": -34.0,
     "na_tau_h_k_mv": 6.0,
-    # Shab/Shaw delayed-rectifier Kv activation n^4 kinetics
     "kv_v_half_n_mv": -24.5,
     "kv_k_n_mv": 7.5,
     "kv_tau_n_min_ms": 0.20,
     "kv_tau_n_span_ms": 1.90,
     "kv_tau_n_v_mv": -22.0,
     "kv_tau_n_k_mv": 10.0,
-    # Cumulative Shab (Kv2) C-type inactivation h_kv -> burst-dependent AP broadening
     "kv_h_floor": 0.20,
     "kv_v_half_h_mv": -15.0,
     "kv_k_h_mv": 6.5,
@@ -94,14 +87,12 @@ SUBMS_HH_DEFAULTS: Final[dict[str, float]] = {
     "kv_tau_h_span_ms": 80.0,
     "kv_tau_h_v_mv": -15.0,
     "kv_tau_h_k_mv": 6.0,
-    # Action-potential detection & width-to-Ca2+ coupling (Geiger & Jonas 2000)
     "ap_detect_v_mv": 0.0,
     "ap_halfwidth_v_mv": -25.0,
     "ap_hw_ref_ms": 0.48,
     "ap_ca_exp": 1.45,
     "ap_ca_min": 0.80,
     "ap_ca_max": 1.45,
-    # Ephaptic compartment resistances (GOhm = mV / pA) and RC time constants (ms)
     "sensillum_r_gohm": 0.22,
     "sensillum_tau_ms": 0.20,
     "sensillum_v_clip_mv": 20.0,
@@ -115,10 +106,7 @@ SUBMS_HH_DEFAULTS: Final[dict[str, float]] = {
 
 
 class SubMsHHEphapticSolver:
-    """Sub-millisecond (25 us) Hodgkin-Huxley `Para`/`Kv` + `O(N)` Ephaptic Solver.
-
-    Drop-in high-precision stepper wrapping a live `MaleCNSEngine` on CPU or CUDA.
-    """
+    """Sub-millisecond (25 us) Unipolar 3-Compartment Hodgkin-Huxley `Para`/`Kv` + `O(N)` Ephaptic Solver."""
 
     def __init__(
         self,
@@ -144,11 +132,8 @@ class SubMsHHEphapticSolver:
             self.params[k] = float(v)
 
         p = self.params
-        dev = self.device
-        n = self.num_neurons
         dt_sub = self.dt_sub_ms
 
-        # Active reversal potentials & kinetics scalars
         self.e_na: float = float(p["e_na_mv"])
         self.e_k: float = float(p["e_k_mv"])
         self.ap_detect_v_mv: float = float(p["ap_detect_v_mv"])
@@ -158,55 +143,56 @@ class SubMsHHEphapticSolver:
         self.ap_ca_min: float = float(p["ap_ca_min"])
         self.ap_ca_max: float = float(p["ap_ca_max"])
 
-        # Per-substep passive capacitance reciprocals & exponential decay factors
-        self.c_d: torch.Tensor = (engine.dt_ms / engine.inv_cd).clone()
-        self.c_s: torch.Tensor = (engine.dt_ms / engine.inv_cs).clone()
+        self.c_d: torch.Tensor = engine.c_d.clone()
+        self.c_s: torch.Tensor = engine.c_s.clone()
         self.inv_cd_sub: torch.Tensor = engine.inv_cd / float(self.substeps)
+        self.inv_cd_trunk_sub: torch.Tensor = engine.inv_cd_trunk / float(self.substeps)
         self.inv_cs_sub: torch.Tensor = engine.inv_cs / float(self.substeps)
+        self.inv_csoma_sub: torch.Tensor = engine.inv_csoma / float(self.substeps)
 
         self.q_ach_sub: float = math.exp(-dt_sub / float(engine.params["tau_ach_ms"]))
-        self.q_gaba_sub: float = math.exp(-dt_sub / float(engine.params["tau_gaba_ms"]))
+        self.q_gaba_vec_sub: torch.Tensor = torch.exp(-dt_sub / engine.tau_gaba_vec)
         self.q_glucl_sub: float = math.exp(-dt_sub / float(engine.params["tau_glucl_ms"]))
         self.q_ma_sub: float = math.exp(-dt_sub / float(engine.params["tau_ma_ms"]))
         self.q_ha_sub: float = math.exp(-dt_sub / float(engine.params["tau_ha_ms"]))
+        self.q_shab_sub: float = math.exp(-dt_sub / float(engine.params["tau_shab_ms"]))
+        self.q_nap_sub: float = math.exp(-dt_sub / float(engine.params["tau_nap_ms"]))
+        self.q_cat_m_sub: float = math.exp(-dt_sub / float(engine.params["tau_cat_m_ms"]))
+        self.q_cat_h_sub: float = math.exp(-dt_sub / float(engine.params["tau_cat_h_ms"]))
+        self.q_cal_sub: float = math.exp(-dt_sub / float(engine.params["tau_cal_ms"]))
+        self.q_ih_sub: float = math.exp(-dt_sub / float(engine.params["tau_ih_ms"]))
         self.q_bk_sub: float = math.exp(-dt_sub / float(engine.params["tau_bk_ms"]))
         self.q_dsk_sub: float = math.exp(-dt_sub / float(engine.params["tau_dsk_ms"]))
         self.q_kcnq_sub: float = math.exp(-dt_sub / float(engine.params["tau_kcnq_ms"]))
 
-        # Exact geometric-sum scaling so S substeps of `g = q_sub * g + tri_sub`
-        # reproduce `q_1ms * g_0 + tri` bit-equivalently at the end of 1.0 ms!
         self._tri_scale_ach: float = (
             1.0 if self.substeps == 1 else (1.0 - self.q_ach_sub) / max(1e-9, 1.0 - engine.q_ach)
         )
-        self._tri_scale_gaba: float = (
-            1.0 if self.substeps == 1 else (1.0 - self.q_gaba_sub) / max(1e-9, 1.0 - engine.q_gaba)
+        self._tri_scale_gaba_vec: torch.Tensor = (
+            torch.ones_like(self.q_gaba_vec_sub)
+            if self.substeps == 1
+            else (1.0 - self.q_gaba_vec_sub) / torch.clamp(1.0 - engine.q_gaba_vec, min=1e-9)
         )
         self._tri_scale_glucl: float = (
             1.0 if self.substeps == 1 else (1.0 - self.q_glucl_sub) / max(1e-9, 1.0 - engine.q_glucl)
         )
 
-        # Capacitance-matched Para (DmNav) & Shab/Shaw (Kv) maximal conductances (nS)
-        # Graded non-spiking neurons (`~is_spiking_bool`) strictly have gbar_na = 0, gbar_kv = 0!
+        # Capacitance-matched Para (DmNav) & Shab/Shaw (Kv) maximal conductances on compact distal SIZ `c_s`!
+        # Ensure SIZ active conductances dominate dendrite->SIZ coupling `g_c` so distal APs crest > +10 mV cleanly.
         sp_mask_f = engine.is_spiking_bool.to(dtype=torch.float32)
-        self.gbar_na: torch.Tensor = sp_mask_f * (float(p["rho_na_ns_per_pf"]) * self.c_s)
-        self.gbar_kv: torch.Tensor = sp_mask_f * (float(p["rho_kv_ns_per_pf"]) * self.c_s)
-        # Threshold shift anchoring Para/Kv activation to each family's FlyCellAtlas V_th
+        c_siz_eff = torch.maximum(self.c_s, 0.85 * engine.g_c)
+        self.gbar_na: torch.Tensor = sp_mask_f * (float(p["rho_na_ns_per_pf"]) * c_siz_eff)
+        self.gbar_kv: torch.Tensor = sp_mask_f * (float(p["rho_kv_ns_per_pf"]) * c_siz_eff)
         self._v_shift: torch.Tensor = torch.where(
             engine.is_spiking_bool,
             (engine.v_th - (-45.0)).clamp(-8.0, 8.0),
             torch.zeros_like(engine.v_th),
         )
 
-        # Build O(N) biological ephaptic micro-compartments (Structures A, B, C)
         self._build_ephaptic_fascicles(engine)
-
-        # Pre-allocate HH gating, AP telemetry, ephaptic, and scratch buffers
         self._alloc_buffers()
         self.reset_state()
 
-    # -----------------------------------------------------------------------
-    # O(N) Anatomical Ephaptic Compartment Construction (Structures A, B, C)
-    # -----------------------------------------------------------------------
     def _build_ephaptic_fascicles(self, engine: MaleCNSEngine) -> None:
         n = engine.num_neurons
         t = engine.tables_np
@@ -220,6 +206,8 @@ class SubMsHHEphapticSolver:
         fasc_tau_ms: list[float] = []
         fasc_v_clip: list[float] = []
         fasc_sizes: list[int] = []
+        # Asymmetric morphometric extracellular current emission weights (Large-A 1.35x vs Small-B..D 0.72x; Zhang 2019)
+        eph_emit_w_np = np.ones(n, dtype=np.float32)
 
         sensillum_names: list[str] = []
         axon_bundle_names: list[str] = []
@@ -236,7 +224,6 @@ class SubMsHHEphapticSolver:
             tau_ms: float,
             v_clip_mv: float,
         ) -> bool:
-            # Exclude already-assigned neurons to preserve disjoint O(N) partition
             avail = [i for i in indices if fasc_id_np[i] < 0]
             if len(avail) < 2:
                 return False
@@ -250,7 +237,7 @@ class SubMsHHEphapticSolver:
             fasc_sizes.append(len(avail))
             return True
 
-        # --- Structure A: Co-housed Olfactory Sensilla (Su et al., Nature 2012) ---
+        # --- Structure A: All 20 Co-housed Olfactory Sensilla with Asymmetric A > B Morphometry (Zhang et al. 2019) ---
         gmap = engine.get_orn_glomerulus_map()
         r_sens_base = float(p["sensillum_r_gohm"])
         tau_sens = float(p["sensillum_tau_ms"])
@@ -260,16 +247,17 @@ class SubMsHHEphapticSolver:
             k_classes = len(glom_tuple)
             for side_code in ("L", "R"):
                 members: list[int] = []
-                for gname in glom_tuple:
+                for rank_idx, gname in enumerate(glom_tuple):
                     idx_arr = gmap.get(gname)
                     if idx_arr is None or len(idx_arr) == 0:
                         continue
+                    w_morph = 1.38 if rank_idx == 0 else (0.82 if rank_idx == 1 else 0.65)
                     for idx in idx_arr:
                         ii = int(idx)
-                        if engine.sides[ii] == side_code:
+                        if engine.sides[ii] == side_code and fasc_id_np[ii] < 0:
                             members.append(ii)
+                            eph_emit_w_np[ii] = w_morph
                 if len(members) >= 2:
-                    # Scale-invariant single-sensillum resistance: N_sensilla = len(members) / k_classes
                     r_eff = r_sens_base * (float(k_classes) / float(len(members)))
                     fname = f"sensillum_{sens_name}_{side_code}"
                     if _add_fascicle(fname, members, _STRUCT_SENSILLUM, r_eff, tau_sens, clip_sens):
@@ -307,7 +295,6 @@ class SubMsHHEphapticSolver:
             for (side_code, h1_i, h2_i), members in sorted(cart_groups.items()):
                 if len(members) < 2:
                     continue
-                # Typical lamina cartridge houses 6 R1-R6 + 3 L1-L3 = ~9 cells
                 r_eff = r_lam_base * (9.0 / float(max(2, len(members))))
                 fname = f"lamina_{side_code}_{h1_i}_{h2_i}"
                 if _add_fascicle(fname, members, _STRUCT_LAMINA_CARTRIDGE, r_eff, tau_lam, clip_lam):
@@ -319,7 +306,6 @@ class SubMsHHEphapticSolver:
         tau_axon = float(p["axon_tau_ms"])
         clip_axon = float(p["axon_v_clip_mv"])
 
-        # C1. Left/Right Mushroom Body Peduncle Bundles (KCg, KCab-p, KCab, KCapbp)
         kc_idx = t.get("idx_KC", np.zeros(0, dtype=np.int64))
         mb_bundles: dict[tuple[str, str], list[int]] = {}
         for idx in kc_idx:
@@ -349,7 +335,6 @@ class SubMsHHEphapticSolver:
                 axon_bundle_names.append(fname)
                 n_axon_neurons += fasc_sizes[-1]
 
-        # C2. Left/Right Cervical Giant-Fiber & Fast Descending Neck Tracts (Namiki et al. 2018)
         dn_idx = t.get("idx_DN", np.zeros(0, dtype=np.int64))
         dn_esc_set = set(int(i) for i in t.get("idx_DN_escape", np.zeros(0, dtype=np.int64)))
         neck_bundles: dict[tuple[str, str], list[int]] = {}
@@ -399,6 +384,7 @@ class SubMsHHEphapticSolver:
 
         self._eph_neuron_idx: torch.Tensor = torch.from_numpy(coupled_idx_np).to(device=dev, dtype=torch.long)
         self._eph_fasc_idx: torch.Tensor = torch.from_numpy(coupled_fid_np).to(device=dev, dtype=torch.long)
+        self._eph_emit_w: torch.Tensor = torch.from_numpy(eph_emit_w_np[coupled_idx_np]).to(device=dev, dtype=torch.float32)
         self._eph_is_sens: torch.Tensor = torch.from_numpy(coupled_stype_np == _STRUCT_SENSILLUM).to(device=dev)
         self._eph_is_lam: torch.Tensor = torch.from_numpy(coupled_stype_np == _STRUCT_LAMINA_CARTRIDGE).to(device=dev)
         self._eph_is_dend_cleft: torch.Tensor = self._eph_is_sens | self._eph_is_lam
@@ -414,7 +400,6 @@ class SubMsHHEphapticSolver:
             self._fasc_v_clip = torch.zeros(0, dtype=torch.float32, device=dev)
             self._fasc_q_ext = torch.zeros(0, dtype=torch.float32, device=dev)
 
-        # Pre-gather constant conductances on coupled neurons for fast O(M) inner-loop ephaptic step
         if self._eph_neuron_idx.numel() > 0:
             self._eph_g_ld: torch.Tensor = engine.g_ld.squeeze(1).index_select(0, self._eph_neuron_idx)
             self._eph_g_c: torch.Tensor = engine.g_c.squeeze(1).index_select(0, self._eph_neuron_idx)
@@ -422,26 +407,20 @@ class SubMsHHEphapticSolver:
             self._eph_g_ld = torch.zeros(0, dtype=torch.float32, device=dev)
             self._eph_g_c = torch.zeros(0, dtype=torch.float32, device=dev)
 
-    # -----------------------------------------------------------------------
-    # Dynamic Buffer Allocation & State Reset
-    # -----------------------------------------------------------------------
     def _alloc_buffers(self) -> None:
         n = self.num_neurons
         dev = self.device
 
-        # Hodgkin-Huxley Para (DmNav) & Shab/Shaw (Kv) gating variables (N, 1)
         self.m_na = torch.zeros((n, 1), dtype=torch.float32, device=dev)
         self.h_na = torch.ones((n, 1), dtype=torch.float32, device=dev)
         self.n_kv = torch.zeros((n, 1), dtype=torch.float32, device=dev)
         self.h_kv = torch.ones((n, 1), dtype=torch.float32, device=dev)
 
-        # Persistent cross-millisecond AP waveform tracking state (N, 1)
         self._ap_above_dur_ms = torch.zeros((n, 1), dtype=torch.float32, device=dev)
         self._ap_cur_peak_mV = torch.full((n, 1), -85.0, dtype=torch.float32, device=dev)
         self._ap_triggered = torch.zeros((n, 1), dtype=torch.bool, device=dev)
         self._prev_vs_mV = torch.zeros((n, 1), dtype=torch.float32, device=dev)
 
-        # Public 1D telemetry buffers (backed by (N, 1) columns for zero-copy views)
         self._last_ap_peak_col = torch.full((n, 1), -85.0, dtype=torch.float32, device=dev)
         self._last_ap_halfwidth_col = torch.zeros((n, 1), dtype=torch.float32, device=dev)
         self._last_spike_offset_col = torch.full((n, 1), -1.0, dtype=torch.float32, device=dev)
@@ -456,18 +435,18 @@ class SubMsHHEphapticSolver:
         self.ap_ca_factor: torch.Tensor = self._ap_ca_factor_col.squeeze(1)
         self.v_ext_mV: torch.Tensor = self._v_ext_col.squeeze(1)
 
-        # Ephaptic fascicle potential state (F,) & scratch buffers
         self._v_ext_fasc = torch.zeros(self.n_fascicles, dtype=torch.float32, device=dev)
         self._i_fasc_buf = torch.zeros(self.n_fascicles, dtype=torch.float32, device=dev)
         self._i_eph_d_col = torch.zeros((n, 1), dtype=torch.float32, device=dev)
         self._i_eph_s_col = torch.zeros((n, 1), dtype=torch.float32, device=dev)
 
-        # Per-1ms spike accumulator scratch
         self._sp_1ms_bool = torch.zeros((n, 1), dtype=torch.bool, device=dev)
         self._sp_1ms_f = torch.zeros((n, 1), dtype=torch.float32, device=dev)
         self._tri_ach_sub = torch.zeros((n, 1), dtype=torch.float32, device=dev)
         self._tri_gaba_sub = torch.zeros((n, 1), dtype=torch.float32, device=dev)
         self._tri_glucl_sub = torch.zeros((n, 1), dtype=torch.float32, device=dev)
+        self._igap_s_rect_sub = torch.zeros((n, 1), dtype=torch.float32, device=dev)
+        self._ggap_s_rect_sub = torch.zeros((n, 1), dtype=torch.float32, device=dev)
 
     def _compute_hh_steady_states(
         self, v_eff: torch.Tensor
@@ -512,21 +491,13 @@ class SubMsHHEphapticSolver:
         self._sp_1ms_bool.zero_()
         self._sp_1ms_f.zero_()
 
-    # -----------------------------------------------------------------------
-    # Core 1.0 ms Stepper with `substeps` x `25 us` HH & Ephaptic Integration
-    # -----------------------------------------------------------------------
     @torch.no_grad()
     def step_1ms_with_substeps(
         self,
         engine: MaleCNSEngine | None = None,
         mb_plasticity: Any = None,
     ) -> torch.Tensor:
-        """Advance `MaleCNSEngine` by 1.0 ms using `substeps` HH + ephaptic substeps.
-
-        Returns 1D float32 spike indicator tensor `(num_neurons,)` (`0.0` or `1.0`),
-        fully updating `engine.sp_stack`, `engine._last_spikes_col`, `engine.sim_time_ms`,
-        and clearing staged external inputs identically to `engine.step_1ms`.
-        """
+        """Advance `MaleCNSEngine` by 1.0 ms using `substeps` unipolar 3-comp HH + ephaptic substeps."""
         eng = self.engine if engine is None else engine
         if eng.num_neurons != self.num_neurons:
             raise ValueError(
@@ -538,59 +509,55 @@ class SubMsHHEphapticSolver:
         p = self.params
         dt_sub = self.dt_sub_ms
         n_sub = self.substeps
+        tree_active = bool(eng._tree_active_this_step and (eng._dendrite_tree is not None))
 
-        # 1. Single-SpMV 3-NT x D-delay chemical synaptic propagation (spiking + graded)
-        tri = torch.sparse.mm(eng.w_tri_gpu, eng.sp_stack)  # (3N, 1)
-        self._tri_ach_sub.copy_(tri[:n])
-        self._tri_gaba_sub.copy_(tri[n : 2 * n])
-        self._tri_glucl_sub.copy_(tri[2 * n :])
+        # 1. Synaptic propagation (respecting MultiBranchDendriticTree Schur star-tree elimination!)
+        if tree_active:
+            self._tri_ach_sub.copy_(eng._ext_ge if eng._has_ext_input else torch.zeros_like(eng._ext_ge)).mul_(self._tri_scale_ach)
+            self._tri_gaba_sub.copy_(eng._ext_gi if eng._has_ext_input else torch.zeros_like(eng._ext_gi)).mul_(self._tri_scale_gaba_vec)
+            self._tri_glucl_sub.zero_()
+            tri_ach, tri_gaba, tri_glucl = eng._tree_d_ach, eng._tree_d_gaba, eng._tree_d_glucl
+            inv_cd_sub = self.inv_cd_trunk_sub
+            g_ld_eff = eng.g_ld_trunk
+            g_ld_el_eff = eng.g_ld_el_trunk
+        else:
+            tri = torch.sparse.mm(eng.w_tri_gpu, eng.sp_stack)
+            tri_ach, tri_gaba, tri_glucl = tri[:n], tri[n : 2 * n], tri[2 * n :]
+            self._tri_ach_sub.copy_(tri_ach)
+            self._tri_gaba_sub.copy_(tri_gaba)
+            self._tri_glucl_sub.copy_(tri_glucl)
+            if eng._has_ext_input:
+                self._tri_ach_sub.add_(eng._ext_ge)
+                self._tri_gaba_sub.add_(eng._ext_gi)
+            self._tri_ach_sub.mul_(self._tri_scale_ach)
+            self._tri_gaba_sub.mul_(self._tri_scale_gaba_vec)
+            self._tri_glucl_sub.mul_(self._tri_scale_glucl)
+            inv_cd_sub = self.inv_cd_sub
+            g_ld_eff = eng.g_ld
+            g_ld_el_eff = eng.g_ld_el
 
-        if eng._has_ext_input:
-            self._tri_ach_sub.add_(eng._ext_ge)
-            self._tri_gaba_sub.add_(eng._ext_gi)
-
-        self._tri_ach_sub.mul_(self._tri_scale_ach)
-        self._tri_gaba_sub.mul_(self._tri_scale_gaba)
-        self._tri_glucl_sub.mul_(self._tri_scale_glucl)
-
-        # 2. Uniform inhibitable OU miniature synaptic conductance background
+        # 2. OU miniature synaptic conductance background
         if eng.enable_ou_noise:
             eng._xi_e.normal_(generator=eng.gen)
             eng._xi_i.normal_(generator=eng.gen)
             eng.ge_bg.mul_(eng.q_bg).add_(eng.ou_drift_e).addcmul_(eng.ou_std_e, eng._xi_e).clamp_(min=0.0)
             eng.gi_bg.mul_(eng.q_bg).add_(eng.ou_drift_i).addcmul_(eng.ou_std_i, eng._xi_i).clamp_(min=0.0)
 
-        # 3. Wireless monoaminergic GPCR slow modulation (OA / 5-HT / DA)
-        eng._ge_mod.zero_()
-        eng._gk_extra.zero_()
-        if eng.enable_neuromodulators:
-            k_h = float(eng.params["gpcr_k_half"])
-            m_oa_v = eng.c_oa_vuma1 / (k_h + eng.c_oa_vuma1)
-            m_oa_o = eng.c_oa_optic / (k_h + eng.c_oa_optic)
-            m_5ht_al = eng.c_5ht_al / (k_h + eng.c_5ht_al)
-            m_5ht_cx = eng.c_5ht_cx / (k_h + eng.c_5ht_cx)
-            m_da_cx = eng.c_da_cx / (k_h + eng.c_da_cx)
-            m_da_p2 = eng.c_da_ppl2 / (k_h + eng.c_da_ppl2)
-            eng.oa_optic_gain.copy_(1.0 + float(eng.params["oa_optic_gain_alpha"]) * m_oa_o)
+        # 3-4. Slow metabotropic receptors, signed GPCRs, mAChR-B & axo-axonic bouton gates
+        eng._prepare_modulators_and_metabotropic(tri_ach, tri_gaba, tri_glucl)
 
-            if eng.oa_vuma1_tgt.numel() > 0:
-                eng._ge_mod.index_add_(0, eng.oa_vuma1_tgt, (0.040 * m_oa_v * eng.oa_vuma1_w).unsqueeze(1))
-            if eng.oa_optic_tgt.numel() > 0:
-                eng._ge_mod.index_add_(0, eng.oa_optic_tgt, (0.030 * m_oa_o * eng.oa_optic_w).unsqueeze(1))
-            if eng.s5ht_al_tgt.numel() > 0:
-                eng._ge_mod.index_add_(0, eng.s5ht_al_tgt, (0.025 * m_5ht_al * eng.s5ht_al_w).unsqueeze(1))
-            if eng.s5ht_cx_tgt.numel() > 0:
-                eng._gk_extra.index_add_(0, eng.s5ht_cx_tgt, (0.030 * m_5ht_cx * eng.s5ht_cx_w).unsqueeze(1))
-            if eng.da_cx_tgt.numel() > 0:
-                eng._ge_mod.index_add_(0, eng.da_cx_tgt, (0.030 * m_da_cx * eng.da_cx_w).unsqueeze(1))
-            if eng.da_ppl2_tgt.numel() > 0:
-                eng._ge_mod.index_add_(0, eng.da_ppl2_tgt, (0.020 * m_da_p2 * eng.da_ppl2_w).unsqueeze(1))
+        # 5. Dynamic Nernst Cl- reversals + Electrogenic Na+/K+-ATPase pump sAHP
+        e_glucl_i = -eng.nernst_rtf * torch.log(100.0 / torch.clamp(eng.cl_i, 1.5, 45.0))
+        e_gaba_i = -eng.nernst_rtf * torch.log(100.0 / torch.clamp(eng.cl_i + 0.95, 2.0, 46.0))
+        eng.e_gaba_vec.copy_(e_gaba_i)
+        eng.e_glucl_vec.copy_(e_glucl_i)
 
-        # 4. Whole-MB KC mAChR-B slow GIRK K+ inhibition
-        if eng.enable_machrb and eng.n_kc > 0:
-            eng._gk_extra.index_add_(0, eng.kc_i, eng.gk_machrb)
+        na3 = eng.na_i * eng.na_i * eng.na_i
+        i_pump_out = eng.ipump_max * torch.clamp(na3 / (na3 + eng.na_k3) - eng.na_phi_rest, min=0.0)
+        ca_ex = torch.clamp(eng.ca_i - eng.ca_i_rest, min=0.0)
+        g_dsk_ca = 0.35 * eng.dg_dsk * ((ca_ex * ca_ex) / (0.30 + ca_ex * ca_ex))
 
-        # 5. Pan-CNS Ohmic + Rectifying ShakB/Innexin Electrical Gap-Junction Laplacian
+        # 6. Ohmic + Dendritic Rectifying Gap Junctions (SIZ rectifying gap junctions run inside 25 us loop!)
         eng._igap_d.zero_()
         eng._igap_s.zero_()
         eng._ggap_d_tot.zero_()
@@ -612,26 +579,25 @@ class SubMsHHEphapticSolver:
                 eng._ggap_d_tot.squeeze(1).index_add_(0, eng.rect_d_v, g_r)
                 eng._ggap_d_tot.squeeze(1).index_add_(0, eng.rect_d_u, g_r)
 
-            if eng.rect_s_u.numel() > 0:
-                vs_u = eng.v_soma_mV.index_select(0, eng.rect_s_u)
-                vs_v = eng.v_soma_mV.index_select(0, eng.rect_s_v)
-                g_r = eng.rect_s_gmin + eng.rect_s_gspan * torch.sigmoid(
-                    (vs_u - vs_v - eng.rect_v_half) * eng.rect_inv_k
-                )
-                eng._igap_s.squeeze(1).index_add_(0, eng.rect_s_v, g_r * vs_u)
-                eng._igap_s.squeeze(1).index_add_(0, eng.rect_s_u, g_r * vs_v)
-                eng._ggap_s_tot.squeeze(1).index_add_(0, eng.rect_s_v, g_r)
-                eng._ggap_s_tot.squeeze(1).index_add_(0, eng.rect_s_u, g_r)
-
-        # Pre-compute 1 ms invariant conductance / current terms for the inner substep loop
         ge_base = eng.ge_bg + eng.g_tonic + eng._ge_mod
-        g_d_const = eng.g_ld + ge_base + eng.gi_bg + eng._ggap_d_tot + eng.g_c
-        i_d_const = eng.g_ld_el + eng.gi_bg * eng.e_gaba + eng._igap_d
+        g_d_const = g_ld_eff + ge_base + eng.gi_bg + eng._ggap_d_tot + eng.g_c
+        i_d_const = g_ld_el_eff + eng.gi_bg * e_gaba_i + eng._igap_d - 0.40 * i_pump_out
+        if tree_active:
+            g_d_const = g_d_const + eng._tree_g_eff
+            i_d_const = i_d_const + eng._tree_i_rev
+
         g_s_const = eng.g_ls + eng._ggap_s_tot + eng.g_c
-        i_s_const = eng.g_ls_el + eng._igap_s
+        i_s_const = eng.g_ls_el + eng._igap_s - 0.60 * i_pump_out
+        i_soma_rhs_const = eng.g_lsoma_el
         if eng._has_ext_input:
             i_d_const = i_d_const + eng._ext_i_d_pA
             i_s_const = i_s_const + eng._ext_i_s_pA
+            i_soma_rhs_const = i_soma_rhs_const + eng._ext_i_soma_pA
+
+        inv_denom_soma = 1.0 / (1.0 + self.inv_csoma_sub * (eng.g_lsoma + eng.g_cbf))
+        beta_soma = (self.inv_csoma_sub * eng.g_cbf) * inv_denom_soma
+        g_soma_eff = eng.g_cbf * (1.0 - beta_soma)
+        g_d_const = g_d_const + g_soma_eff
 
         has_eph = self.enable_ephaptic and self.n_fascicles > 0 and self._eph_neuron_idx.numel() > 0
         if not has_eph:
@@ -640,15 +606,13 @@ class SubMsHHEphapticSolver:
             self._i_eph_d_col.zero_()
             self._i_eph_s_col.zero_()
 
-        # Reset 1 ms spike accumulators (AP halfwidth / ongoing excursion states persist!)
         self._sp_1ms_bool.zero_()
         self._last_spike_offset_col.fill_(-1.0)
 
-        # Unpack HH kinetics constants into locals for tight CPU/CUDA inner loop
         e_na = self.e_na
         e_k = self.e_k
-        e_gaba = eng.e_gaba
-        e_glucl = eng.e_glucl
+        e_ca = eng.e_ca
+        e_h = eng.e_h
         na_vh_m = float(p["na_v_half_m_mv"])
         na_inv_km = 1.0 / float(p["na_k_m_mv"])
         na_tm_min = float(p["na_tau_m_min_ms"])
@@ -687,19 +651,37 @@ class SubMsHHEphapticSolver:
         ap_ca_max = self.ap_ca_max
 
         sp_bool_mask = eng.is_spiking_bool
-        inv_cd_sub = self.inv_cd_sub
         inv_cs_sub = self.inv_cs_sub
         g_c = eng.g_c
         a12 = -inv_cd_sub * g_c
         a21 = -inv_cs_sub * g_c
         a12_a21 = a12 * a21
+        has_rect_s = eng.enable_gap_junctions and (eng.rect_s_u.numel() > 0)
 
-        # 6. `substeps` x `25 us` Rush-Larsen HH + Ephaptic + 2x2 Backward-Euler Integration
+        br_ach_sum = eng._dendrite_tree.g_ach_branch.sum(dim=1, keepdim=True) if tree_active else None
+        br_gaba_sum = eng._dendrite_tree.g_gaba_branch.sum(dim=1, keepdim=True) if tree_active else None
+        br_glucl_sum = eng._dendrite_tree.g_glucl_branch.sum(dim=1, keepdim=True) if tree_active else None
+
+        # 7. `substeps` x `25 us` Rush-Larsen HH + Substep Rectifying Gap + Ephaptic + 3-Comp Solve
         for k in range(n_sub):
-            # 6a. Smooth substep synaptic & AHP conductance decay
-            eng.g_ach.mul_(self.q_ach_sub).add_(self._tri_ach_sub)
-            eng.g_gaba.mul_(self.q_gaba_sub).add_(self._tri_gaba_sub)
-            eng.g_glucl.mul_(self.q_glucl_sub).add_(self._tri_glucl_sub)
+            if tree_active:
+                eng.g_ach_ext.mul_(self.q_ach_sub).add_(self._tri_ach_sub)
+                eng.g_gaba_ext.mul_(self.q_gaba_vec_sub).add_(self._tri_gaba_sub)
+                g_ach_d = eng.g_ach_ext
+                g_gaba_d = eng.g_gaba_ext
+                g_glucl_d = self._tri_glucl_sub
+                assert br_ach_sum is not None and br_gaba_sum is not None and br_glucl_sum is not None
+                eng.g_ach.copy_(br_ach_sum + eng.g_ach_ext)
+                eng.g_gaba.copy_(br_gaba_sum + eng.g_gaba_ext)
+                eng.g_glucl.copy_(br_glucl_sum)
+            else:
+                eng.g_ach.mul_(self.q_ach_sub).add_(self._tri_ach_sub)
+                eng.g_gaba.mul_(self.q_gaba_vec_sub).add_(self._tri_gaba_sub)
+                eng.g_glucl.mul_(self.q_glucl_sub).add_(self._tri_glucl_sub)
+                g_ach_d = eng.g_ach
+                g_gaba_d = eng.g_gaba
+                g_glucl_d = eng.g_glucl
+
             eng.g_bk.mul_(self.q_bk_sub)
             eng.g_dsk.mul_(self.q_dsk_sub)
             eng.g_kcnq.mul_(self.q_kcnq_sub)
@@ -708,42 +690,74 @@ class SubMsHHEphapticSolver:
             vd = eng._v_d
             v_eff = vs - self._v_shift
 
-            # 6b. Unconditionally stable Rush-Larsen gating updates:
-            #     Para (DmNav) m_na, h_na; Shab/Shaw Kv n_kv, h_kv; Shal (Kv4) m_a, h_a
+            # Substep-resolved SIZ rectifying ShakB gap junctions (DNp01 -> TTMn / PSI!)
+            if has_rect_s:
+                self._igap_s_rect_sub.zero_()
+                self._ggap_s_rect_sub.zero_()
+                vs_u = vs.squeeze(1).index_select(0, eng.rect_s_u)
+                vs_v = vs.squeeze(1).index_select(0, eng.rect_s_v)
+                g_r = eng.rect_s_gmin + eng.rect_s_gspan * torch.sigmoid(
+                    (vs_u - vs_v - eng.rect_v_half) * eng.rect_inv_k
+                )
+                self._igap_s_rect_sub.squeeze(1).index_add_(0, eng.rect_s_v, g_r * vs_u)
+                self._igap_s_rect_sub.squeeze(1).index_add_(0, eng.rect_s_u, g_r * vs_v)
+                self._ggap_s_rect_sub.squeeze(1).index_add_(0, eng.rect_s_v, g_r)
+                self._ggap_s_rect_sub.squeeze(1).index_add_(0, eng.rect_s_u, g_r)
+
+            # Fast SIZ Para (DmNav) & Shab/Shaw Kv Rush-Larsen updates
             m_inf = torch.sigmoid((v_eff - na_vh_m) * na_inv_km)
             tau_m = na_tm_min + na_tm_span * torch.sigmoid(-(v_eff - na_tm_v) * na_tm_inv_k)
-            q_m = torch.exp(-dt_sub / tau_m)
-            self.m_na.sub_(m_inf).mul_(q_m).add_(m_inf)
+            self.m_na.sub_(m_inf).mul_(torch.exp(-dt_sub / tau_m)).add_(m_inf)
 
             h_inf = torch.sigmoid(-(v_eff - na_vh_h) * na_inv_kh)
             tau_h = na_th_min + na_th_span * torch.sigmoid(-(v_eff - na_th_v) * na_th_inv_k)
-            q_h = torch.exp(-dt_sub / tau_h)
-            self.h_na.sub_(h_inf).mul_(q_h).add_(h_inf)
+            self.h_na.sub_(h_inf).mul_(torch.exp(-dt_sub / tau_h)).add_(h_inf)
 
             n_inf = torch.sigmoid((v_eff - kv_vh_n) * kv_inv_kn)
             tau_n = kv_tn_min + kv_tn_span * torch.sigmoid(-(v_eff - kv_tn_v) * kv_tn_inv_k)
-            q_n = torch.exp(-dt_sub / tau_n)
-            self.n_kv.sub_(n_inf).mul_(q_n).add_(n_inf)
+            self.n_kv.sub_(n_inf).mul_(torch.exp(-dt_sub / tau_n)).add_(n_inf)
 
             hkv_inf = kv_h_floor + kv_h_span * torch.sigmoid(-(v_eff - kv_vh_h) * kv_inv_kh)
             tau_hkv = kv_th_min + kv_th_span * torch.sigmoid(-(v_eff - kv_th_v) * kv_th_inv_k)
-            q_hkv = torch.exp(-dt_sub / tau_hkv)
-            self.h_kv.sub_(hkv_inf).mul_(q_hkv).add_(hkv_inf)
+            self.h_kv.sub_(hkv_inf).mul_(torch.exp(-dt_sub / tau_hkv)).add_(hkv_inf)
 
-            ma_inf = torch.sigmoid((vs - eng.shal_v_half_m) * eng.shal_inv_k_m)
-            ha_inf = torch.sigmoid(-(vs - eng.shal_v_half_h) * eng.shal_inv_k_h)
+            # Somatodendritic Shal, Shab, Ca-alpha1T, Dmca1D, DmIh & SIZ I_NaP
+            ma_inf = torch.sigmoid((vd - eng.shal_v_half_m) * eng.shal_inv_k_m)
+            ha_inf = torch.sigmoid(-(vd - eng.shal_v_half_h) * eng.shal_inv_k_h)
             eng.m_a.sub_(ma_inf).mul_(self.q_ma_sub).add_(ma_inf)
             eng.h_a.sub_(ha_inf).mul_(self.q_ha_sub).add_(ha_inf)
 
-            # Active conductances (strictly 0 on graded neurons where gbar_na == gbar_kv == 0)
-            g_na = self.gbar_na * (self.m_na * self.m_na * self.m_na) * self.h_na
+            ms_inf = torch.sigmoid((vd - eng.shab_v_half) * eng.shab_inv_k)
+            eng.m_shab.sub_(ms_inf).mul_(self.q_shab_sub).add_(ms_inf)
+
+            mn_inf = torch.sigmoid((vs - eng.nap_v_half) * eng.nap_inv_k)
+            eng.m_nap.sub_(mn_inf).mul_(self.q_nap_sub).add_(mn_inf)
+
+            mct_inf = torch.sigmoid((vd - eng.cat_v_half_m) * eng.cat_inv_k_m)
+            hct_inf = torch.sigmoid(-(vd - eng.cat_v_half_h) * eng.cat_inv_k_h)
+            eng.m_cat.sub_(mct_inf).mul_(self.q_cat_m_sub).add_(mct_inf)
+            eng.h_cat.sub_(hct_inf).mul_(self.q_cat_h_sub).add_(hct_inf)
+
+            mcl_inf = torch.sigmoid((vd - eng.cal_v_half) * eng.cal_inv_k)
+            eng.m_cal.sub_(mcl_inf).mul_(self.q_cal_sub).add_(mcl_inf)
+
+            rh_inf = torch.sigmoid(-(vd - eng.ih_v_half) * eng.ih_inv_k)
+            eng.r_ih.sub_(rh_inf).mul_(self.q_ih_sub).add_(rh_inf)
+
+            g_na = self.gbar_na * (self.m_na * self.m_na * self.m_na) * self.h_na + eng.gbar_nap * eng.m_nap
             n2 = self.n_kv * self.n_kv
             g_kv = self.gbar_kv * (n2 * n2) * self.h_kv
             g_a = eng.gbar_a * (eng.m_a * eng.m_a * eng.m_a) * eng.h_a
-            gk_other = g_a + eng.g_bk + eng.g_dsk + eng.g_kcnq + eng._gk_extra
-            gk_tot = g_kv + gk_other
+            g_shab = eng.gbar_shab * (eng.m_shab * eng.m_shab)
+            g_cat = eng.gbar_cat * (eng.m_cat * eng.m_cat) * eng.h_cat
+            g_cal = eng.gbar_cal * (eng.m_cal * eng.m_cal)
+            g_ca_tot = g_cat + g_cal
+            g_ih = eng.gbar_ih * eng.r_ih
 
-            # 6c. O(M <= N) Biological Ephaptic Extracellular Field Coupling
+            gk_d = g_a + g_shab + eng._gk_dend_mod
+            gk_s = g_kv + eng.g_bk + eng.g_dsk + g_dsk_ca + eng.g_kcnq + eng._gk_extra
+
+            # O(M <= N) Biological Ephaptic Extracellular Field Coupling
             if has_eph:
                 e_idx = self._eph_neuron_idx
                 vd_m = vd.squeeze(1).index_select(0, e_idx)
@@ -751,10 +765,11 @@ class SubMsHHEphapticSolver:
                 g_ach_m = eng.g_ach.squeeze(1).index_select(0, e_idx)
                 g_gaba_m = eng.g_gaba.squeeze(1).index_select(0, e_idx)
                 g_glucl_m = eng.g_glucl.squeeze(1).index_select(0, e_idx)
+                e_gaba_m = e_gaba_i.squeeze(1).index_select(0, e_idx)
+                e_glucl_m = e_glucl_i.squeeze(1).index_select(0, e_idx)
                 g_na_m = g_na.squeeze(1).index_select(0, e_idx)
                 g_kv_m = g_kv.squeeze(1).index_select(0, e_idx)
 
-                # Pre-gather external currents on coupled neurons
                 if eng._has_ext_input:
                     i_ext_d_m = eng._ext_i_d_pA.squeeze(1).index_select(0, e_idx)
                     i_ext_s_m = eng._ext_i_s_pA.squeeze(1).index_select(0, e_idx)
@@ -762,23 +777,16 @@ class SubMsHHEphapticSolver:
                     i_ext_d_m = torch.zeros_like(vd_m)
                     i_ext_s_m = torch.zeros_like(vs_m)
 
-                # Inward positive-charge current drawn from shared extracellular space (pA)
-                # Structure A (sensilla, Su et al. 2012): ORN dendrites sit in sensillum lymph
-                #   while somata/axons sit in hemolymph ground -> lymph draws dendritic ORCO/receptor
-                #   cation current + applied sensory current + proximal Na+ sink (NOT hemolymph Kv!).
-                i_sens_in = (
+                i_sens_in = self._eph_emit_w * (
                     g_ach_m * (0.0 - vd_m).clamp_min(0.0)
                     + i_ext_d_m
                     + i_ext_s_m
                     + 0.10 * g_na_m * (e_na - vs_m).clamp_min(0.0)
-                    + g_gaba_m * (e_gaba - vd_m)
-                    + g_glucl_m * (e_glucl - vd_m)
+                    + g_gaba_m * (e_gaba_m - vd_m)
+                    + g_glucl_m * (e_glucl_m - vd_m)
                 )
-                # Structure B (lamina cartridges, Weckstrom & Laughlin 2010): photoreceptor & lamina
-                #   dendritic inward photocurrent / synaptic current draws down cartridge V_cap.
-                i_lam_in = g_ach_m * (-vd_m) + i_ext_d_m + g_gaba_m * (e_gaba - vd_m)
-                # Structure C (axon bundles, Anastassiou et al. 2011): axonal transmembrane Na+/Kv
-                #   currents generate +/-0.5..2.5 mV interstitial field potentials V_ext.
+                # Include GluCla in lamina cartridge extracellular current balance!
+                i_lam_in = g_ach_m * (-vd_m) + i_ext_d_m + g_gaba_m * (e_gaba_m - vd_m) + g_glucl_m * (e_glucl_m - vd_m)
                 i_axon_in = g_na_m * (e_na - vs_m) + g_kv_m * (e_k - vs_m)
 
                 i_in_m = torch.where(
@@ -789,18 +797,12 @@ class SubMsHHEphapticSolver:
 
                 self._i_fasc_buf.zero_()
                 self._i_fasc_buf.index_add_(0, self._eph_fasc_idx, i_in_m)
-                v_ext_tgt = (-self._fasc_r_eff * self._i_fasc_buf).clamp(
-                    -self._fasc_v_clip, self._fasc_v_clip
-                )
+                v_ext_tgt = (-self._fasc_r_eff * self._i_fasc_buf).clamp(-self._fasc_v_clip, self._fasc_v_clip)
                 self._v_ext_fasc.sub_(v_ext_tgt).mul_(self._fasc_q_ext).add_(v_ext_tgt)
 
                 v_ext_m = self._v_ext_fasc.index_select(0, self._eph_fasc_idx)
                 self._v_ext_col.squeeze(1).index_copy_(0, e_idx, v_ext_m)
 
-                # Dendritic extracellular clefts (Sensilla & Lamina): +g_dend_mem * V_ext
-                #   (negative V_ext hyperpolarizes co-housed neighbors!)
-                # Axonal fascicles (MB peduncle & Cervical neck): -g_c * V_ext
-                #   (negative V_ext depolarizes transmembrane V_m = V_in - V_ext, phase-locking volleys!)
                 g_dend_eph = self._eph_g_ld + g_ach_m + g_gaba_m + g_glucl_m
                 i_eph_d_m = torch.where(self._eph_is_dend_cleft, g_dend_eph * v_ext_m, torch.zeros_like(v_ext_m))
                 i_eph_s_m = torch.where(self._eph_is_axon, -self._eph_g_c * v_ext_m, torch.zeros_like(v_ext_m))
@@ -808,11 +810,24 @@ class SubMsHHEphapticSolver:
                 self._i_eph_d_col.squeeze(1).index_copy_(0, e_idx, i_eph_d_m)
                 self._i_eph_s_col.squeeze(1).index_copy_(0, e_idx, i_eph_s_m)
 
-            # 6d. Exact Coupled 2x2 Semi-Implicit Backward-Euler (V_d, V_s) Solve
-            g_d_sum = g_d_const + eng.g_ach + eng.g_gaba + eng.g_glucl
-            i_d_rev = i_d_const + eng.g_gaba * e_gaba + eng.g_glucl * e_glucl
-            g_s_sum = g_s_const + g_na + gk_tot
-            i_s_rev = i_s_const + g_na * e_na + gk_tot * e_k
+            # Exact Unipolar 3-Compartment Schur Backward-Euler Solve (Passive Soma + Dendrite + SIZ)
+            alpha_soma = (eng._v_soma + self.inv_csoma_sub * i_soma_rhs_const) * inv_denom_soma
+            g_d_sum = g_d_const + g_ach_d + g_gaba_d + g_glucl_d + gk_d + g_ca_tot + g_ih
+            i_d_rev = (
+                i_d_const
+                + g_gaba_d * e_gaba_i
+                + g_glucl_d * e_glucl_i
+                + gk_d * e_k
+                + g_ca_tot * e_ca
+                + g_ih * e_h
+                + eng.g_cbf * alpha_soma
+            )
+
+            g_s_sum = g_s_const + g_na + gk_s
+            i_s_rev = i_s_const + g_na * e_na + gk_s * e_k
+            if has_rect_s:
+                g_s_sum = g_s_sum + self._ggap_s_rect_sub
+                i_s_rev = i_s_rev + self._igap_s_rect_sub
 
             if has_eph:
                 i_d_rev = i_d_rev + self._i_eph_d_col
@@ -826,12 +841,14 @@ class SubMsHHEphapticSolver:
 
             vd_new = ((a22 * rhs_d - a12 * rhs_s) * inv_det).clamp_(-90.0, 55.0)
             vs_new = ((-a21 * rhs_d + a11 * rhs_s) * inv_det).clamp_(-90.0, 55.0)
+            vsoma_new = (alpha_soma + beta_soma * vd_new).clamp_(-90.0, 35.0)
 
             self._prev_vs_mV.copy_(vs)
             eng._v_d.copy_(vd_new)
             eng._v_s.copy_(vs_new)
+            eng._v_soma.copy_(vsoma_new)
 
-            # 6e. Genuine Action-Potential Crossing, Exact Substep Timestamp & Half-Width Tracking
+            # Action-Potential Crossing, Substep Timestamp & Half-Width Tracking
             above_hw = sp_bool_mask & (vs_new >= ap_hw_v)
             self._ap_above_dur_ms.copy_(
                 torch.where(above_hw, self._ap_above_dur_ms + dt_sub, self._ap_above_dur_ms)
@@ -840,8 +857,6 @@ class SubMsHHEphapticSolver:
                 torch.where(above_hw, torch.maximum(self._ap_cur_peak_mV, vs_new), self._ap_cur_peak_mV)
             )
 
-            # Genuine upward crossing above ap_detect_v_mv (0.0 mV) with hysteresis below -25 mV
-            # Strictly branchless (zero CPU-GPU sync stalls on CUDA!)
             new_ap = (
                 sp_bool_mask
                 & (~self._ap_triggered)
@@ -858,13 +873,11 @@ class SubMsHHEphapticSolver:
             eng.g_dsk.addcmul_(new_ap_f, eng.dg_dsk)
             eng.g_kcnq.addcmul_(new_ap_f, eng.dg_kcnq)
 
-            # Update live peak telemetry as soon as AP crests (even if repolarization spans 1 ms boundary)
             cresting = self._ap_triggered & (vs_new < self._prev_vs_mV)
             self._last_ap_peak_col.copy_(
                 torch.where(cresting, self._ap_cur_peak_mV, self._last_ap_peak_col)
             )
 
-            # Finalize AP half-width & presynaptic Ca2+ factor upon repolarizing below -25 mV
             finished_ap = self._ap_triggered & (~above_hw)
             self._last_ap_peak_col.copy_(
                 torch.where(finished_ap, self._ap_cur_peak_mV, self._last_ap_peak_col)
@@ -878,22 +891,51 @@ class SubMsHHEphapticSolver:
             self._ap_ca_factor_col.copy_(torch.where(finished_ap, ca_new, self._ap_ca_factor_col))
             self._ap_triggered.masked_fill_(finished_ap, False)
 
-            # Clear subthreshold excursion accumulators when below -25 mV without triggering an AP
             reset_excursion = (~above_hw) & (~self._ap_triggered)
             self._ap_above_dur_ms.masked_fill_(reset_excursion, 0.0)
             self._ap_cur_peak_mV.copy_(
                 torch.where(reset_excursion, vs_new, self._ap_cur_peak_mV)
             )
 
-        # Keep engine.ref cleanly decayed (HH refractoriness is biophysical via h_na + Kv)
+        if tree_active:
+            eng._dendrite_tree.finalize_from_trunk(eng._v_d)
+            eng._tree_active_this_step = False
+
         eng.ref.sub_(1.0).clamp_(min=0.0)
 
-        # 7. Publish 1 ms spike vector (strictly 0 on graded neurons)
         sp = self._sp_1ms_bool & sp_bool_mask
         self._sp_1ms_f.copy_(sp.to(dtype=torch.float32))
         eng._last_spikes_col.copy_(self._sp_1ms_f)
 
-        # 8. Presynaptic STP modulated by AP-width Ca2+ factor + Graded Vesicular Release
+        # Update intracellular [Ca2+]_i, [Na+]_i, [Cl-]_i
+        g_cat_end = eng.gbar_cat * (eng.m_cat * eng.m_cat) * eng.h_cat
+        g_cal_end = eng.gbar_cal * (eng.m_cal * eng.m_cal)
+        i_ca_pA = (g_cat_end + g_cal_end) * torch.clamp(e_ca - eng._v_d, min=0.0)
+        eng.ca_i.copy_(
+            torch.clamp((eng.ca_i - eng.ca_i_rest) * eng.q_ca_i + eng.ca_i_rest + 0.025 * i_ca_pA + 0.35 * self._sp_1ms_f, 0.02, 25.0)
+        )
+        eng.na_i.copy_(
+            torch.clamp(
+                (eng.na_i - eng.na_i_rest) * eng.q_na_pump + eng.na_i_rest + eng.na_spike_load * self._sp_1ms_f + 0.0012 * eng.g_ach,
+                8.0,
+                45.0,
+            )
+        )
+        cl_eq = eng.cl_i_rest * torch.clamp(eng.k_ext_neuron_mM * (1.0 / 4.5), 0.75, 3.20)
+        i_cl_in = (eng.g_gaba + eng.gi_bg) * torch.clamp(eng._v_d - e_gaba_i, min=0.0) + eng.g_glucl * torch.clamp(
+            eng._v_d - e_glucl_i, min=0.0
+        )
+        eng.cl_i.copy_(
+            torch.clamp((eng.cl_i - cl_eq) * eng.q_kcc + cl_eq + 0.0008 * i_cl_in / torch.clamp(eng.g_ld, min=0.1), 2.5, 32.0)
+        )
+
+        # 8. Presynaptic STP + Graded Ribbon RRP + Ca-alpha1T Burst + Axo-Axonic Gate
+        r_grade_raw = torch.where(
+            eng.is_graded_bool,
+            eng.grade_gain
+            * (torch.sigmoid((eng._v_d - eng.grade_v_half) * eng.grade_inv_k) - eng.grade_r_rest).clamp_min(0.0),
+            torch.zeros_like(eng._v_d),
+        )
         if eng.enable_stp:
             eng.x_stp.sub_(1.0).mul_(eng.q_rec_stp).add_(1.0)
             eng.u_stp.sub_(eng.u_stp_0).mul_(eng.q_fac_stp).add_(eng.u_stp_0)
@@ -903,70 +945,51 @@ class SubMsHHEphapticSolver:
                 eng.u_stp_0,
             )
             sp_eff = self._sp_1ms_f * self._ap_ca_factor_col * (u_plus * eng.x_stp * eng.inv_u_stp_0)
+            r_grade = r_grade_raw * (0.35 + 0.65 * eng.x_stp)
+            x_graded = torch.clamp(eng.x_stp * (1.0 - eng.graded_rrp_beta * r_grade_raw), min=0.25, max=1.0)
             eng.u_stp.copy_(torch.where(sp, u_plus, eng.u_stp))
-            eng.x_stp.copy_(torch.where(sp, eng.x_stp * (1.0 - u_plus), eng.x_stp))
+            eng.x_stp.copy_(torch.where(sp, eng.x_stp * (1.0 - u_plus), torch.where(eng.is_graded_bool, x_graded, eng.x_stp)))
         else:
             sp_eff = self._sp_1ms_f * self._ap_ca_factor_col
+            r_grade = r_grade_raw
 
-        r_grade = torch.where(
-            eng.is_graded_bool,
-            eng.grade_gain
-            * (torch.sigmoid((eng._v_d - eng.grade_v_half) * eng.grade_inv_k) - eng.grade_r_rest).clamp_min(0.0),
-            torch.zeros_like(eng._v_d),
-        )
-        eng._graded_release_col.copy_(r_grade)
-        a_eff = torch.where(eng.is_graded_bool, r_grade, sp_eff)
+        i_cat_pA = g_cat_end * torch.clamp(e_ca - eng._v_d, min=0.0)
+        r_cat_burst = eng.cat_rel_gain * torch.clamp((i_cat_pA - 6.0) * 0.035, min=0.0, max=1.5)
+        eng._graded_release_col.copy_(r_grade + r_cat_burst)
+        a_eff = (sp_eff + r_grade + r_cat_burst) * eng._axo_presyn_gate
 
-        # 9. Shift D-ms contiguous delay stack
         for b in range(d_bins - 1, 0, -1):
             eng.sp_stack[b * n : (b + 1) * n].copy_(eng.sp_stack[(b - 1) * n : b * n])
         eng.sp_stack[:n].copy_(a_eff)
 
-        # 10. Update KC mAChR-B slow GIRK K+ trace
         if eng.enable_machrb and eng.n_kc > 0:
             eng._sp_kc_col.copy_(self._sp_1ms_f.index_select(0, eng.kc_i))
             eng.gk_machrb.mul_(eng.q_machrb).add_(torch.sparse.mm(eng.w_machrb_gpu, eng._sp_kc_col))
 
-        # 11. Update wireless GPCR pools from live spikes
-        if eng.enable_neuromodulators:
-            sp_1d = eng.last_spikes
+        eng._update_wireless_gpcr_pools()
 
-            def _upd(c_t: torch.Tensor, q_c: float, src: torch.Tensor) -> None:
-                c_t.mul_(q_c)
-                if src.numel() > 0:
-                    c_t.add_(sp_1d.index_select(0, src).mean(), alpha=0.05)
-
-            _upd(eng.c_oa_vuma1, eng.q_oa_vuma1, eng.oa_vuma1_src)
-            _upd(eng.c_oa_optic, eng.q_oa_optic, eng.oa_optic_src)
-            _upd(eng.c_5ht_al, eng.q_5ht_al, eng.s5ht_al_src)
-            _upd(eng.c_5ht_cx, eng.q_5ht_cx, eng.s5ht_cx_src)
-            _upd(eng.c_da_cx, eng.q_da_cx, eng.da_cx_src)
-            _upd(eng.c_da_ppl2, eng.q_da_ppl2, eng.da_ppl2_src)
-
-        # 12. Update EPG compass trace & cumulative spike counts
         if eng._epg_idx_t.numel() > 0:
             eng._epg_trace.mul_(eng.q_epg_rate).add_(eng.last_spikes.index_select(0, eng._epg_idx_t))
         eng.sp_cnt.add_(sp.to(dtype=torch.int32))
 
-        # 13. Clear external buffers for next step
         if eng._has_ext_input:
             eng._ext_ge.zero_()
             eng._ext_gi.zero_()
             eng._ext_i_d_pA.zero_()
             eng._ext_i_s_pA.zero_()
+            eng._ext_i_soma_pA.zero_()
             eng._has_ext_input = False
+        if eng._has_gk_ext:
+            eng._gk_extra_ext.zero_()
+            eng._has_gk_ext = False
 
         eng.sim_time_ms += eng.dt_ms
 
-        # 14. Optional live 5-Zone Mushroom Body plasticity update
         if mb_plasticity is not None:
             mb_plasticity.step_1ms(eng)
 
         return eng.last_spikes
 
-    # -----------------------------------------------------------------------
-    # Telemetry & Summary API
-    # -----------------------------------------------------------------------
     def fascicle_summary(self) -> dict[str, Any]:
         """Return structured summary of all O(N) biological ephaptic compartments."""
         if self.n_fascicles > 0:
@@ -1005,9 +1028,6 @@ class SubMsHHEphapticSolver:
             "v_ext_abs_max_mV": v_abs_max,
         }
 
-    # -----------------------------------------------------------------------
-    # Zero-Drift Pickle-Free Serialization
-    # -----------------------------------------------------------------------
     def state_dict(self) -> dict[str, Any]:
         """Serialize complete HH gating, AP telemetry, ephaptic, and engine state (0.0 drift)."""
         tensor_keys = (

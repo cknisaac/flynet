@@ -142,10 +142,15 @@ def _to_numpy_1d(val: Any) -> np.ndarray | None:
     return np.asarray(val).reshape(-1)
 
 
-def _read_engine_voltages(engine: Any, indices: np.ndarray) -> np.ndarray | None:
+def _read_engine_voltages(engine: Any, indices: np.ndarray, site: str = "soma") -> np.ndarray | None:
     if hasattr(engine, "get_voltages") and callable(engine.get_voltages):
         return _to_numpy_1d(engine.get_voltages(indices))
-    for attr in ("v_mV", "v_mv", "v_mem", "v"):
+    site_map = {
+        "soma": ("v_soma_mV", "v_dend_mV", "v_siz_mV", "v_mV", "v_mv", "v_mem", "v"),
+        "dend": ("v_dend_mV", "v_soma_mV", "v_siz_mV", "v_mV", "v_mv", "v_mem", "v"),
+        "siz": ("v_siz_mV", "v_dend_mV", "v_soma_mV", "v_mV", "v_mv", "v_mem", "v"),
+    }
+    for attr in site_map.get(site, site_map["soma"]):
         buf = getattr(engine, attr, None)
         if buf is not None:
             arr = _to_numpy_1d(buf)
@@ -368,7 +373,10 @@ class VirtualOptogeneticsRig:
 
             if ch.kind == "current":
                 if ch.light_on and len(idx) > 0 and ch.current_pA != 0.0:
-                    engine.add_external_current_pA(idx, ch.current_pA)
+                    try:
+                        engine.add_external_current_pA(idx, ch.current_pA, site="soma")
+                    except TypeError:
+                        engine.add_external_current_pA(idx, ch.current_pA)
                     total_cur_pA += ch.current_pA
                 if ch.remaining_ms is None or ch.remaining_ms > 0.0:
                     surviving.append(ch)

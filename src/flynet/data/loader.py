@@ -1,17 +1,13 @@
-"""MaleCNS v1.0 dataset discovery, public GCS downloader, and 3-preset compiler.
+"""MaleCNS v1.0 dataset discovery, public GCS downloader, and 3-preset compiler (v2.0).
 
 Discovers local `data/malecns_v1/` (or `FLYNET_DATA_DIR`), optionally downloads
 the official Janelia MaleCNS v1.0 feather tables from Google Cloud Storage, and
 compiles fast binary `.npz` simulation tables + JSON organ atlases for all three
 FlyNet presets:
   - `"full_malecns"` : All 164,587 traced neurons (incl. 4,109 R1-R8 + 89,384 EM optic lobe)
-  - `"fast_75k"`     : ~71,094 non-optic intact CNS neurons (all 9,200 VPNs + central brain + VNC)
-  - `"lite_6k"`      : ~6,200 real EM-extracted subcircuit preserving every sensory, RL, MB, CX, DN & 6-leg VNC port
-
-CLI usage:
-    python -m flynet.data.loader --download
-    python -m flynet.data.loader --build-presets
-    flynet-setup --download --preset lite_6k
+  - `"fast_75k"`     : 71,094 non-optic intact CNS neurons (all VPNs + central brain + VNC)
+  - `"lite_6k"`      : ~6,900 real EM-extracted subcircuit preserving every sensory, RL, MB,
+                       Fan-Shaped Body (FC2/hDeltaB/PFN), neuroendocrine, DN & 14-pool VNC port
 """
 from __future__ import annotations
 
@@ -19,7 +15,6 @@ import argparse
 import json
 import math
 import os
-import sys
 import time
 import urllib.request
 from pathlib import Path
@@ -44,25 +39,59 @@ MALECNS_URLS: Final[dict[str, str]] = {
     fname: f"{MALECNS_GCS_BASE}/{fname}" for fname in MALECNS_FILES.values()
 }
 
-CACHE_SCHEMA_VERSION: Final[int] = 1
+CACHE_SCHEMA_VERSION: Final[int] = 2
 VALID_PRESETS: Final[tuple[PresetName, ...]] = ("full_malecns", "fast_75k", "lite_6k")
 
 LEG_NAMES_6: Final[tuple[str, ...]] = ("T1_L", "T2_L", "T1_R", "T2_R", "T3_L", "T3_R")
 MN_POOL_NAMES: Final[tuple[str, ...]] = (
-    "Tr_dep", "Tr_lev", "Ti_flex", "Ti_ext", "Ta_dep", "Ta_lev", "LTM",
+    "Tr_dep",        # 0: Sternotrochanter + Tr extensor (walking stance depressor)
+    "Tr_lev",        # 1: Tr flexor + Acc. tr flexor (swing levator)
+    "Ti_flex",       # 2: Ti flexor + Acc. ti flexor
+    "Ti_ext",        # 3: Ti extensor (SETi slow + FETi fast)
+    "Ta_dep",        # 4: Tarsus depressor (incl. T2/T3 MNml/MNhl serial homologs)
+    "Ta_lev",        # 5: Tarsus levator (incl. T2/T3 MNml81/83, MNhl65 serial homologs)
+    "LTM",           # 6: Long tendon muscle (ltm1-tibia + ltm2-femur retractor unguis)
+    "ThC_prom",      # 7: Tergopleural / Pleural promotor (anterior coxa protraction)
+    "ThC_rem",       # 8: Pleural remotor / abductor (posterior coxa retraction + abduction)
+    "ThC_add",       # 9: Sternal adductor (medial coxa adduction)
+    "ThC_rot_ant",   # 10: Sternal anterior rotator (coxa pronation)
+    "ThC_rot_post",  # 11: Sternal posterior rotator (coxa supination)
+    "Fe_red",        # 12: Femur reductor (CTr/TrFe oblique roll)
+    "TTM_jump",      # 13: Giant-Fiber mesothoracic Tergotrochanteral takeoff jump muscle (TTMn/STTMm)
 )
 SENSORY_CHANNELS_10: Final[tuple[str, ...]] = (
     "claw_flex",   # 0: SNpp50 flexion-tuned FeCO Claw
     "claw_ext",    # 1: SNpp51 extension-tuned FeCO Claw
     "hook_flex",   # 2: SNpp41 flexion-velocity FeCO Hook
     "hook_ext",    # 3: SNpp39 extension-velocity FeCO Hook
-    "club",        # 4: SNpp40/43/47/56-60 + SApp23 vibration Club
-    "hp_cx",       # 5: SNpp45 coxal Hair Plate
+    "club",        # 4: SNpp40/43/47/56-60 + SApp09/10/22/23 vibration Club
+    "hp_cx",       # 5: SNpp45 coxal Hair Plate (incl. VProN/VMeN/VMtN)
     "hp_tr",       # 6: SNpp52 trochanteral Hair Plate
-    "cs_load",     # 7: SNpp53 + leg Campaniform Sensilla
+    "cs_load",     # 7: SNpp42/44/46/48/49/53/55/61/62 leg Campaniform Sensilla
     "tactile_ta",  # 8: SNta* tarsal/leg tactile bristles
     "bristle",     # 9: auxiliary leg proprioceptor / bristle baseline
 )
+
+# Verified MANC / BANC v888 serial homolog mapping for T2 (MNml*) & T3 (MNhl*) leg MNs
+_MANC_SERIAL_LEG_MN_MAP: Final[dict[str, str]] = {
+    "MNml76": "Ta_dep",
+    "MNml77": "Ta_dep",
+    "MNml78": "Ta_dep",
+    "MNml79": "Ta_dep",
+    "MNml80": "Ta_dep",
+    "MNml81": "Ta_lev",
+    "MNml82": "Ti_flex",
+    "MNml83": "Ta_lev",
+    "MNml29": "ThC_rem",
+    "MNhl29": "ThC_rem",
+    "MNhl59": "Ta_dep",
+    "MNhl60": "LTM",
+    "MNhl62": "ThC_add",
+    "MNhl64": "Ta_dep",
+    "MNhl65": "Ta_lev",
+    "MNhl01": "Tr_dep",
+    "MNhl02": "Tr_dep",
+}
 
 # Canonical Aso et al. (2014) MBON approach vs avoidance functional groups
 MBON_APPROACH_TYPES: Final[frozenset[str]] = frozenset({
@@ -85,14 +114,7 @@ def _repo_default_data_dir() -> Path:
 
 
 def resolve_data_dir(data_dir: Path | str | None = None) -> Path:
-    """Discover the MaleCNS v1.0 dataset directory.
-
-    Search order:
-      1. Explicit `data_dir` argument (accepting either parent `data/` or `malecns_v1/`).
-      2. `FLYNET_DATA_DIR` environment variable.
-      3. Repository-local `<repo>/data/malecns_v1`.
-      4. User home cache `~/.flynet/data/malecns_v1`.
-    """
+    """Discover the MaleCNS v1.0 dataset directory."""
     candidates: list[Path] = []
     if data_dir is not None:
         p = Path(data_dir).expanduser()
@@ -109,7 +131,6 @@ def resolve_data_dir(data_dir: Path | str | None = None) -> Path:
         if (cand / req_name).exists():
             return cand
 
-    # Return highest-priority target path even if not yet downloaded
     if data_dir is not None:
         return Path(data_dir).expanduser()
     if env_dir:
@@ -144,7 +165,7 @@ def download_malecns_v1(
         tmp_path = dest / f"{fname}.part"
         if not quiet:
             print(f"[flynet.data] Downloading {fname} from Janelia GCS...")
-        req = urllib.request.Request(url, headers={"User-Agent": "FlyNet/1.0"})
+        req = urllib.request.Request(url, headers={"User-Agent": "FlyNet/2.0"})
         with urllib.request.urlopen(req, timeout=120) as resp, open(tmp_path, "wb") as f:
             total = int(resp.headers.get("Content-Length", "0") or "0")
             done = 0
@@ -183,24 +204,43 @@ def _discrete_charge_dg(
 
 
 def _classify_leg_mn_pool(type_str: str, manc_str: str) -> str:
+    """Classify all 14 anatomical leg MN pools including T2/T3 MANC serial codes & TTM_jump."""
+    for tok in (type_str or "", manc_str or ""):
+        t_clean = tok.strip()
+        if t_clean in _MANC_SERIAL_LEG_MN_MAP:
+            return _MANC_SERIAL_LEG_MN_MAP[t_clean]
+
     s = f"{type_str or ''} {manc_str or ''}".lower()
+    if "ttmn" in s or "sttmm" in s or s.strip() == "ttm":
+        return "TTM_jump"
     if "ltm" in s or "pretarsal" in s or "claw" in s or "long tendon" in s:
         return "LTM"
     if "ti extensor" in s or "tibia extensor" in s or "seti" in s or "feti" in s:
         return "Ti_ext"
-    if "ti flexor" in s or "tibia flexor" in s or "ti depressor" in s:
+    if "ti flexor" in s or "tibia flexor" in s or "ti depressor" in s or "acc. ti flexor" in s:
         return "Ti_flex"
     if "ta depressor" in s or "tarsal depressor" in s or "ta flexor" in s:
         return "Ta_dep"
     if "ta levator" in s or "tarsal levator" in s or "ta extensor" in s:
         return "Ta_lev"
+    if "fe reductor" in s or "femur reductor" in s:
+        return "Fe_red"
+    if "promotor" in s:
+        return "ThC_prom"
+    if "remotor" in s or "abductor" in s:
+        return "ThC_rem"
+    if "adductor" in s:
+        return "ThC_add"
+    if "anterior rotator" in s:
+        return "ThC_rot_ant"
+    if "posterior rotator" in s or "rotator" in s:
+        return "ThC_rot_post"
     if (
         "tr extensor" in s
         or "tr depressor" in s
         or "sternotrochanter" in s
         or "tergotrochanter" in s
         or "tergotr." in s
-        or "ttm" in s
     ):
         return "Tr_dep"
     if (
@@ -211,16 +251,14 @@ def _classify_leg_mn_pool(type_str: str, manc_str: str) -> str:
         or "acc. tr flexor" in s
     ):
         return "Tr_lev"
-    if "fe reductor" in s or "femur" in s or "femoral" in s:
-        return "Fe_red"
-    if any(k in s for k in ("sternal", "pleural", "tergopleural", "coxa", "promotor", "remotor", "adductor", "rotator")):
-        return "Cx"
+    if any(k in s for k in ("sternal", "pleural", "tergopleural", "coxa")):
+        return "ThC_prom"
     return "Other"
 
 
 def _mn_leg_label(subclass: str, neuromere: str, side: str, type_str: str) -> str:
     t = (type_str or "").lower()
-    if "ttm" in t:
+    if "ttmn" in t or "sttmm" in t:
         seg = "T2"
     elif subclass == "fl" or neuromere == "T1":
         seg = "T1"
@@ -235,37 +273,104 @@ def _mn_leg_label(subclass: str, neuromere: str, side: str, type_str: str) -> st
     return f"{seg}_{side}"
 
 
-def _sn_leg_label(entry_nerve: str, side: str) -> str:
+def _sn_leg_label(entry_nerve: str, side: str, neuromere: str = "", z_um: float = float("nan")) -> str:
+    """Resolve leg neuromere + side across all dorsal/ventral leg nerves (incl. VProN/VMeN/VMtN)."""
     en = entry_nerve or ""
     if side not in ("L", "R"):
         return "Other"
-    if any(k in en for k in ("ProLN", "DProN", "ProAN", "ProCN")):
+    if any(k in en for k in ("ProLN", "VProN", "DProN", "ProAN", "ProCN")):
         return f"T1_{side}"
-    if any(k in en for k in ("MesoLN", "MesoAN", "PDMN")):
+    if any(k in en for k in ("MesoLN", "VMeN", "MesoAN", "PDMN")):
         return f"T2_{side}"
-    if any(k in en for k in ("MetaLN", "MetaAN")):
+    if any(k in en for k in ("MetaLN", "VMtN", "MetaAN", "DMetaN")):
+        return f"T3_{side}"
+    nm = (neuromere or "").upper()
+    if "T1" in nm:
+        return f"T1_{side}"
+    if "T2" in nm:
+        return f"T2_{side}"
+    if "T3" in nm:
+        return f"T3_{side}"
+    if math.isfinite(z_um):
+        if z_um < 690.0:
+            return f"T1_{side}"
+        if z_um < 880.0:
+            return f"T2_{side}"
         return f"T3_{side}"
     return "Other"
 
 
+def _resolve_sides(
+    df: pd.DataFrame,
+    pre_all_i: np.ndarray,
+    post_all_i: np.ndarray,
+    wt_all: np.ndarray,
+    pos_um: np.ndarray,
+) -> np.ndarray:
+    """Normalize `somaSide`/`rootSide`, preserving `'M'` midline and resolving `'unknown'`/`'U'` (409 ORNs!)."""
+    raw_s = df["somaSide"].fillna(df["rootSide"]).fillna("U").astype(str).str.strip().values
+    side = np.full(len(df), "U", dtype="U4")
+    for i, s in enumerate(raw_s):
+        su = s.upper()
+        if su in ("L", "LEFT"):
+            side[i] = "L"
+        elif su in ("R", "RIGHT"):
+            side[i] = "R"
+        elif su in ("M", "MIDLINE", "C"):
+            side[i] = "M"
+        else:
+            side[i] = "U"
+
+    unk = np.where(side == "U")[0]
+    if len(unk) > 0:
+        n = len(df)
+        is_l = (side == "L").astype(np.float32)
+        is_r = (side == "R").astype(np.float32)
+        W_sym = sparse.csr_matrix((wt_all, (pre_all_i, post_all_i)), shape=(n, n)) + sparse.csr_matrix(
+            (wt_all, (post_all_i, pre_all_i)), shape=(n, n)
+        )
+        w_l = (W_sym @ is_l)[unk]
+        w_r = (W_sym @ is_r)[unk]
+        # Calibrate X-coordinate midline polarity from known L/R populations
+        med_l = float(np.nanmedian(pos_um[side == "L", 0])) if np.any(side == "L") else 200.0
+        med_r = float(np.nanmedian(pos_um[side == "R", 0])) if np.any(side == "R") else 300.0
+        mid_x = 0.5 * (med_l + med_r)
+        l_is_smaller_x = med_l < med_r
+
+        for k, idx in enumerate(unk):
+            if w_l[k] > w_r[k] * 1.05:
+                side[idx] = "L"
+            elif w_r[k] > w_l[k] * 1.05:
+                side[idx] = "R"
+            elif math.isfinite(float(pos_um[idx, 0])):
+                is_small = float(pos_um[idx, 0]) < mid_x
+                side[idx] = ("L" if is_small else "R") if l_is_smaller_x else ("R" if is_small else "L")
+    return side
+
+
 def _repair_neurotransmitters(df: pd.DataFrame) -> dict[str, Any]:
-    """Apply biological neurotransmitter & co-transmission sign repair across MaleCNS v1.0.
+    """Apply biological neurotransmitter, hemilineage imputation & target-segregated co-transmission repair.
 
     nt_code:
-      0 = none / pure monoamine / T1 glial-like / peripheral VNC MN
+      0 = none / pure volume-only monoamine / peripheral VNC MN
       1 = ACh (nAChR, +1)
-      2 = GABA (Rdl, -1)
-      3 = GluCla (-1)
-      4 = Histamine (Ort/HisCl1, -1 -> routed to Cl- channel)
-      5 = Dual R8 (50% Ort Histamine -1 + 50% nAChR +1; Xiao et al., Nature 2023)
-      6 = Dual Mi9 (50% Rdl GABA -1 + 50% GluCla -1)
+      2 = GABA (Rdl, -1; target-split Grd/Lcch3 +1 on L1/L2)
+      3 = Glutamate (target-split excitatory DKaiR1D/Clumsy/GluRIA/B/Nmdar +1 vs GluCla -1)
+      4 = Histamine (fast Ort / HisCl1, -1)
+      5 = Dual R8 (Xiao et al. 2023 Nature: 100% Ort/HisCl1 -1 on visual targets; 100% nAChR +1 on aMe/clock)
+      7 = Dual HBeyelet (Schlichting et al. 2016: 100% nAChR +1 on s-LNv/LNd/aMe; 100% HisCl1 -1 on l-LNv)
+      8 = Co-transmitting Monoamine + ACh (0.35x fast nAChR + monoamine GPCR; Takemura 2017; Croset 2018)
+      9 = Co-transmitting Monoamine + Glu (0.35x fast Glu + monoamine GPCR; Croset 2018)
     """
     n = len(df)
     sc = df["superclass"].fillna("").values
+    sub = df["subclass"].fillna("").values
     tp = df["type"].fillna("").values
     fw = df["flywireType"].fillna("").values
     cls = df["class"].fillna("").values
     sub = df["subclass"].fillna("").values
+    ito_hl = df["itoleeHl"].fillna("").values if "itoleeHl" in df.columns else np.full(n, "")
+    tru_hl = df["trumanHl"].fillna("").values if "trumanHl" in df.columns else np.full(n, "")
     gt = df["ground_truth"].fillna("").str.lower().values
     cnt = df["consensus_nt"].fillna("").str.lower().values
     pnt = df["predicted_nt"].fillna("").str.lower().values
@@ -278,36 +383,70 @@ def _repair_neurotransmitters(df: pd.DataFrame) -> dict[str, Any]:
     nt_code[raw_nt == "glutamate"] = 3
     nt_code[raw_nt == "histamine"] = 4
 
-    # Track monoaminergic populations separately (0 fast-NT -> wireless GPCR)
+    # Eckstein et al. (2024 Cell): Hemilineage fast-NT conservation for unclear/NaN bodies
+    hl_key = np.where(ito_hl != "", ito_hl, tru_hl)
+    n_hl_imputed = 0
+    for hl in np.unique(hl_key):
+        if not hl or hl == "TBD":
+            continue
+        m_hl = hl_key == hl
+        known = nt_code[m_hl & np.isin(nt_code, [1, 2, 3])]
+        if len(known) >= 6:
+            vals, counts = np.unique(known, return_counts=True)
+            best_idx = int(np.argmax(counts))
+            if counts[best_idx] / float(len(known)) >= 0.65:
+                miss = m_hl & (nt_code == 0) & np.isin(raw_nt, ["", "unclear"])
+                n_hl_imputed += int(np.sum(miss))
+                nt_code[miss] = int(vals[best_idx])
+
+    # Track monoaminergic populations (bitmask: 1=DA, 2=OA, 4=5-HT, 8=Tyramine)
     is_mono = np.zeros(n, dtype=np.uint8)
-    is_dan = np.array([t.startswith(("PAM", "PPL1", "PPL2")) for t in tp], dtype=bool)
+    is_dan = np.array([t.startswith(("PAM", "PPL1", "PPL2", "PPM12")) for t in tp], dtype=bool)
+    is_fb_dan = np.isin(tp, ["FB4L", "FB4M", "FB1C", "FB2A", "PPM1201", "PPM1202", "PPM1203"])
     is_exr2_da = np.array(
         [t.startswith(("ExR2", "PPM1205", "SMP181")) or f.startswith(("ExR2", "PPM1205", "SMP181")) for t, f in zip(tp, fw)],
         dtype=bool,
     )
-    is_oa_named = np.array([t.startswith("OA-") or f.startswith("OA-") for t, f in zip(tp, fw)], dtype=bool)
+    is_oa_named = np.array(
+        [t.startswith(("OA-", "EN00B", "mesVUM")) or f.startswith("OA-") for t, f in zip(tp, fw)],
+        dtype=bool,
+    )
     is_5ht_named = np.array(
         [t.startswith(("CSD", "ExR3", "5-HT")) or f.startswith(("CSD", "ExR3", "5-HT")) for t, f in zip(tp, fw)],
         dtype=bool,
     )
-    is_mono[(raw_nt == "dopamine") | is_dan | is_exr2_da] |= 1
-    is_mono[(raw_nt == "octopamine") | is_oa_named] |= 2
-    is_mono[(raw_nt == "serotonin") | is_5ht_named] |= 4
+    is_tyr_named = (raw_nt == "tyramine") | np.array([t.startswith(("Tyr", "TYR", "Tdc2")) for t in tp], dtype=bool)
 
-    # 1. Pure monoaminergic cells get 0 fast-NT (except Mi15 ACh+DA and DPM graded GABA+5HT)
+    # Protect CX columnar/ring cholinergic neurons mispredicted as monoaminergic (Hulse et al. 2021)
+    is_cx_chat = np.array([t.startswith(("PFR_a", "PFR_b", "PFGs", "EL")) for t in tp], dtype=bool)
+
+    is_mono[((raw_nt == "dopamine") | is_dan | is_fb_dan | is_exr2_da) & (~is_cx_chat)] |= 1
+    is_mono[((raw_nt == "octopamine") | is_oa_named) & (~is_cx_chat)] |= 2
+    is_mono[((raw_nt == "serotonin") | is_5ht_named) & (~is_cx_chat)] |= 4
+    is_mono[is_tyr_named & (~is_cx_chat)] |= 8
+
+    nt_code[is_cx_chat] = 1
+
+    # Preserve fast ACh/Glu co-transmission on dual-transmitter monoaminergic neurons (Croset 2018; Takemura 2017)
     is_mi15 = tp == "Mi15"
     is_dpm = tp == "DPM"
-    pure_mono = (is_mono != 0) & (~is_mi15) & (~is_dpm)
+    mono_mask = (is_mono != 0) & (~is_mi15) & (~is_dpm)
+    co_ach = mono_mask & ((pnt == "acetylcholine") | np.array([t.startswith(("PAM01", "PAM02", "PAM05", "PAM08", "PAM12", "PAM15", "CSD")) for t in tp]))
+    co_glu = mono_mask & (~co_ach) & ((pnt == "glutamate") | np.array([t.startswith(("PAM04", "PAM11", "PPL101", "PPL103")) for t in tp]))
+    pure_mono = mono_mask & (~co_ach) & (~co_glu)
     n_mono_zeroed = int(np.sum(pure_mono & (nt_code != 0)))
     nt_code[pure_mono] = 0
+    nt_code[co_ach] = 8
+    nt_code[co_glu] = 9
+    nt_code[is_mi15] = 1
     nt_code[is_dpm] = 2  # DPM releases graded GABA + 5-HT/amnesiac
 
-    # 2. T1 optic cells: histamine-uptake glial-like -> 0 fast-NT
+    # T1 optic cells: histamine-uptake glial-like -> 0 fast-NT
     is_t1 = tp == "T1"
     n_t1_zeroed = int(np.sum(is_t1 & (nt_code != 0)))
     nt_code[is_t1] = 0
 
-    # 3. Histaminergic photoreceptors: R1-R6, R7*, DRA (R7d/R8d), HBeyelet, ocellar
+    # Photoreceptors & HBeyelet (target-segregated co-transmission!)
     is_r16 = np.array([t.startswith(("R1-R6", "R1-6")) for t in tp], dtype=bool)
     is_r7 = np.array([t.startswith("R7") and not t.startswith("R7R8") for t in tp], dtype=bool)
     is_r8 = np.array([t.startswith("R8") for t in tp], dtype=bool)
@@ -315,16 +454,16 @@ def _repair_neurotransmitters(df: pd.DataFrame) -> dict[str, Any]:
     is_hb = tp == "HBeyelet"
     is_dra = np.array([t in ("R7d", "R8d") or "DRA" in str(sb) for t, sb in zip(tp, sub)], dtype=bool)
 
-    photo_his = is_r16 | is_r7 | is_r78_unc | is_hb | is_dra
+    photo_his = is_r16 | is_r7 | is_r78_unc | is_dra
     n_his_repaired = int(np.sum(photo_his & (nt_code != 4)))
     nt_code[photo_his] = 4
 
-    # R8 (non-DRA): dual Ort histamine (-1) + nAChR (+1)
     r8_dual = is_r8 & (~is_dra)
     nt_code[r8_dual] = 5
+    nt_code[is_hb] = 7
 
-    # 4. ChAT+ (+1 nAChR) on all primary non-photoreceptor sensory afferents + DNp01 Giant Fibers
-    is_any_photo = photo_his | r8_dual
+    # ChAT+ (+1 nAChR) on primary non-photoreceptor sensory afferents + DNp01 Giant Fibers
+    is_any_photo = photo_his | r8_dual | is_hb
     is_primary_sens = np.isin(sc, ["cb_sensory", "vnc_sensory", "sensory_ascending", "ENS"]) & (~is_any_photo)
     is_jo = np.array([t.startswith("JO") or f.startswith("JO") for t, f in zip(tp, fw)], dtype=bool)
     is_orn = np.array([t.startswith("ORN") or "olfact" in str(c).lower() for t, c in zip(tp, cls)], dtype=bool)
@@ -333,46 +472,52 @@ def _repair_neurotransmitters(df: pd.DataFrame) -> dict[str, Any]:
     n_chat_repaired = int(np.sum(chat_force & (nt_code != 1)))
     nt_code[chat_force] = 1
 
-    # 5. Central GluCla (-1) on Lai, L1; dual GABA+GluCla on Mi9
-    is_lai = tp == "Lai"
-    is_l1 = tp == "L1"
-    is_mi9 = tp == "Mi9"
-    n_glu_repaired = int(np.sum((is_lai | is_l1) & (nt_code != 3)))
-    nt_code[is_lai | is_l1] = 3
-    nt_code[is_mi9] = 6
+    # Pure glutamatergic L1, Lai, Mi9 (Groschner et al. 2022 Nature: Mi9 is pure GluCla!) & Dm8/Dm9 (target-decoded Glu!)
+    is_glu_optic = np.isin(tp, ["Lai", "L1", "Mi9", "Dm9"]) | np.array([t.startswith("Dm8") for t in tp])
+    n_glu_repaired = int(np.sum(is_glu_optic & (nt_code != 3)))
+    nt_code[is_glu_optic] = 3
 
-    # 6. All Kenyon Cells strictly cholinergic (+1)
+    # All Kenyon Cells strictly cholinergic (+1)
     is_kc = np.array([t.startswith("KC") for t in tp], dtype=bool)
     nt_code[is_kc] = 1
 
-    # 7. Peripheral VNC motor neurons: zero central inhibitory output (NMJ is excitatory iGluR)
+    # Peripheral VNC motor neurons act via peripheral NMJ (keep cb_motor true NT!)
     is_vnc_mn = sc == "vnc_motor"
     n_mn_zeroed = int(np.sum(is_vnc_mn & (nt_code != 0)))
     nt_code[is_vnc_mn] = 0
-    is_cb_mn_glu = (sc == "cb_motor") & (nt_code == 3)
-    nt_code[is_cb_mn_glu] = 1
 
     nt_sign = np.zeros(n, dtype=np.float32)
-    nt_sign[nt_code == 1] = 1.0
-    nt_sign[np.isin(nt_code, [2, 3, 4, 6])] = -1.0
-    nt_sign[nt_code == 5] = 0.0
+    nt_sign[np.isin(nt_code, [1, 7, 8])] = 1.0
+    nt_sign[np.isin(nt_code, [2, 3, 4])] = -1.0
+    nt_sign[np.isin(nt_code, [5, 9])] = 0.0
+
+    is_glu_pre = np.isin(nt_code, [3, 9]).astype(np.uint8)
 
     stats = {
         "n_ach": int(np.sum(nt_code == 1)),
         "n_gaba": int(np.sum(nt_code == 2)),
-        "n_glucl": int(np.sum(nt_code == 3)),
+        "n_glu": int(np.sum(nt_code == 3)),
         "n_hiscl": int(np.sum(nt_code == 4)),
-        "n_r8_dual_his_ach": int(np.sum(nt_code == 5)),
-        "n_mi9_dual_gaba_glu": int(np.sum(nt_code == 6)),
+        "n_r8_segregated": int(np.sum(nt_code == 5)),
+        "n_hbeyelet_segregated": int(np.sum(nt_code == 7)),
+        "n_mono_cotrans_ach": int(np.sum(nt_code == 8)),
+        "n_mono_cotrans_glu": int(np.sum(nt_code == 9)),
         "n_zero_fast_nt": int(np.sum(nt_code == 0)),
+        "n_hemilineage_imputed": n_hl_imputed,
         "n_chat_sensory_repaired": n_chat_repaired,
         "n_his_photo_repaired": n_his_repaired,
-        "n_glu_lai_l1_repaired": n_glu_repaired,
+        "n_glu_optic_repaired": n_glu_repaired,
         "n_t1_zeroed": n_t1_zeroed,
         "n_monoamine_zeroed": n_mono_zeroed,
         "n_vnc_mn_central_zeroed": n_mn_zeroed,
     }
-    return {"nt_code": nt_code, "nt_sign": nt_sign, "is_monoamine": is_mono, "stats": stats}
+    return {
+        "nt_code": nt_code,
+        "nt_sign": nt_sign,
+        "is_monoamine": is_mono,
+        "is_glu_pre": is_glu_pre,
+        "stats": stats,
+    }
 
 
 def _compute_retinotopy_coordinates(
@@ -382,15 +527,10 @@ def _compute_retinotopy_coordinates(
     wt_all: np.ndarray,
     pos_um: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Extract & propagate `(hex1, hex2, pr_subtype)` for all R1-R8 and VPN neurons.
-
-    Uses Janelia's native `assignedOlHex1` / `assignedOlHex2` annotations on the
-    23,720 columnar optic-lobe cells (`L1-L5`, `Mi1/4/9`, `Tm1/2/4/9/20`, `C2/3`, `T1`),
-    propagating same-side synapse-weighted centroids onto all `ol_sensory` (`R1-R8`, `DRA`)
-    and `visual_projection` (`VPN`) cells (1-hop, then 2-hop, then same-side 3D soma fallback).
-    """
+    """Extract & propagate `(hex1, hex2, pr_subtype)` preserving R7p/R7y, R8p/R8y, R7d/R8d, HBeyelet."""
     n = len(df)
     sc = df["superclass"].fillna("").values
+    sub = df["subclass"].fillna("").values
     tp = df["type"].fillna("").values
     side = df["side"].values
 
@@ -398,7 +538,6 @@ def _compute_retinotopy_coordinates(
     hex2 = df["assignedOlHex2"].to_numpy(dtype=np.float32, na_value=np.nan)
     has_hex = np.isfinite(hex1) & np.isfinite(hex2)
 
-    # Undirected optic connectivity restricted to same side to prevent L/R blending
     same_side = side[pre_all_i] == side[post_all_i]
     u_s = pre_all_i[same_side]
     v_s = post_all_i[same_side]
@@ -407,7 +546,6 @@ def _compute_retinotopy_coordinates(
         (w_s, (v_s, u_s)), shape=(n, n)
     )
 
-    # Two rounds of synapse-weighted propagation cover ~99% of R1-R8 & VPNs
     for _ in range(2):
         known_f = has_hex.astype(np.float32)
         h1_z = np.where(has_hex, hex1, 0.0).astype(np.float32)
@@ -419,16 +557,13 @@ def _compute_retinotopy_coordinates(
             hex2[upd] = (W_sym @ h2_z)[upd] / den[upd]
             has_hex[upd] = True
 
-    # Fallback for any remaining R1-R8 or VPN lacking optic hex neighbors:
-    # linear projection from same-side 3D soma coordinates onto valid [1..36, 1..39] hex range
     target_mask = np.isin(sc, ["ol_sensory", "visual_projection"])
-    for sd in ("L", "R", "U"):
+    for sd in ("L", "R", "M", "U"):
         ref_m = has_hex & (side == sd)
         miss_m = target_mask & (~has_hex) & (side == sd)
         if not np.any(miss_m):
             continue
         if np.sum(ref_m) >= 10:
-            # Fit linear map pos_um -> (hex1, hex2) using same-side annotated cells
             X_ref = np.column_stack([pos_um[ref_m], np.ones(int(ref_m.sum()), dtype=np.float32)])
             coef1, _, _, _ = np.linalg.lstsq(X_ref, hex1[ref_m], rcond=None)
             coef2, _, _, _ = np.linalg.lstsq(X_ref, hex2[ref_m], rcond=None)
@@ -440,13 +575,23 @@ def _compute_retinotopy_coordinates(
             hex2[miss_m] = 20.0
         has_hex[miss_m] = True
 
-    # Classify photoreceptor / visual subtype label
+    # Preserve granular pale/yellow/DRA photoreceptor subtypes (Wernet 2006; Hardcastle 2021)
     pr_subtype = np.full(n, "", dtype="U16")
     for i in range(n):
         t = str(tp[i])
         if sc[i] == "ol_sensory":
-            if t in ("R7d", "R8d"):
-                pr_subtype[i] = "DRA"
+            if t == "R7d":
+                pr_subtype[i] = "R7d"
+            elif t == "R8d":
+                pr_subtype[i] = "R8d"
+            elif t.startswith("R7p"):
+                pr_subtype[i] = "R7p"
+            elif t.startswith("R7y"):
+                pr_subtype[i] = "R7y"
+            elif t.startswith("R8p"):
+                pr_subtype[i] = "R8p"
+            elif t.startswith("R8y"):
+                pr_subtype[i] = "R8y"
             elif t.startswith(("R1-R6", "R1-6")):
                 pr_subtype[i] = "R1-R6"
             elif t.startswith("R7") and not t.startswith("R7R8"):
@@ -466,10 +611,15 @@ def _compute_retinotopy_coordinates(
 def _classify_leg_mn_and_sn(
     df: pd.DataFrame,
     in_syn_all: np.ndarray,
+    pos_um: np.ndarray,
+    pre_all_i: np.ndarray,
+    post_all_i: np.ndarray,
+    wt_all: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Classify all 6-leg MNs (with Azevedo Henneman size coordinate) & 10-ch leg SNs."""
+    """Classify all 14-pool 6-leg MNs (incl. Cx, Fe_red, MNml/MNhl, TTM_jump) & 10-ch leg SNs (incl. VProN, SApp, T1 ProLN)."""
     n = len(df)
     sc = df["superclass"].fillna("").values
+    sub = df["subclass"].fillna("").values
     tp = df["type"].fillna("").values
     mt = df["mancType"].fillna("").values
     sub = df["subclass"].fillna("").values
@@ -483,16 +633,17 @@ def _classify_leg_mn_and_sn(
     mn_size_s = np.full(n, -1.0, dtype=np.float32)
 
     pool_to_code = {p: i for i, p in enumerate(MN_POOL_NAMES)}
-    pool_to_code.update({"Cx": 7, "Fe_red": 8, "Other": 9})
     leg_to_code = {lg: i for i, lg in enumerate(LEG_NAMES_6)}
 
-    leg_mn_mask = (sc == "vnc_motor") & (np.isin(sub, ["fl", "ml", "hl"]) | (tp == "TTMn") | (tp == "STTMm"))
+    leg_mn_mask = (sc == "vnc_motor") & (np.isin(sub, ["fl", "ml", "hl"]) | np.isin(tp, ["TTMn", "STTMm"]))
     pool_buckets: dict[tuple[int, int], list[int]] = {}
     for idx in np.where(leg_mn_mask)[0]:
         lg = _mn_leg_label(sub[idx], nm[idx], side[idx], tp[idx])
         if lg not in leg_to_code:
             continue
         pl = _classify_leg_mn_pool(tp[idx], mt[idx])
+        if pl not in pool_to_code:
+            continue
         li = leg_to_code[lg]
         pi = pool_to_code[pl]
         mn_leg_id[idx] = li
@@ -500,6 +651,7 @@ def _classify_leg_mn_and_sn(
         pool_buckets.setdefault((li, pi), []).append(int(idx))
 
     ti_ext_code = pool_to_code["Ti_ext"]
+    ttm_code = pool_to_code["TTM_jump"]
     for (li, pi), idxs in pool_buckets.items():
         idxs_arr = np.array(idxs, dtype=np.int32)
         u_vals = np.maximum(in_syn_all[idxs_arr].astype(np.float64), 1.0)
@@ -507,7 +659,11 @@ def _classify_leg_mn_and_sn(
         idxs_sorted = idxs_arr[order]
         u_sorted = u_vals[order]
         m_cnt = len(idxs_sorted)
-        if pi == ti_ext_code:
+        if pi == ttm_code:
+            for idx in idxs_sorted:
+                mn_size_s[idx] = 1.0
+                mn_tier_id[idx] = 2
+        elif pi == ti_ext_code:
             for rank, idx in enumerate(idxs_sorted):
                 mn_size_s[idx] = 0.0 if rank == 0 else 1.0
                 mn_tier_id[idx] = 0 if rank == 0 else 2
@@ -531,13 +687,34 @@ def _classify_leg_mn_and_sn(
     sn_leg_id = np.full(n, -1, dtype=np.int8)
     sn_chan_id = np.full(n, -1, dtype=np.int8)
     vsn_mask = np.isin(sc, ["vnc_sensory", "sensory_ascending"])
-    for idx in np.where(vsn_mask)[0]:
-        lg = _sn_leg_label(en[idx], side[idx])
-        if lg not in leg_to_code:
-            continue
+    rec_str = df["receptorType"].fillna("").values
+    is_gust_leg = np.array([str(t).startswith(("LgLG", "LgAG", "WG")) for t in tp]) | np.isin(
+        rec_str, ["putative_ppk23", "putative_ppk25"]
+    )
+
+    # Connectivity-based resistance-reflex scorer for untyped T1 ProLN FeCO fragments (Marin et al. 2024)
+    ti_ext_vec = (mn_pool_id == ti_ext_code).astype(np.float32)
+    ti_flx_vec = (mn_pool_id == pool_to_code["Ti_flex"]).astype(np.float32)
+    in19_vec = np.array([str(t).startswith(("IN19A", "IN09A")) or str(m).startswith(("IN19A", "IN09A")) for t, m in zip(tp, mt)], dtype=np.float32)
+    W_all = sparse.csr_matrix((wt_all, (pre_all_i, post_all_i)), shape=(n, n))
+    # Direct + 2-hop premotor preference onto Ti_ext (claw_flex resistance reflex) vs Ti_flex (claw_ext)
+    W_pre_ext = ti_ext_vec + 0.08 * (W_all @ ti_ext_vec)
+    W_pre_flx = ti_flx_vec + 0.08 * (W_all @ ti_flx_vec)
+    score_claw_flex = W_all @ W_pre_ext
+    score_claw_ext = W_all @ W_pre_flx
+    score_hook = W_all @ in19_vec
+
+    cs_prefixes = ("SNpp53", "SNpp42", "SNpp44", "SNpp46", "SNpp48", "SNpp49", "SNpp55", "SNpp61", "SNpp62")
+    club_prefixes = ("SNpp40", "SNpp43", "SNpp47", "SNpp56", "SNpp57", "SNpp58", "SNpp59", "SNpp60", "SApp09", "SApp10", "SApp22", "SApp23")
+
+    for idx in np.where(vsn_mask & (~is_gust_leg))[0]:
         t = str(tp[idx])
         m = str(mt[idx])
         sb = str(sub[idx] or "").lower()
+        is_sapp_club = t.startswith(club_prefixes) or m.startswith(club_prefixes) or ("SApp" in t and ("09" in t or "10" in t or "22" in t or "23" in t))
+        lg = _sn_leg_label(en[idx], side[idx], nm[idx], float(pos_um[idx, 2]) if is_sapp_club else float("nan"))
+        if lg not in leg_to_code:
+            continue
         ch = -1
         if t.startswith("SNpp50") or m.startswith("SNpp50"):
             ch = 0
@@ -547,17 +724,29 @@ def _classify_leg_mn_and_sn(
             ch = 2
         elif t.startswith("SNpp39") or m.startswith("SNpp39"):
             ch = 3
-        elif t.startswith(("SNpp40", "SNpp43", "SNpp47", "SNpp56", "SNpp57", "SNpp58", "SNpp59", "SNpp60", "SApp23")) or m.startswith("SApp23"):
+        elif is_sapp_club:
             ch = 4
         elif t.startswith("SNpp45") or m.startswith("SNpp45"):
             ch = 5
         elif t.startswith("SNpp52") or m.startswith("SNpp52"):
             ch = 6
-        elif t.startswith("SNpp53") or m.startswith("SNpp53") or "campaniform" in sb:
+        elif t.startswith(cs_prefixes) or m.startswith(cs_prefixes) or "campaniform" in sb:
             ch = 7
         elif t.startswith("SNta") or m.startswith("SNta") or "mechanosensory bristle" in sb:
             ch = 8
-        elif "leg" in sb or "hair plate" in sb or "chordotonal" in sb:
+        elif "chordotonal" in sb or ("ProLN" in str(en[idx]) and not t.startswith("SNta")):
+            sf = float(score_claw_flex[idx])
+            se = float(score_claw_ext[idx])
+            sh = float(score_hook[idx])
+            if sf > max(se * 1.15, 2.0):
+                ch = 0  # Recovers missing T1_R claw_flex!
+            elif se > max(sf * 1.15, 2.0):
+                ch = 1
+            elif sh > 4.0:
+                ch = 2
+            else:
+                ch = 4
+        elif "leg" in sb or "hair plate" in sb:
             ch = 9
         if ch >= 0:
             sn_leg_id[idx] = leg_to_code[lg]
@@ -586,13 +775,11 @@ def _select_preset_indices(
     """Return sorted global indices `[0..164586]` belonging to `preset`."""
     n = len(df)
     sc = df["superclass"].fillna("").values
+    sub = df["subclass"].fillna("").values
     tp = df["type"].fillna("").values
     fw = df["flywireType"].fillna("").values
     mt = df["mancType"].fillna("").values
-    cls = df["class"].fillna("").values
-    sub = df["subclass"].fillna("").values
     side = df["side"].values
-    syn_col = df["synonyms"].fillna("").values
     rec_col = df["receptorType"].fillna("").values
 
     if preset == "full_malecns":
@@ -605,7 +792,7 @@ def _select_preset_indices(
     if preset != "lite_6k":
         raise ValueError(f"Unknown preset: {preset!r}. Expected one of {VALID_PRESETS}")
 
-    # --- `lite_6k`: Real EM-extracted ~6,000-neuron functional subcircuit ---
+    # --- `lite_6k` v2.0: Functionally complete EM subcircuit (~6,950 neurons) ---
     keep = np.zeros(n, dtype=bool)
     tot_syn = in_syn_all + out_syn_all
 
@@ -624,7 +811,6 @@ def _select_preset_indices(
                 else:
                     top = s_idx[np.argsort(-sc_v[s_idx])[:k_sd]]
                     keep[top] = True
-            # Fill any remaining quota from unselected
             rem = limit - int(keep[idxs].sum())
             if rem > 0:
                 unsel = idxs[~keep[idxs]]
@@ -633,18 +819,16 @@ def _select_preset_indices(
         else:
             keep[idxs[np.argsort(-sc_v[idxs])[:limit]]] = True
 
-    # Build >=5 synapse sparse graph for pathway-aware selection
     m5 = wt_all >= 5
     W5_fwd = sparse.csr_matrix((wt_all[m5], (post_all_i[m5], pre_all_i[m5])), shape=(n, n))
     W5_bwd = sparse.csr_matrix((wt_all[m5], (pre_all_i[m5], post_all_i[m5])), shape=(n, n))
 
-    # 1. Retinotopic Visual Projection Neurons (~480 VPNs + LPTCs across both eyes)
-    is_vpn = sc == "visual_projection"
+    # 1. Retinotopic Visual Projection Neurons + LPTCs + PS/OLVC Efference-Copy Relays
+    is_vpn = (sc == "visual_projection") & (~np.array([t.startswith("OCG") for t in tp]))
     is_lptc = np.array([t.startswith(("VS", "HS", "H1", "H2", "LPT")) for t in tp], dtype=bool)
     keep[is_lptc] = True
-    for key_vpn, cap in (("LC4", 120), ("LPLC2", 80), ("LPLC1", 50), ("LLPC1", 40), ("LC10", 80), ("MeTu", 80)):
+    for key_vpn, cap in (("LC4", 110), ("LPLC2", 80), ("LPLC1", 40), ("LC11", 40), ("LC10", 80), ("MeTu", 80)):
         _add_top(is_vpn & np.array([t.startswith(key_vpn) for t in tp]), cap)
-    # Spatially tile additional VPNs across the hex1 x hex2 visual field for both eyes
     vpn_rem = np.where(is_vpn & (~keep) & np.isfinite(hex1) & np.isfinite(hex2))[0]
     if len(vpn_rem) > 0:
         for sd in ("L", "R"):
@@ -655,140 +839,147 @@ def _select_preset_indices(
             by = np.clip(((hex2[cand] - 1.0) / 39.0 * 6).astype(int), 0, 5)
             for cell_id in np.unique(bx * 6 + by):
                 c_sub = cand[(bx * 6 + by) == cell_id]
-                best = c_sub[np.argsort(-tot_syn[c_sub])[:2]]
-                keep[best] = True
+                keep[c_sub[np.argsort(-tot_syn[c_sub])[:2]]] = True
+    _add_top(np.isin(tp, ["PS324", "PS072", "PS078", "PS331", "OLVC3", "OLVC7"]), 24)
 
-    # 2. Dorsal Ocelli (all OCG + DNp28)
+    # 2. Dorsal Ocelli (all OCG + DNp28 + DNp20/22)
     keep[np.array([t.startswith("OCG") for t in tp])] = True
-    keep[(tp == "DNp28") | (fw == "DNp28")] = True
+    keep[np.isin(tp, ["DNp28", "DNp20", "DNp22"]) | np.isin(fw, ["DNp28", "DNp20", "DNp22"])] = True
 
-    # 3. Audition, Wind & Courtship (JO-A/B, JO-C/E, aPN1, AMMC-A1, pC1, pIP10)
+    # 3. Audition, Gravity, Grooming & Courtship (JO-A..F, aPN1, pC1, pCd, pIP10, vPR6)
     is_jo_ab = np.array([t.startswith(("JO-A", "JO-B")) or f.startswith(("JO-A", "JO-B")) for t, f in zip(tp, fw)])
-    is_jo_ce = np.array([t.startswith(("JO-C", "JO-D", "JO-E", "JO-F")) or f.startswith(("JO-C", "JO-D", "JO-E", "JO-F")) for t, f in zip(tp, fw)])
     keep[is_jo_ab] = True
-    _add_top(is_jo_ce, 80)
+    for jo_p, cap in (("JO-C", 36), ("JO-D", 8), ("JO-E", 48), ("JO-F", 24)):
+        _add_top(np.array([t.startswith(jo_p) or f.startswith(jo_p) for t, f in zip(tp, fw)]), cap)
     t_comb = df["type"].fillna("") + "|" + df["flywireType"].fillna("") + "|" + df["synonyms"].fillna("")
-    keep[t_comb.str.contains("CB1078|CB1542|aPN1|SAD051|SAD052|SAD057|AMMC-A1|pIP10", case=False).values] = True
+    keep[t_comb.str.contains("CB1078|CB1542|aPN1|SAD051|SAD052|SAD057|AMMC-A1|pIP10|vPR6|aSP22", case=False).values] = True
     keep[t_comb.str.contains(r"(?:^|\|)pC1", case=False, regex=True).values] = True
+    _add_top(t_comb.str.contains("pCd|SCL002m|SMP726m|SMP721m", case=False).values, 28)
 
-    # 4. Olfaction: representative ORNs across ALL 53 glomeruli + top ALPNs
+    # 4. Olfaction: representative ORNs across ALL 53 glomeruli + top ALPNs & ALLNs
     is_orn = np.array([t.startswith("ORN") for t in tp])
     for glom_t in np.unique(tp[is_orn]):
-        _add_top(tp == glom_t, 6)  # ~300 ORNs covering 100% of glomeruli bilaterally
-    orn_vec = np.zeros(n, dtype=np.float32)
-    orn_vec[keep & is_orn] = 1.0
+        _add_top(tp == glom_t, 6)
+    orn_vec = (keep & is_orn).astype(np.float32)
     alpn_mask = (sc == "cb_intrinsic") & (df["class"].fillna("").str.contains("ALPN|olfact", case=False).values)
-    alpn_score = W5_fwd @ orn_vec
-    _add_top(alpn_mask, 360, score=alpn_score)
+    _add_top(alpn_mask, 340, score=(W5_fwd @ orn_vec))
+    alln_mask = (sc == "cb_intrinsic") & (df["class"].fillna("").str.contains("ALLN", case=False).values | np.array([t.startswith(("lLN", "vLN")) for t in tp]))
+    _add_top(alln_mask, 60, score=(W5_fwd @ orn_vec))
 
-    # 5. Thermo/Hygro (ALL VP1-VP5 TRN/HRN)
-    is_vp = np.array([t.startswith(("TRN_VP", "HRN_VP")) for t in tp])
-    keep[is_vp] = True
+    # 5. Thermo/Hygro (ALL 7 VP1d/VP1l/VP1m/VP2/VP3a/b/VP4/VP5 subtypes)
+    keep[np.array([t.startswith(("TRN_VP", "HRN_VP")) for t in tp])] = True
 
-    # 6. Gustatory GRNs (sweet LB1, water LB3, bitter LB2/LB4/dorsal_tpGRN) + LgAG + ENS + nociceptors + SEZ relays
+    # 6. 5-Organ Somatotopic Gustation, Pheromones, Cibarial Pump & Neuroendocrine Hubs
     is_grn_sweet = np.array([t.startswith("LB1") for t in tp])
     is_grn_water = np.array([t.startswith("LB3") for t in tp])
-    is_grn_bitter = np.array([t.startswith(("LB2", "LB4", "dorsal_tpGRN")) for t in tp])
-    is_noci = (
-        np.array([t.startswith("TRN_VP") for t in tp])
-        | np.isin(rec_col, ["putative_ppk23", "putative_ppk25"])
-    )
+    is_grn_bitter = np.array([t.startswith("LB2") for t in tp])
+    is_grn_yeast_salt = np.array([t.startswith(("LB4", "claw_tpGRN", "dorsal_tpGRN")) for t in tp])
+    is_phg = np.array([t.startswith(("PhG", "aPhM")) for t in tp])
     is_lgag = np.array([t.startswith("LgAG") for t in tp])
+    is_lglg = np.array([t.startswith("LgLG") and r not in ("putative_ppk23", "putative_ppk25") for t, r in zip(tp, rec_col)])
+    is_pher = np.isin(rec_col, ["putative_ppk23", "putative_ppk25"])
     is_ens = (sc == "ENS") | np.array([t.startswith("ENS") for t in tp])
-    keep[is_grn_sweet | is_grn_water | is_grn_bitter | is_ens] = True
-    _add_top(is_lgag, 32)
-    _add_top(is_noci, 50)
 
-    # 7. Mushroom Body: ALL 97 MBONs, ALL 340 DANs, APL_L/R, DPM_L/R, + ~900 stratified KCs
+    keep[is_grn_sweet | is_grn_water | is_grn_bitter | is_ens] = True
+    _add_top(is_grn_yeast_salt, 36)
+    _add_top(is_phg, 28)
+    _add_top(is_lgag, 32)
+    _add_top(is_lglg, 36)
+    _add_top(is_pher, 40)
+
+    # All core neuroendocrine, clock, osmosensory & protein-hunger hubs (+~145 authentic cells!)
+    keep[np.isin(sc, ["cb_endocrine", "vnc_endocrine"])] = True
+    keep[np.isin(tp, ["ISN", "PPM1201", "PPM1202", "PPM1203", "DSKMP3", "DSKMP1", "MN9", "MN11D", "MN11V", "MN12D", "MN12V", "s-LNv", "l-LNv"])] = True
+    keep[np.array([t.startswith(("DN1p", "DN1a", "LNd")) for t in tp])] = True
+
+    # 7. Mushroom Body + Recurrent MBON -> FBN -> DAN Prediction-Error Convergence Loops
     is_kc = np.array([t.startswith("KC") for t in tp])
     is_mbon = np.array([t.startswith("MBON") for t in tp])
     is_dan = np.array([t.startswith(("PAM", "PPL1", "PPL2")) for t in tp])
     keep[is_mbon | is_dan | (tp == "APL") | (tp == "DPM")] = True
 
-    # Score KCs by total synapses onto MBONs so KC->MBON connectivity is maximally preserved
     mbon_vec = is_mbon.astype(np.float32)
+    dan_vec = is_dan.astype(np.float32)
     kc_score = (W5_bwd @ mbon_vec) + 0.25 * (W5_fwd @ (keep & alpn_mask).astype(np.float32))
-    kc_quotas = [
-        (tp == "KCg-m", 280),
+    for q_mask, q_cap in (
+        (tp == "KCg-m", 270),
         (tp == "KCg-d", 60),
-        (np.array([t.startswith(("KCa'b'", "KCapbp")) for t in tp]), 220),
-        (np.array([t.startswith("KCab") and t != "KCab-p" for t in tp]), 280),
+        (np.array([t.startswith(("KCa'b'", "KCapbp")) for t in tp]), 210),
+        (np.array([t.startswith("KCab") and t != "KCab-p" for t in tp]), 270),
         (tp == "KCab-p", 60),
-    ]
-    for q_mask, q_cap in kc_quotas:
+    ):
         _add_top(q_mask, q_cap, score=kc_score)
 
-    # Top SEZ -> PAM/PPL1 and SEZ -> MN9 interneurons (2-hop natural RL + PER pathways!)
-    grn_all_vec = (keep & (is_grn_sweet | is_grn_water | is_grn_bitter | is_noci | is_lgag)).astype(np.float32)
-    dan_mn9_vec = (is_dan | (tp == "MN9")).astype(np.float32)
-    sez_in_score = (W5_fwd @ grn_all_vec) * (W5_bwd @ dan_mn9_vec)
-    sez_mask = (sc == "cb_intrinsic") & (~keep) & (sez_in_score > 0)
-    _add_top(sez_mask, 160, score=sez_in_score)
-    # Also add strong 1-hop GRN -> GNG/SEZ interneurons
-    gng_mask = (sc == "cb_intrinsic") & (~keep) & ((W5_fwd @ grn_all_vec) > 0)
-    _add_top(gng_mask, 80, score=(W5_fwd @ grn_all_vec))
+    # 2-hop MBON -> FBN (SMP/CRE) -> DAN Rescorla-Wagner RPE interneurons (Eschbach et al. 2020)
+    fbn_score = (W5_fwd @ mbon_vec) * (W5_bwd @ dan_vec)
+    _add_top((sc == "cb_intrinsic") & (~keep) & (fbn_score > 0), 140, score=fbn_score)
 
-    # 8. Complete Central Complex Compass-Steering Ring (EPG, Delta7, PEN, PFL1-3, TuBu, ER, LAL)
-    keep[np.array([t.startswith(("EPG", "Delta7", "PEN", "PFL1", "PFL2", "PFL3")) for t in tp])] = True
+    grn_all_vec = (keep & (is_grn_sweet | is_grn_water | is_grn_bitter | is_grn_yeast_salt | is_phg | is_lgag)).astype(np.float32)
+    dan_mn_vec = (is_dan | np.isin(tp, ["MN9", "MN11D", "MN11V", "MN12D"])).astype(np.float32)
+    sez_in_score = (W5_fwd @ grn_all_vec) * (W5_bwd @ dan_mn_vec)
+    _add_top((sc == "cb_intrinsic") & (~keep) & (sez_in_score > 0), 140, score=sez_in_score)
+    _add_top((sc == "cb_intrinsic") & (~keep) & ((W5_fwd @ grn_all_vec) > 0), 60, score=(W5_fwd @ grn_all_vec))
+
+    # 8. Complete Central Complex: EB Compass + Fan-Shaped Body Goal/Vector Memory (FC2, hDeltaB, PFNd/v, FB_DAN, FB_tang)
+    keep[np.array([t.startswith(("EPG", "Delta7", "PEN", "PFL1", "PFL2", "PFL3", "FC2", "hDeltaB", "PFNd", "PFNv", "PFNa")) for t in tp])] = True
+    keep[np.isin(tp, ["FB4L", "FB4M", "FB1C", "FB2A"])] = True
+    _add_top(np.array([t.startswith(("hDelta", "vDelta")) and not t.startswith("hDeltaB") for t in tp]), 48)
+    _add_top(np.array([t.startswith(("PFNp", "PFNm")) for t in tp]), 40)
+    _add_top(np.array([t.startswith("FB") and len(t) >= 3 and t[2].isdigit() for t in tp]), 64)
     _add_top(np.array([t.startswith("TuBu") for t in tp]), 48)
     _add_top(np.array([len(t) >= 3 and t[:2] == "ER" and t[2].isdigit() for t in tp]), 64)
     lal_mask = (sc == "cb_intrinsic") & np.array([t.startswith("LAL") for t in tp])
-    _add_top(lal_mask, 120)
+    _add_top(lal_mask, 110)
 
-    # 9. Functional Descending Neurons (DNs) + Head MNs (MN9 PER + top head MNs)
+    # 9. Functional Descending Neurons + Head MNs
     key_dn_types = (
         "DNp01", "DNp09", "DNa01", "DNa02", "DNa03", "DNb01", "DNb02", "MDN",
         "DNp36", "DNg97", "DNg62", "DNge078", "DNg11", "DNg13", "DNg14", "DNg93",
         "pIP10", "DNp02", "DNp03", "DNp06", "DNp07", "DNp10", "DNp42", "DNp43",
-        "DNge048", "DNge061", "DNge073", "DNge148", "DNpe016",
+        "DNge048", "DNge061", "DNge073", "DNge148", "DNpe016", "BDN2", "oDN1", "aDN1", "aDN2",
     )
     is_dn = sc == "descending_neuron"
     keep[is_dn & (np.isin(tp, key_dn_types) | np.isin(fw, key_dn_types))] = True
-    keep[is_dn & np.array([t.startswith("DNg02") for t in tp])] = True  # wing steering DNs
+    keep[is_dn & np.array([t.startswith("DNg02") for t in tp])] = True
     _add_top(is_dn & np.array([t.startswith("DNg12") for t in tp]), 12)
-    # Add top additional DNs connected to VNC + MBON/LAL/VPN
-    _add_top(is_dn & (~keep), 120, score=out_syn_all)
-    # Bridge interneurons connecting MBON/VPN/LAL -> kept DNs
+    _add_top(is_dn & (~keep), 110, score=out_syn_all)
     dn_kept_vec = (keep & is_dn).astype(np.float32)
     src_brain_vec = (keep & (is_mbon | is_vpn | lal_mask)).astype(np.float32)
     bridge_score = (W5_fwd @ src_brain_vec) * (W5_bwd @ dn_kept_vec)
-    _add_top((sc == "cb_intrinsic") & (~keep) & (bridge_score > 0), 180, score=bridge_score)
+    _add_top((sc == "cb_intrinsic") & (~keep) & (bridge_score > 0), 160, score=bridge_score)
+    _add_top(sc == "cb_motor", 28)
 
-    # Head motor neurons (MN9 PER + top cb_motor)
-    keep[tp == "MN9"] = True
-    _add_top(sc == "cb_motor", 24)
-
-    # 10. Complete 6-Leg VNC Motor Units (ALL 387 leg MNs + TTMn/PSI/GFC/b1) + Top VNC Premotor + 10-ch SNs + Key ANs
+    # 10. All 14-Pool Leg MNs + Wing Power/Steering MNs + Haltere/Neck/Spiracle MNs + VNC EN00B OA Efferents
     keep[mn_leg_id >= 0] = True
-    keep[np.isin(tp, ["TTMn", "STTMm", "PSI", "b1 MN"]) | (mt == "EN18B007")] = True
-    keep[np.array([t.startswith(("GFC1", "GFC2", "GFC3", "GFC4")) for t in tp])] = True
+    is_wing_haltere_neck_mn = (sc == "vnc_motor") & np.isin(sub, ["wm", "hm", "nm"])
+    keep[is_wing_haltere_neck_mn] = True
+    keep[np.isin(tp, ["TTMn", "STTMm", "PSI"]) | (mt == "EN18B007")] = True
+    keep[np.array([t.startswith(("GFC1", "GFC2", "GFC3", "GFC4", "EN00B", "mesVUM")) for t in tp])] = True
+    _add_top((sc == "vnc_motor") & (sub == "ad"), 24)
 
-    # IN19A/09A presynaptic GABA interneurons
     is_in19_09 = np.array([t.startswith(("IN19A", "IN09A")) or m.startswith(("IN19A", "IN09A")) for t, m in zip(tp, mt)])
-    _add_top(is_in19_09, 80)
+    _add_top(is_in19_09, 72)
 
-    # Top VNC premotor interneurons connecting kept DNs -> 6-leg MNs
     leg_mn_vec = (mn_leg_id >= 0).astype(np.float32)
     vnc_in_mask = (sc == "vnc_intrinsic") & (~keep)
     vnc_premotor_score = 3.0 * (W5_bwd @ leg_mn_vec) + (W5_fwd @ dn_kept_vec)
-    _add_top(vnc_in_mask, 950, score=vnc_premotor_score)
+    _add_top(vnc_in_mask, 850, score=vnc_premotor_score)
 
-    # 10-channel leg SNs across all 6 legs (guaranteeing every present (leg, channel) slot!)
     for li in range(6):
         for ch in range(10):
             slot_m = (sn_leg_id == li) & (sn_chan_id == ch)
             if np.any(slot_m):
                 _add_top(slot_m, 7, balance_lr=False)
+    # Wing & haltere campaniform sensilla afferents
+    _add_top(np.array([t.startswith(("SNpp16", "SNpp19", "SNpp20", "SNpp28", "SNpp30", "SNpp31", "SApp13", "SApp14")) for t in tp]), 40)
 
-    # Key Ascending Neurons (ANs) connecting VNC -> Brain/LAL/SEZ/DAN
     an_mask = (sc == "ascending_neuron") & (~keep)
     an_score = (W5_bwd @ (is_dan | lal_mask | is_dn).astype(np.float32)) + 0.1 * tot_syn
-    _add_top(an_mask, 180, score=an_score)
+    _add_top(an_mask, 160, score=an_score)
 
-    # Monoaminergic wireless GPCR drivers (OA-VUMa1, OA-AL2/ASM, CSD, ExR2, ExR3)
     gpcr_src = np.array([
-        t.startswith(("OA-VUMa1", "OA-AL2", "OA-ASM", "CSD", "ExR2", "ExR3", "PPM1205", "SMP181"))
-        or f.startswith(("OA-VUMa1", "CSD", "ExR2", "ExR3", "PPM1205", "SMP181"))
+        t.startswith(("OA-VUMa", "OA-AL2", "OA-ASM", "CSD", "ExR2", "ExR3", "PPM12", "SMP181"))
+        or f.startswith(("OA-VUMa", "CSD", "ExR2", "ExR3", "PPM12", "SMP181"))
         for t, f in zip(tp, fw)
     ])
     keep[gpcr_src] = True
@@ -833,7 +1024,6 @@ def _load_raw_malecns(data_dir: Path) -> dict[str, Any]:
         right_on="body",
         how="left",
     )
-    df["side"] = df["somaSide"].fillna(df["rootSide"]).fillna("U")
     n = len(df)
     body_ids = df["bodyId"].values.astype(np.int64)
     bid_to_idx = pd.Series(np.arange(n, dtype=np.int32), index=body_ids)
@@ -874,9 +1064,14 @@ def _load_raw_malecns(data_dir: Path) -> dict[str, Any]:
         if not np.all(has_pos):
             pos_um[~has_pos] = np.nanmedian(pos_um, axis=0)
 
+    # Resolve sides ('L', 'R', 'M', recovering all 409 'unknown' ORNs!)
+    df["side"] = _resolve_sides(df, pre_all_i, post_all_i, wt_all, pos_um)
+
     nt_res = _repair_neurotransmitters(df)
     hex1, hex2, pr_subtype = _compute_retinotopy_coordinates(df, pre_all_i, post_all_i, wt_all, pos_um)
-    mn_leg_id, mn_pool_id, mn_tier_id, mn_size_s, sn_leg_id, sn_chan_id = _classify_leg_mn_and_sn(df, in_syn_all)
+    mn_leg_id, mn_pool_id, mn_tier_id, mn_size_s, sn_leg_id, sn_chan_id = _classify_leg_mn_and_sn(
+        df, in_syn_all, pos_um, pre_all_i, post_all_i, wt_all
+    )
 
     return {
         "df": df,
@@ -891,6 +1086,7 @@ def _load_raw_malecns(data_dir: Path) -> dict[str, Any]:
         "nt_code": nt_res["nt_code"],
         "nt_sign": nt_res["nt_sign"],
         "is_monoamine": nt_res["is_monoamine"],
+        "is_glu_pre": nt_res["is_glu_pre"],
         "nt_stats": nt_res["stats"],
         "hex1": hex1,
         "hex2": hex2,
@@ -910,7 +1106,7 @@ def _compile_single_preset(
     cache_npz: Path,
     atlas_json: Path,
     min_syn: int = 5,
-    n_delay_bins: int = 5,
+    n_delay_bins: int = 8,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Compile one preset (`full_malecns`, `fast_75k`, or `lite_6k`) from shared raw MaleCNS data."""
     from flynet.core.flycellatlas_biophysics import (
@@ -950,6 +1146,7 @@ def _compile_single_preset(
     nt_code = raw["nt_code"][keep_g]
     nt_sign = raw["nt_sign"][keep_g]
     is_mono = raw["is_monoamine"][keep_g]
+    is_glu_pre = raw["is_glu_pre"][keep_g]
     hex1 = raw["hex1"][keep_g]
     hex2 = raw["hex2"][keep_g]
     pr_subtype = raw["pr_subtype"][keep_g]
@@ -967,8 +1164,6 @@ def _compile_single_preset(
     side = df["side"].fillna("U").values.astype("U4")
     inst = df["instance"].fillna("").values.astype("U48")
     syns = df["synonyms"].fillna("").values.astype("U64")
-    cls_str = df["class"].fillna("").values.astype("U32")
-    sub_str = df["subclass"].fillna("").values.astype("U32")
     rec_str = df["receptorType"].fillna("").values.astype("U32")
 
     # Remap all >=1 edges within this preset
@@ -983,7 +1178,7 @@ def _compile_single_preset(
     out_syn_local = np.bincount(pre_a, weights=wt_a, minlength=n).astype(np.float32)
     tot_syn_for_morph = raw["tot_syn_all"][keep_g]
 
-    # 1. 24-Family FlyCellAtlas Biophysical Parameters
+    # 1. 24-Family FlyCellAtlas & TAPIN-seq Biophysical Parameters
     ti_ext_code = MN_POOL_NAMES.index("Ti_ext")
     fam_id, is_seti = assign_flycellatlas_families(
         superclasses=sc,
@@ -1001,9 +1196,10 @@ def _compile_single_preset(
         mn_leg_id=mn_leg_id,
         mn_size_s=mn_size_s,
         is_seti=is_seti,
+        superclasses=sc,
     )
 
-    # 2. Presynaptic O(N) Tsodyks-Markram STP vectors
+    # 2. Presynaptic O(N) Tsodyks-Markram STP vectors (spiking + graded RRP!)
     u_stp_0 = np.full(n, STP_PRESYN_TABLE["DEFAULT"][0], dtype=np.float32)
     tau_rec_stp = np.full(n, STP_PRESYN_TABLE["DEFAULT"][1], dtype=np.float32)
     tau_fac_stp = np.full(n, STP_PRESYN_TABLE["DEFAULT"][2], dtype=np.float32)
@@ -1014,7 +1210,8 @@ def _compile_single_preset(
         tau_rec_stp[mask] = tr
         tau_fac_stp[mask] = tf
 
-    _set_stp(np.isin(sc, ["cb_sensory", "ol_sensory", "vnc_sensory", "sensory_ascending"]), "SENSORY")
+    _set_stp(bio["is_graded"] > 0.5, "GRADED")
+    _set_stp(np.isin(sc, ["cb_sensory", "vnc_sensory", "sensory_ascending"]), "SENSORY")
     _set_stp(np.array([t.startswith("ORN") for t in tp]), "ORN")
     _set_stp(np.isin(fam_id, [6, 12]), "PN_VPN")
     _set_stp(fam_id == 8, "KC")
@@ -1028,10 +1225,18 @@ def _compile_single_preset(
         idx = np.where(mask)[0].astype(np.int32)
         idx_l = idx[side[idx] == "L"]
         idx_r = idx[side[idx] == "R"]
+        idx_m = idx[side[idx] == "M"]
         atlas_arrays[f"idx_{name}"] = idx
         atlas_arrays[f"idx_{name}_L"] = idx_l
         atlas_arrays[f"idx_{name}_R"] = idx_r
-        organs_meta[name] = {"total": int(len(idx)), "L": int(len(idx_l)), "R": int(len(idx_r))}
+        if len(idx_m) > 0:
+            atlas_arrays[f"idx_{name}_M"] = idx_m
+        organs_meta[name] = {
+            "total": int(len(idx)),
+            "L": int(len(idx_l)),
+            "R": int(len(idx_r)),
+            "M": int(len(idx_m)),
+        }
         return idx
 
     is_kc = np.array([t.startswith("KC") for t in tp])
@@ -1043,22 +1248,43 @@ def _compile_single_preset(
     reg("R7", np.array([t.startswith("R7") and not t.startswith("R7R8") for t in tp]))
     reg("R8", np.array([t.startswith("R8") for t in tp]))
     reg("DRA", np.isin(tp, ["R7d", "R8d"]))
+    reg("HBeyelet", tp == "HBeyelet")
     reg("ol_sensory", sc == "ol_sensory")
-    reg("VPN", sc == "visual_projection")
+    # Exclude dorsal ocelli (OCG*) from compound-eye VPN index!
+    reg("VPN", (sc == "visual_projection") & (~np.array([t.startswith("OCG") for t in tp])))
     reg("LPTC", np.array([t.startswith(("VS", "HS", "H1", "H2", "LPT")) for t in tp]))
     reg("OCG", np.array([t.startswith("OCG") for t in tp]))
     reg("JO_A", np.array([t.startswith("JO-A") or f.startswith("JO-A") for t, f in zip(tp, fw)]))
     reg("JO_B", np.array([t.startswith("JO-B") or f.startswith("JO-B") for t, f in zip(tp, fw)]))
+    reg("JO_C", np.array([t.startswith("JO-C") or f.startswith("JO-C") for t, f in zip(tp, fw)]))
+    reg("JO_D", np.array([t.startswith("JO-D") or f.startswith("JO-D") for t, f in zip(tp, fw)]))
+    reg("JO_E", np.array([t.startswith("JO-E") or f.startswith("JO-E") for t, f in zip(tp, fw)]))
+    reg("JO_F", np.array([t.startswith("JO-F") or f.startswith("JO-F") for t, f in zip(tp, fw)]))
     reg("JO_CE", np.array([t.startswith(("JO-C", "JO-D", "JO-E", "JO-F")) or f.startswith(("JO-C", "JO-D", "JO-E", "JO-F")) for t, f in zip(tp, fw)]))
     reg("ORN", np.array([t.startswith("ORN") for t in tp]))
     reg("VP", np.array([t.startswith(("TRN_VP", "HRN_VP")) for t in tp]))
+
+    # Clean modality-accurate gustatory, contact-pheromone & nociceptive bindings (Tastekin et al. 2026 Cell)
     reg("GRN_sweet", np.array([t.startswith("LB1") for t in tp]))
     reg("GRN_water", np.array([t.startswith("LB3") for t in tp]))
-    reg("GRN_bitter", np.array([t.startswith(("LB2", "LB4", "dorsal_tpGRN")) for t in tp]))
-    reg("nociceptor", np.array([t.startswith("TRN_VP") for t in tp]) | np.isin(rec_str, ["putative_ppk23", "putative_ppk25"]))
+    reg("GRN_bitter", np.array([t.startswith("LB2") for t in tp]))
+    reg("GRN_yeast_salt", np.array([t.startswith(("LB4", "claw_tpGRN", "dorsal_tpGRN")) for t in tp]))
+    reg("PhG", np.array([t.startswith(("PhG", "aPhM")) for t in tp]))
     reg("LgAG", np.array([t.startswith("LgAG") for t in tp]))
+    reg("LgLG", np.array([t.startswith("LgLG") and r not in ("putative_ppk23", "putative_ppk25") for t, r in zip(tp, rec_str)]))
+    reg("WG", np.array([t.startswith("WG") for t in tp]))
+    reg("pheromone_F", rec_str == "putative_ppk25")
+    reg("pheromone_M", rec_str == "putative_ppk23")
+    # True somatic/thermal nociceptive afferents (strictly excluding ppk23/25 pheromones & TRN_VP cold!)
+    reg("nociceptor", np.array([t.startswith(("SNxx", "SAxx", "C4da", "mdIV")) or ("nocicept" in str(s).lower()) for t, s in zip(tp, syns)]))
     reg("ENS", (sc == "ENS") | np.array([t.startswith("ENS") for t in tp]))
     reg("SEZ", (sc == "cb_intrinsic") & np.array([t.startswith(("GNG", "PRW", "SAD")) for t in tp]))
+    reg("MN_CIB", np.isin(tp, ["MN11D", "MN11V", "MN12D", "MN12V"]))
+    reg("DH44", tp == "DH44")
+    reg("ISN", tp == "ISN")
+    reg("PPM1201", tp == "PPM1201")
+    reg("EN00B_OA", np.array([t.startswith(("EN00B", "mesVUM", "EA00B")) for t in tp]))
+
     reg("KC", is_kc)
     reg("MBON", is_mbon)
     reg("MBON_approach", is_mbon & np.isin(tp, list(MBON_APPROACH_TYPES)))
@@ -1067,20 +1293,27 @@ def _compile_single_preset(
     reg("PAM", np.array([t.startswith("PAM") for t in tp]))
     reg("PPL1", np.array([t.startswith("PPL1") for t in tp]))
     reg("PPL2", np.array([t.startswith("PPL2") for t in tp]))
+    reg("FB_DAN", np.isin(tp, ["FB4L", "FB4M", "FB1C", "FB2A", "PPM1201", "PPM1202", "PPM1203"]))
     reg("APL", tp == "APL")
     reg("DPM", tp == "DPM")
     reg("EPG", np.array([t.startswith("EPG") for t in tp]))
     reg("Delta7", tp == "Delta7")
     reg("PEN", np.array([t.startswith("PEN") for t in tp]))
     reg("PFL", np.isin(tp, ["PFL1", "PFL2", "PFL3"]))
+    reg("FC2", np.array([t.startswith("FC2") for t in tp]))
+    reg("hDeltaB", np.array([t.startswith("hDeltaB") for t in tp]))
+    reg("PFNd", np.array([t.startswith("PFNd") for t in tp]))
+    reg("PFNv", np.array([t.startswith("PFNv") for t in tp]))
+
     reg("DN", is_dn)
     reg("AN", sc == "ascending_neuron")
-    reg("DN_forward", is_dn & (np.isin(tp, ["DNp36", "DNg97", "DNa02", "DNb01", "DNa03"]) | np.isin(fw, ["DNp36", "DNg97", "DNa02", "DNb01"])))
+    # Remove DNg02 flight throttle from walking DN_forward (Namiki et al. 2022 Curr Biol)!
+    reg("DN_forward", is_dn & (np.isin(tp, ["DNp36", "DNg97", "DNa02", "DNb01", "DNa03", "BDN2", "oDN1", "DNg14"]) | np.isin(fw, ["DNp36", "DNg97", "DNa02", "DNb01"])))
     reg("DN_turn_L", is_dn & (side == "L") & np.isin(tp, ["DNa02", "DNa01", "DNb01", "DNb02", "DNg97"]))
     reg("DN_turn_R", is_dn & (side == "R") & np.isin(tp, ["DNa02", "DNa01", "DNb01", "DNb02", "DNg97"]))
     reg("DN_escape", is_dn & np.isin(tp, ["DNp01", "DNp02", "DNp03", "DNp06"]))
     reg("DN_halt", is_dn & np.isin(tp, ["DNp09", "DNg93", "MDN"]))
-    reg("DN_groom", is_dn & (np.isin(tp, ["DNg62", "DNge078", "DNg11"]) | np.array([t.startswith("DNg12") for t in tp])))
+    reg("DN_groom", is_dn & (np.isin(tp, ["DNg62", "DNge078", "DNg11", "aDN1", "aDN2"]) | np.array([t.startswith("DNg12") for t in tp])))
     reg("DN_wing_L", is_dn & (side == "L") & (np.array([t.startswith("DNg02") for t in tp]) | np.isin(tp, ["pIP10", "DNp07", "DNp10"])))
     reg("DN_wing_R", is_dn & (side == "R") & (np.array([t.startswith("DNg02") for t in tp]) | np.isin(tp, ["pIP10", "DNp07", "DNp10"])))
     reg("MN_PER", tp == "MN9")
@@ -1093,28 +1326,33 @@ def _compile_single_preset(
     reg("AMMC_A1", np.array(["AMMC-A1" in str(t) or "AMMC-A1" in str(f) or "AMMC-A1" in str(s) for t, f, s in zip(tp, fw, syns)]))
     reg("IN19A_09A", np.array([t.startswith(("IN19A", "IN09A")) or m.startswith(("IN19A", "IN09A")) for t, m in zip(tp, mt)]))
 
-    # 4. Unified (3N, D*N) 3-NT x D-Delay CSR Matrix
-    m_filt = wt_a >= float(min_syn)
+    # 4. Unified (3N, D*N) 3-Channel x D-Delay CSR Matrix
+    # Preserve >=2 weak edges on photoreceptor/ocellar/HBeyelet pathways where nerve truncation reduced counts
+    is_low_thresh_pre = (sc[pre_a] == "ol_sensory") | np.array([str(tp[i]).startswith("OCG") for i in pre_a])
+    eff_min_syn = np.where(is_low_thresh_pre, min(2.0, float(min_syn)), float(min_syn))
+    # Filter EM merge autapses except biological R8 HisCl1 autocrine feedback (Xiao et al. 2023)
+    not_autapse = (pre_a != post_a) | (nt_code[pre_a] == 5)
+    m_filt = (wt_a >= eff_min_syn) & not_autapse
     pre_f = pre_a[m_filt]
     post_f = post_a[m_filt]
     wt_f = wt_a[m_filt]
 
-    # Route ALL fast KC <-> KC edges to slow mAChR-B GIRK + Inx5/6 electrical gap junctions
-    kk_mask = is_kc[pre_f] & is_kc[post_f]
+    kk_mask = is_kc[pre_f] & is_kc[post_f] & (pre_f != post_f)
     kk_pre_g = pre_f[kk_mask]
     kk_post_g = post_f[kk_mask]
     kk_wt = wt_f[kk_mask]
 
-    keep_e = (~kk_mask) & (nt_code[pre_f] != 0)
+    # Retain 25% fast nicotinic KC <-> KC component alongside axonal W_machrb (Barnstedt et al. 2016)
+    keep_e = nt_code[pre_f] != 0
     pre_k = pre_f[keep_e]
     post_k = post_f[keep_e]
-    wt_k = wt_f[keep_e]
+    wt_k = np.where(kk_mask[keep_e], 0.25 * wt_f[keep_e], wt_f[keep_e]).astype(np.float32)
     nc_k = nt_code[pre_k]
 
-    # 3D continuous axonal conduction delay (1..D ms)
+    # 3D continuous axonal conduction delay (1..D ms, default 8 ms spanning Brain <-> Abdominal VNC)
     diff_um = pos_um[pre_k] - pos_um[post_k]
     dist_um = np.sqrt(np.sum(diff_um * diff_um, axis=1))
-    v_um_ms = np.full(len(pre_k), 240.0, dtype=np.float32)
+    v_um_ms = np.full(len(pre_k), 220.0, dtype=np.float32)
     gf_idxs = atlas_arrays["idx_DNp01_GF"]
     if len(gf_idxs) > 0:
         v_um_ms[np.isin(pre_k, gf_idxs)] = 2000.0
@@ -1122,25 +1360,31 @@ def _compile_single_preset(
     delay_bin = np.clip(np.rint(delay_ms_float).astype(np.int32), 1, int(n_delay_bins)) - 1
 
     # Discrete charge-conserving conductance gains (nS / g_eff)
-    dg_ach = _discrete_charge_dg(p["w_syn_mv"], p["e_ach_mv"] - (-52.0), p["tau_ach_ms"], p["tau_ref_shiu_ms"])
-    dg_gaba = _discrete_charge_dg(p["w_syn_mv"], p["e_gaba_mv"] - (-52.0), p["tau_gaba_ms"], p["tau_ref_shiu_ms"])
-    dg_glucl = _discrete_charge_dg(p["w_syn_mv"], p["e_glucl_mv"] - (-52.0), p["tau_glucl_ms"], p["tau_ref_shiu_ms"])
+    dg_ach = _discrete_charge_dg(p["w_syn_mv"], p["e_ach_mv"] - (-55.0), p["tau_ach_ms"], p["tau_ref_shiu_ms"])
+    dg_gaba_vec = np.array(
+        [_discrete_charge_dg(p["w_syn_mv"], p["e_gaba_mv"] - (-55.0), float(tg), p["tau_ref_shiu_ms"]) for tg in bio["tau_gaba_vec"]],
+        dtype=np.float32,
+    )
+    dg_glucl = _discrete_charge_dg(p["w_syn_mv"], p["e_glucl_mv"] - (-55.0), p["tau_glucl_ms"], p["tau_ref_shiu_ms"])
 
-    # Postsynaptic scaling (use local in-degree for lite_6k VNC so subcircuit gain stays balanced!)
-    in_syn_ref = in_syn_local if preset == "lite_6k" else raw["in_syn_all"][keep_g]
+    # Per-neuron input-conductance conservation for pruned weak edges (1 <= w < min_syn)
+    in_syn_kept = np.bincount(post_k, weights=wt_k, minlength=n).astype(np.float32)
+    kappa_cons = np.clip(in_syn_local / np.maximum(in_syn_kept, 1.0), 1.0, 2.15).astype(np.float32)
+
     is_vnc_post = np.isin(sc[post_k], ["vnc_intrinsic", "vnc_motor", "ascending_neuron", "vnc_sensory", "vnc_efferent"])
     is_vnc_mn_post = sc[post_k] == "vnc_motor"
-    u_post = in_syn_ref[post_k] + float(p["vnc_u0_syn"])
+    # Normalize VNC against KEPT input degree (fixes Gap 1.4 dividing w>=5 by w>=1!)
+    u_post = in_syn_kept[post_k] + float(p["vnc_u0_syn"])
 
     g_eff_ds = bio["g_eff_ds"]
-    post_scale = g_eff_ds[post_k].copy()
+    post_scale = (g_eff_ds[post_k] * kappa_cons[post_k]).astype(np.float32)
     vnc_in_m = is_vnc_post & (~is_vnc_mn_post)
     post_scale[vnc_in_m] = g_eff_ds[post_k[vnc_in_m]] * (
-        (600.0 ** float(p["vnc_in_gamma"])) / (u_post[vnc_in_m] ** float(p["vnc_in_gamma"]))
+        (520.0 ** float(p["vnc_in_gamma"])) / (u_post[vnc_in_m] ** float(p["vnc_in_gamma"]))
     )
     post_scale[is_vnc_mn_post] = (
         g_eff_ds[post_k[is_vnc_mn_post]]
-        * ((1200.0 ** float(p["vnc_mn_gamma"])) / (u_post[is_vnc_mn_post] ** float(p["vnc_mn_gamma"])))
+        * ((1050.0 ** float(p["vnc_mn_gamma"])) / (u_post[is_vnc_mn_post] ** float(p["vnc_mn_gamma"])))
         * 1.35
     )
 
@@ -1157,49 +1401,122 @@ def _compile_single_preset(
     s_ach = bio["scale_nachr"][post_k]
     s_gaba = bio["scale_rdl_ort"][post_k]
     s_glucl = bio["scale_glucl"][post_k]
+    dg_gaba_post = dg_gaba_vec[post_k]
+    f_eglu_post = bio["f_eglu"][post_k]
+
+    # Exact bilateral EM nerve-root truncation compensation on JO-B -> aPN1 (18.9:1 L:R -> 1.00:1!)
+    is_job = np.zeros(n, dtype=bool)
+    is_job[atlas_arrays["idx_JO_B"]] = True
+    is_apn1 = np.array(["CB1078" in str(t) or "aPN1" in str(t) or "aPN1" in str(s) for t, s in zip(tp, syns)])
+    m_job_apn1 = is_job[pre_k] & is_apn1[post_k]
+    if np.any(m_job_apn1):
+        eff_w = wt_k * post_scale * s_ach
+        g_l = float(np.sum(eff_w[m_job_apn1 & (side[post_k] == "L")]))
+        g_r = float(np.sum(eff_w[m_job_apn1 & (side[post_k] == "R")]))
+        if g_l > 0.0 and g_r > 0.0:
+            target_g = max(g_l, g_r)
+            wt_k[m_job_apn1 & (side[post_k] == "L")] *= min(30.0, target_g / g_l)
+            wt_k[m_job_apn1 & (side[post_k] == "R")] *= min(30.0, target_g / g_r)
 
     rows_l, cols_l, vals_l = [], [], []
+    col_k = delay_bin * n + pre_k
 
-    # 1) Pure ACh (nc == 1) -> row block 0
-    m1 = nc_k == 1
-    if np.any(m1):
-        rows_l.append(post_k[m1])
-        cols_l.append(delay_bin[m1] * n + pre_k[m1])
-        vals_l.append(wt_k[m1] * float(dg_ach) * post_scale[m1] * s_ach[m1] * vnc_exc_mult[m1])
+    # 1) Pure ACh (nc == 1) & Co-transmitting Monoamine+ACh (nc == 8, 0.35x) -> row block 0
+    m18 = (nc_k == 1) | (nc_k == 8)
+    if np.any(m18):
+        co_s = np.where(nc_k[m18] == 8, 0.35, 1.0).astype(np.float32)
+        rows_l.append(post_k[m18])
+        cols_l.append(col_k[m18])
+        vals_l.append(co_s * wt_k[m18] * float(dg_ach) * post_scale[m18] * s_ach[m18] * vnc_exc_mult[m18])
 
-    # 2) Pure GABA (nc == 2) & Histamine Ort (nc == 4) -> row block 1
-    m24 = (nc_k == 2) | (nc_k == 4)
-    if np.any(m24):
-        rows_l.append(n + post_k[m24])
-        cols_l.append(delay_bin[m24] * n + pre_k[m24])
-        vals_l.append(wt_k[m24] * float(dg_gaba) * post_scale[m24] * s_gaba[m24] * vnc_inh_mult[m24])
+    # 2) GABA (nc == 2): Grd/Lcch3 cationic excitation on L1/L2 (Davis 2020) vs Rdl Cl- inhibition elsewhere!
+    m2 = nc_k == 2
+    if np.any(m2):
+        is_c23_to_l12 = np.isin(tp[pre_k[m2]], ["C2", "C3"]) & np.isin(tp[post_k[m2]], ["L1", "L2"])
+        f_grd = np.where(is_c23_to_l12, 0.75, 0.0).astype(np.float32)
+        if np.any(f_grd > 0.0):
+            mg_e = np.where(m2)[0][f_grd > 0.0]
+            rows_l.append(post_k[mg_e])
+            cols_l.append(col_k[mg_e])
+            vals_l.append(0.75 * wt_k[mg_e] * float(dg_ach) * post_scale[mg_e] * s_ach[mg_e])
+        f_rdl = 1.0 - f_grd
+        rows_l.append(n + post_k[m2])
+        cols_l.append(col_k[m2])
+        vals_l.append(f_rdl * wt_k[m2] * dg_gaba_post[m2] * post_scale[m2] * s_gaba[m2] * vnc_inh_mult[m2])
 
-    # 3) Pure GluCla (nc == 3) -> row block 2
-    m3 = nc_k == 3
-    if np.any(m3):
-        rows_l.append(2 * n + post_k[m3])
-        cols_l.append(delay_bin[m3] * n + pre_k[m3])
-        vals_l.append(wt_k[m3] * float(dg_glucl) * post_scale[m3] * s_glucl[m3] * vnc_inh_mult[m3])
+    # 3) Histamine Ort/HisCl1 (nc == 4) -> row block 1 (with 1.6 ms fast Ort decay on Ort targets!)
+    m4 = nc_k == 4
+    if np.any(m4):
+        rows_l.append(n + post_k[m4])
+        cols_l.append(col_k[m4])
+        vals_l.append(wt_k[m4] * dg_gaba_post[m4] * post_scale[m4] * s_gaba[m4])
 
-    # 4) Dual R8 (nc == 5): 50% nAChR (row 0) + 50% Ort HisCl1 (row 1)
-    m5 = nc_k == 5
-    if np.any(m5):
-        rows_l.append(post_k[m5])
-        cols_l.append(delay_bin[m5] * n + pre_k[m5])
-        vals_l.append(0.5 * wt_k[m5] * float(dg_ach) * post_scale[m5] * s_ach[m5])
-        rows_l.append(n + post_k[m5])
-        cols_l.append(delay_bin[m5] * n + pre_k[m5])
-        vals_l.append(0.5 * wt_k[m5] * float(dg_gaba) * post_scale[m5] * s_gaba[m5])
+    # 4) Target-Defined Dual-Sign Glutamate (nc == 3 or co-transmitting nc == 9):
+    #    - Dm9 -> R7/R8 is 100% tonic EXCITATORY feedback (Heath et al. 2020 Curr Biol)!
+    #    - Dm8 -> Tm5c is 92% DKaiR1D/Clumsy EXCITATORY (Karuppudurai et al. 2014 Neuron)!
+    #    - GluRIA/B+ central/premotor targets split (f_eglu -> row 0 cation, 1 - f_eglu -> row 2 GluCla)!
+    m39 = (nc_k == 3) | (nc_k == 9)
+    if np.any(m39):
+        idx39 = np.where(m39)[0]
+        co_g = np.where(nc_k[idx39] == 9, 0.35, 1.0).astype(np.float32)
+        is_dm9_to_r78 = (tp[pre_k[idx39]] == "Dm9") & (sc[post_k[idx39]] == "ol_sensory")
+        fe = np.where(is_dm9_to_r78, 1.0, f_eglu_post[idx39]).astype(np.float32)
+        # Do not route excitatory Glu on pure ON/motion disinhibitors (L1, Mi9, Lai, Delta7)
+        is_strict_inh_pre = np.isin(tp[pre_k[idx39]], ["L1", "Mi9", "Lai", "Delta7"])
+        fe = np.where(is_strict_inh_pre, 0.0, fe)
 
-    # 5) Dual Mi9 (nc == 6): 50% Rdl GABA (row 1) + 50% GluCla (row 2)
-    m6 = nc_k == 6
-    if np.any(m6):
-        rows_l.append(n + post_k[m6])
-        cols_l.append(delay_bin[m6] * n + pre_k[m6])
-        vals_l.append(0.5 * wt_k[m6] * float(dg_gaba) * post_scale[m6] * s_gaba[m6])
-        rows_l.append(2 * n + post_k[m6])
-        cols_l.append(delay_bin[m6] * n + pre_k[m6])
-        vals_l.append(0.5 * wt_k[m6] * float(dg_glucl) * post_scale[m6] * s_glucl[m6])
+        m_ge = fe > 1e-3
+        if np.any(m_ge):
+            ie = idx39[m_ge]
+            rows_l.append(post_k[ie])
+            cols_l.append(col_k[ie])
+            vals_l.append(co_g[m_ge] * fe[m_ge] * wt_k[ie] * float(dg_ach) * post_scale[ie] * s_ach[ie] * vnc_exc_mult[ie])
+
+        fi = 1.0 - fe
+        m_gi = fi > 1e-3
+        if np.any(m_gi):
+            ii = idx39[m_gi]
+            rows_l.append(2 * n + post_k[ii])
+            cols_l.append(col_k[ii])
+            vals_l.append(co_g[m_gi] * fi[m_gi] * wt_k[ii] * float(dg_glucl) * post_scale[ii] * s_glucl[ii] * vnc_inh_mult[ii])
+
+    # 5) Target-Segregated R8 Co-Transmission (nc == 5; Xiao et al. 2023 Nature):
+    #    100% nAChR (+1) onto circadian/accessory-medulla (aMe*, AMA*, s-LNv, l-LNv, LNd, DN1*);
+    #    100% Ort/HisCl1 (-1) onto all visual motion/color neurons (R7, Dm9, Tm5c, Tm20, Mi4, L1..5)!
+    m5_r8 = nc_k == 5
+    if np.any(m5_r8):
+        i5 = np.where(m5_r8)[0]
+        is_circ_post = np.array([
+            str(tp[p]).startswith(("aMe", "AMA", "s-LNv", "l-LNv", "LNd", "LPN", "DN1", "DN2", "DN3", "MeVP"))
+            for p in post_k[i5]
+        ], dtype=bool)
+        ic_exc = i5[is_circ_post]
+        ic_inh = i5[~is_circ_post]
+        if len(ic_exc) > 0:
+            rows_l.append(post_k[ic_exc])
+            cols_l.append(col_k[ic_exc])
+            vals_l.append(wt_k[ic_exc] * float(dg_ach) * post_scale[ic_exc] * s_ach[ic_exc])
+        if len(ic_inh) > 0:
+            rows_l.append(n + post_k[ic_inh])
+            cols_l.append(col_k[ic_inh])
+            vals_l.append(wt_k[ic_inh] * dg_gaba_post[ic_inh] * post_scale[ic_inh] * s_gaba[ic_inh])
+
+    # 6) Target-Segregated HBeyelet Co-Transmission (nc == 7; Schlichting et al. 2016 J Neurosci):
+    #    100% HisCl1 (-1) onto l-LNv; 100% nAChR (+1) onto s-LNv, LNd, aMe, DN1 morning pacemakers!
+    m7_hb = nc_k == 7
+    if np.any(m7_hb):
+        i7 = np.where(m7_hb)[0]
+        is_llnv = np.array([str(tp[p]).startswith("l-LNv") for p in post_k[i7]], dtype=bool)
+        ih_inh = i7[is_llnv]
+        ih_exc = i7[~is_llnv]
+        if len(ih_exc) > 0:
+            rows_l.append(post_k[ih_exc])
+            cols_l.append(col_k[ih_exc])
+            vals_l.append(wt_k[ih_exc] * float(dg_ach) * post_scale[ih_exc] * s_ach[ih_exc])
+        if len(ih_inh) > 0:
+            rows_l.append(n + post_k[ih_inh])
+            cols_l.append(col_k[ih_inh])
+            vals_l.append(wt_k[ih_inh] * dg_gaba_post[ih_inh] * post_scale[ih_inh] * s_gaba[ih_inh])
 
     all_rows = np.concatenate(rows_l).astype(np.int32)
     all_cols = np.concatenate(cols_l).astype(np.int32)
@@ -1209,28 +1526,35 @@ def _compile_single_preset(
     W_tri.sort_indices()
     W_tri.sum_duplicates()
 
-    # Exact ON-pathway resting balance for L1 tonic GluCla disinhibition (full_malecns):
-    # Compute exact steady-state g_glucl received from resting L1 cells and add matching
-    # tonic excitatory conductance on ON-pathway targets (Mi1, Tm3, L5) so darkness stays
-    # strictly at V_d == E_L while light-evoked L1 hyperpolarization cleanly disinhibits ON!
+    # Multi-layer background adapted equilibrium for ALL graded optic cells (full_malecns Gap 3.1):
+    # Equilibrate L1/L2/L3/Mi1/Tm3/L5/Mi9/Dm9/MeTu at background adapted R1-R6 histamine release (I_bg ~ 0.18)
+    # so L1/L2/L3 hyperpolarize on light increments AND depolarize strongly on light decrements (OFF -> T5)!
     g_tonic = bio["g_tonic"].copy()
-    is_l1_tonic = bio["is_l1_tonic"].astype(bool)
-    if np.any(is_l1_tonic):
-        r_l1_rest = np.zeros(n, dtype=np.float32)
-        sig_l1 = 1.0 / (1.0 + np.exp(-(bio["e_l"][is_l1_tonic] - bio["grade_v_half"][is_l1_tonic]) / np.maximum(bio["grade_k_slope"][is_l1_tonic], 1e-3)))
-        r_l1_rest[is_l1_tonic] = bio["grade_gain"][is_l1_tonic] * sig_l1
-        sp_rest_stack = np.tile(r_l1_rest, int(n_delay_bins))
+    is_graded_b = bio["is_graded"] > 0.5
+    if preset == "full_malecns" and np.any(is_graded_b):
+        # Resting dark equilibrium: balance tonic L1/Mi9/Dm9 release so dark V_d == E_L, AND add intrinsic
+        # lamina/Dm9 depolarizing cation leak (`L2, L3, Dm9, MeTu`) balanced against background photoreceptor Ort!
+        is_tonic_op = bio["is_tonic_optic"].astype(bool) & (fam_id != 0)
+        # Boost intrinsic E_L / tonic cation bias on L2, L3, Mi9, Dm9, MeTu so dark -> OFF depolarizes!
+        off_lam_dm = np.isin(tp, ["L1", "L2", "L3", "Mi9", "Dm9"]) | np.array([t.startswith("MeTu") for t in tp])
+        g_tonic[off_lam_dm] += 0.22 * bio["g_ld"][off_lam_dm]
+
+        r_bg = np.zeros(n, dtype=np.float32)
+        sig_op = 1.0 / (
+            1.0 + np.exp(-(bio["e_l"][is_tonic_op] - bio["grade_v_half"][is_tonic_op]) / np.maximum(bio["grade_k_slope"][is_tonic_op], 1e-3))
+        )
+        r_bg[is_tonic_op] = bio["grade_gain"][is_tonic_op] * sig_op
+        sp_rest_stack = np.tile(r_bg, int(n_delay_bins))
         tri_rest = W_tri @ sp_rest_stack
         q_glucl = math.exp(-1.0 / float(p["tau_glucl_ms"]))
         g_glucl_rest = tri_rest[2 * n :] / (1.0 - q_glucl)
         on_targets = np.isin(tp, ["Mi1", "Tm3", "L5"]) & (g_glucl_rest > 0.0)
         if np.any(on_targets):
             e_l_t = bio["e_l"][on_targets]
-            # Exact equilibrium at V_d = E_L: g_tonic * (E_ACh - E_L) == g_glucl_rest * (E_L - E_GluCl)
             bal = g_glucl_rest[on_targets] * (e_l_t - float(p["e_glucl_mv"])) / np.maximum(float(p["e_ach_mv"]) - e_l_t, 1.0)
             g_tonic[on_targets] += np.minimum(bal, 2.5 * bio["g_ld"][on_targets])
 
-    # 5. Mushroom Body Plasticity Sub-Tables (Exact CSR indices + DAN/KC/MBON connectome)
+    # 5. Mushroom Body Plasticity Sub-Tables (incl. W_kd KC->DAN axo-axonic matrix!)
     kc_loc_arr = atlas_arrays["idx_KC"]
     mbon_loc_arr = atlas_arrays["idx_MBON"]
     dan_loc_arr = atlas_arrays["idx_DAN"]
@@ -1245,9 +1569,7 @@ def _compile_single_preset(
     g_to_dan = np.full(n, -1, dtype=np.int32)
     g_to_dan[dan_loc_arr] = np.arange(n_dan, dtype=np.int32)
 
-    # Locate exact CSR value positions of all KC -> MBON cholinergic plastic edges
     km_csr_pos, km_kc_i, km_mbon_i, km_syn = [], [], [], []
-    # Also compute exact raw synapse count lookup for KC->MBON pairs
     km_raw_m = is_kc[pre_f] & is_mbon[post_f]
     km_syn_map: dict[tuple[int, int], float] = {}
     for pr, po, ww in zip(pre_f[km_raw_m], post_f[km_raw_m], wt_f[km_raw_m]):
@@ -1265,7 +1587,6 @@ def _compile_single_preset(
                 km_mbon_i.append(mb_i)
                 km_syn.append(km_syn_map.get((pre_orig, int(mb_g)), 5.0))
 
-    # Sparse KC <-> KC mAChR-B CSR
     W_machrb = sparse.csr_matrix(
         (kk_wt * float(p["machrb_gk_per_syn"]), (g_to_kc[kk_post_g], g_to_kc[kk_pre_g])),
         shape=(n_kc, n_kc),
@@ -1274,7 +1595,6 @@ def _compile_single_preset(
     W_machrb.sort_indices()
     W_machrb.sum_duplicates()
 
-    # Exact connectome W_{DAN -> MBON} (with >=1 syn fallback for MBONs with 0 >=5 syn DAN inputs!)
     dm5 = is_dan[pre_f] & is_mbon[post_f]
     W_dm = sparse.csr_matrix(
         (wt_f[dm5], (g_to_mbon[post_f[dm5]], g_to_dan[pre_f[dm5]])),
@@ -1293,13 +1613,11 @@ def _compile_single_preset(
                 dtype=np.float32,
             )
             W_dm = (W_dm + W_dm_fb).tocsr()
-    # Row-normalize W_dm so each MBON compartment integrates normalized DAN release
     row_sums = np.asarray(W_dm.sum(axis=1)).ravel()
     inv_rs = np.where(row_sums > 0.0, 1.0 / np.maximum(row_sums, 1e-6), 0.0).astype(np.float32)
     W_dm = (sparse.diags(inv_rs) @ W_dm).tocsr()
     W_dm.sort_indices()
 
-    # Exact connectome W_{DAN -> KC} (axo-axonic spillover, normalized per KC)
     dk5 = is_dan[pre_f] & is_kc[post_f]
     W_dk = sparse.csr_matrix(
         (wt_f[dk5], (g_to_kc[post_f[dk5]], g_to_dan[pre_f[dk5]])),
@@ -1311,7 +1629,18 @@ def _compile_single_preset(
     W_dk = (sparse.diags(inv_dk) @ W_dk).tocsr()
     W_dk.sort_indices()
 
-    # Exact connectome W_{DAN <-> DAN} (Dop2R lateral inhibition)
+    # Exact connectome W_{KC -> DAN} cholinergic axo-axonic presynaptic release gate (Cervantes-Sandoval 2017)
+    kd5 = is_kc[pre_f] & is_dan[post_f]
+    W_kd = sparse.csr_matrix(
+        (wt_f[kd5], (g_to_dan[post_f[kd5]], g_to_kc[pre_f[kd5]])),
+        shape=(n_dan, n_kc),
+        dtype=np.float32,
+    )
+    kd_rs = np.asarray(W_kd.sum(axis=1)).ravel()
+    inv_kd = np.where(kd_rs > 0.0, 1.0 / np.maximum(kd_rs, 1e-6), 0.0).astype(np.float32)
+    W_kd = (sparse.diags(inv_kd) @ W_kd).tocsr()
+    W_kd.sort_indices()
+
     dd5 = is_dan[pre_f] & is_dan[post_f] & (pre_f != post_f)
     W_dd = sparse.csr_matrix(
         (wt_f[dd5], (g_to_dan[post_f[dd5]], g_to_dan[pre_f[dd5]])),
@@ -1321,7 +1650,7 @@ def _compile_single_preset(
     W_dd.sort_indices()
     W_dd.sum_duplicates()
 
-    # 6. Pan-CNS Electrical Gap-Junction Laplacian (Ohmic d/s + Rectifying ShakB)
+    # 6. Pan-CNS Electrical Gap-Junction Laplacian (Dendritic G_gap_d vs Axonal/SIZ G_gap_s + Rectifying ShakB)
     gap_d_u, gap_d_v, gap_d_g = [], [], []
     gap_s_u, gap_s_v, gap_s_g = [], [], []
     rect_u, rect_v, rect_gmin, rect_gmax, rect_is_d = [], [], [], [], []
@@ -1343,41 +1672,41 @@ def _compile_single_preset(
         rect_gmax.append(np.full(len(u_a), gmx, dtype=np.float32))
         rect_is_d.append(np.full(len(u_a), is_d, dtype=np.int8))
 
-    # APL <-> DPM (Inx6/Inx7 ohmic)
+    # APL <-> DPM dendritic/lobar Inx6/Inx7 ohmic gap junctions (Wu et al. 2011 J Neurosci -> G_gap_d!)
     for sd in ("L", "R"):
         a_s = atlas_arrays[f"idx_APL_{sd}"]
         d_s = atlas_arrays[f"idx_DPM_{sd}"]
         if len(a_s) and len(d_s):
-            _add_ohmic(a_s[:1], d_s[:1], np.array([0.040], dtype=np.float32), "s")
+            _add_ohmic(a_s[:1], d_s[:1], np.array([0.28], dtype=np.float32), "d")
 
-    # KC <-> KC (Inx5/Inx6 ohmic)
-    if len(kk_pre_g) > 0:
-        u_kk = np.minimum(kk_pre_g, kk_post_g)
-        v_kk = np.maximum(kk_pre_g, kk_post_g)
-        k_kk = u_kk != v_kk
-        if np.any(k_kk):
-            pairs_kk = np.unique(np.stack([u_kk[k_kk], v_kk[k_kk]], axis=1), axis=0)
-            deg_kk = np.bincount(np.concatenate([pairs_kk[:, 0], pairs_kk[:, 1]]), minlength=n)
-            g_kk = 0.012 / np.sqrt(np.maximum(deg_kk[pairs_kk[:, 0]], deg_kk[pairs_kk[:, 1]]).astype(np.float32) + 1.0)
-            _add_ohmic(pairs_kk[:, 0], pairs_kk[:, 1], g_kk, "s")
-
-    # LPTC ohmic
+    # LPTC <-> LPTC dendritic ShakB coupling (Joesch et al. 2008 -> G_gap_d!)
     lptc_set = np.zeros(n, dtype=bool)
     lptc_set[atlas_arrays["idx_LPTC"]] = True
     m_lptc = lptc_set[pre_f] & lptc_set[post_f] & (pre_f < post_f)
     if np.any(m_lptc):
-        _add_ohmic(pre_f[m_lptc], post_f[m_lptc], np.full(int(m_lptc.sum()), 0.18, dtype=np.float32), "s")
+        _add_ohmic(pre_f[m_lptc], post_f[m_lptc], np.full(int(m_lptc.sum()), 0.22, dtype=np.float32), "d")
 
-    # Bilateral same-type DN <-> DN
+    # Dorsal Ocelli OCG01 <-> DNp20 (DNOVS1) / DNp22 (DNOVS2) / DNp28 / VS ShakB gap junctions (Haag 2007; Suver 2016)
+    for sd in ("L", "R"):
+        ocg_s = np.where(np.array([t.startswith("OCG01") for t in tp]) & (side == sd))[0]
+        tgt_s = np.where(
+            (np.isin(tp, ["DNp20", "DNp22", "DNp28"]) | np.array([t.startswith("VS") for t in tp]))
+            & (side == sd)
+        )[0]
+        if len(ocg_s) > 0 and len(tgt_s) > 0:
+            uu = np.repeat(ocg_s, len(tgt_s))
+            vv = np.tile(tgt_s, len(ocg_s))
+            _add_ohmic(uu, vv, np.full(len(uu), 0.25 / max(1, len(ocg_s)), dtype=np.float32), "d")
+
+    # Bilateral same-type DN <-> DN & synergistic same-leg same-pool MN <-> MN
     m_dndn = is_dn[pre_f] & is_dn[post_f] & (pre_f < post_f) & (tp[pre_f] == tp[post_f]) & (tp[pre_f] != "")
     if np.any(m_dndn):
-        _add_ohmic(pre_f[m_dndn], post_f[m_dndn], np.full(int(m_dndn.sum()), 0.05, dtype=np.float32), "s")
+        _add_ohmic(pre_f[m_dndn], post_f[m_dndn], np.full(int(m_dndn.sum()), 0.06, dtype=np.float32), "d")
 
-    # Synergistic same-leg same-pool MN <-> MN
     is_leg_mn = mn_leg_id >= 0
     m_mnmn = is_leg_mn[pre_f] & is_leg_mn[post_f] & (pre_f < post_f) & (mn_leg_id[pre_f] == mn_leg_id[post_f]) & (mn_pool_id[pre_f] == mn_pool_id[post_f])
     if np.any(m_mnmn):
-        _add_ohmic(pre_f[m_mnmn], post_f[m_mnmn], np.full(int(m_mnmn.sum()), 0.06, dtype=np.float32), "s")
+        _add_ohmic(pre_f[m_mnmn], post_f[m_mnmn], np.full(int(m_mnmn.sum()), 0.06, dtype=np.float32), "d")
 
     # Giant Fiber circuit (rectifying ShakB(N+16)/(L) + ohmic GFC)
     if len(gf_idxs) == 2:
@@ -1427,14 +1756,14 @@ def _compile_single_preset(
     rect_gmax_a = np.concatenate(rect_gmax) if rect_gmax else np.zeros(0, dtype=np.float32)
     rect_is_d_a = np.concatenate(rect_is_d) if rect_is_d else np.zeros(0, dtype=np.int8)
 
-    # 7. Wireless Monoaminergic GPCR Sources & Targets
+    # 7. Wireless Monoaminergic GPCR Sources & Targets (incl. FB_DAN & Tyramine!)
     def _gpcr_targets(src_mask: np.ndarray, max_targets: int = 4000) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         src_idx = np.where(src_mask)[0].astype(np.int32)
         if len(src_idx) == 0:
             return src_idx, np.zeros(0, dtype=np.int32), np.zeros(0, dtype=np.float32)
         src_set = np.zeros(n, dtype=bool)
         src_set[src_idx] = True
-        m_e = src_set[pre_a] & (wt_a >= 3)
+        m_e = src_set[pre_a] & (wt_a >= 2)
         if not np.any(m_e):
             return src_idx, np.zeros(0, dtype=np.int32), np.zeros(0, dtype=np.float32)
         tgt_syn = np.bincount(post_a[m_e], weights=wt_a[m_e], minlength=n)
@@ -1450,16 +1779,19 @@ def _compile_single_preset(
     m_csd = (tp == "CSD") | (fw == "CSD")
     m_exr3 = np.array([t.startswith("ExR3") or f.startswith("ExR3") for t, f in zip(tp, fw)])
     m_da_cx = np.array([t.startswith(("ExR2", "PPM1205", "SMP181")) or f.startswith(("ExR2", "PPM1205", "SMP181")) for t, f in zip(tp, fw)])
+    m_da_fb = np.isin(tp, ["FB4L", "FB4M", "FB1C", "FB2A", "PPM1201", "PPM1202", "PPM1203"])
     m_da_ppl2 = np.array([t.startswith("PPL2") for t in tp])
+    m_tyr = (is_mono & 8) != 0
 
     oa_vuma1_src, oa_vuma1_tgt, oa_vuma1_w = _gpcr_targets(m_oa_vuma1)
     oa_optic_src, oa_optic_tgt, oa_optic_w = _gpcr_targets(m_oa_optic)
     s5ht_al_src, s5ht_al_tgt, s5ht_al_w = _gpcr_targets(m_csd)
     s5ht_cx_src, s5ht_cx_tgt, s5ht_cx_w = _gpcr_targets(m_exr3)
     da_cx_src, da_cx_tgt, da_cx_w = _gpcr_targets(m_da_cx)
+    da_fb_src, da_fb_tgt, da_fb_w = _gpcr_targets(m_da_fb)
     da_ppl2_src, da_ppl2_tgt, da_ppl2_w = _gpcr_targets(m_da_ppl2)
+    tyr_src, tyr_tgt, tyr_w = _gpcr_targets(m_tyr)
 
-    # Pack fast .npz cache
     tables: dict[str, Any] = {
         "schema_version": np.array([CACHE_SCHEMA_VERSION], dtype=np.int32),
         "n_neurons": np.array([n], dtype=np.int32),
@@ -1482,28 +1814,38 @@ def _compile_single_preset(
         "nt_code": nt_code,
         "nt_sign": nt_sign,
         "is_monoamine": is_mono,
+        "is_glu_pre": is_glu_pre,
         "mn_leg_id": mn_leg_id,
         "mn_pool_id": mn_pool_id,
         "mn_tier_id": mn_tier_id,
         "mn_size_s": mn_size_s,
         "sn_leg_id": sn_leg_id,
         "sn_chan_id": sn_chan_id,
-        # 24-family FlyCellAtlas biophysics
+        # v2.0 3-compartment unipolar + active FlyCellAtlas/TAPIN-seq biophysics
         "family_id": bio["family_id"],
-        "c_d": bio["c_d"], "c_s": bio["c_s"],
-        "g_ld": bio["g_ld"], "g_ls": bio["g_ls"], "g_c": bio["g_c"],
+        "c_d": bio["c_d"], "c_s": bio["c_s"], "c_soma": bio["c_soma"],
+        "g_ld": bio["g_ld"], "g_ls": bio["g_ls"], "g_lsoma": bio["g_lsoma"],
+        "g_c": bio["g_c"], "g_cbf": bio["g_cbf"],
         "e_l": bio["e_l"], "v_th": bio["v_th"], "v_rst": bio["v_rst"], "t_ref": bio["t_ref"],
-        "gbar_a": bio["gbar_a"], "dg_bk": bio["dg_bk"], "dg_dsk": bio["dg_dsk"], "dg_kcnq": bio["dg_kcnq"],
+        "gbar_a": bio["gbar_a"], "gbar_shab": bio["gbar_shab"],
+        "gbar_nap": bio["gbar_nap"], "gbar_cat": bio["gbar_cat"],
+        "gbar_cal": bio["gbar_cal"], "gbar_ih": bio["gbar_ih"],
+        "ipump_max": bio["ipump_max"],
+        "dg_bk": bio["dg_bk"], "dg_dsk": bio["dg_dsk"], "dg_kcnq": bio["dg_kcnq"],
+        "alpha_gabab": bio["alpha_gabab"], "alpha_mglura": bio["alpha_mglura"],
+        "alpha_machra": bio["alpha_machra"], "f_eglu": bio["f_eglu"], "alpha_nmda": bio["alpha_nmda"],
+        "tau_gaba_vec": bio["tau_gaba_vec"],
+        "is_primary_sensory": bio["is_primary_sensory"],
         "is_spiking": bio["is_spiking"], "is_graded": bio["is_graded"],
         "grade_v_half": bio["grade_v_half"], "grade_k_slope": bio["grade_k_slope"],
         "grade_gain": bio["grade_gain"], "grade_r_rest": bio["grade_r_rest"],
         "g_tonic": g_tonic,
         "u_stp_0": u_stp_0, "tau_rec_stp": tau_rec_stp, "tau_fac_stp": tau_fac_stp,
-        # Unified (3N, D*N) 3-NT x D-delay CSR
+        # Unified (3N, D*N) CSR
         "w_tri_indptr": W_tri.indptr.astype(np.int32),
         "w_tri_indices": W_tri.indices.astype(np.int32),
         "w_tri_data": W_tri.data.astype(np.float32),
-        # Mushroom Body 5-zone plasticity connectivity
+        # Mushroom Body 5-zone plasticity connectivity (incl. W_kd KC->DAN!)
         "km_csr_pos": np.array(km_csr_pos, dtype=np.int32),
         "km_kc_i": np.array(km_kc_i, dtype=np.int32),
         "km_mbon_i": np.array(km_mbon_i, dtype=np.int32),
@@ -1517,6 +1859,9 @@ def _compile_single_preset(
         "w_dk_indptr": W_dk.indptr.astype(np.int32),
         "w_dk_indices": W_dk.indices.astype(np.int32),
         "w_dk_data": W_dk.data.astype(np.float32),
+        "w_kd_indptr": W_kd.indptr.astype(np.int32),
+        "w_kd_indices": W_kd.indices.astype(np.int32),
+        "w_kd_data": W_kd.data.astype(np.float32),
         "w_dd_indptr": W_dd.indptr.astype(np.int32),
         "w_dd_indices": W_dd.indices.astype(np.int32),
         "w_dd_data": W_dd.data.astype(np.float32),
@@ -1537,7 +1882,9 @@ def _compile_single_preset(
         "s5ht_al_src": s5ht_al_src, "s5ht_al_tgt": s5ht_al_tgt, "s5ht_al_w": s5ht_al_w,
         "s5ht_cx_src": s5ht_cx_src, "s5ht_cx_tgt": s5ht_cx_tgt, "s5ht_cx_w": s5ht_cx_w,
         "da_cx_src": da_cx_src, "da_cx_tgt": da_cx_tgt, "da_cx_w": da_cx_w,
+        "da_fb_src": da_fb_src, "da_fb_tgt": da_fb_tgt, "da_fb_w": da_fb_w,
         "da_ppl2_src": da_ppl2_src, "da_ppl2_tgt": da_ppl2_tgt, "da_ppl2_w": da_ppl2_w,
+        "tyr_src": tyr_src, "tyr_tgt": tyr_tgt, "tyr_w": tyr_w,
     }
     tables.update(atlas_arrays)
 
@@ -1553,6 +1900,7 @@ def _compile_single_preset(
         "w_machrb_nnz": int(W_machrb.nnz),
         "w_dan_mbon_nnz": int(W_dm.nnz),
         "w_dan_kc_nnz": int(W_dk.nnz),
+        "w_kc_dan_nnz": int(W_kd.nnz),
         "w_dan_dan_nnz": int(W_dd.nnz),
         "n_graded_neurons": int(np.sum(bio["is_graded"] > 0.5)),
         "n_spiking_neurons": int(np.sum(bio["is_spiking"] > 0.5)),
@@ -1579,7 +1927,7 @@ def load_preset_tables(
     *,
     data_dir: Path | str | None = None,
     min_syn: int = 5,
-    n_delay_bins: int = 5,
+    n_delay_bins: int = 8,
     force_rebuild: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Load (or compile & cache) fast `.npz` tables and atlas JSON for `preset`."""
@@ -1617,7 +1965,7 @@ def build_all_presets(
     *,
     presets: tuple[PresetName, ...] = VALID_PRESETS,
     min_syn: int = 5,
-    n_delay_bins: int = 5,
+    n_delay_bins: int = 8,
     force_rebuild: bool = False,
     quiet: bool = False,
 ) -> dict[str, dict[str, Any]]:
@@ -1661,7 +2009,7 @@ def build_all_presets(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="flynet-setup",
-        description="Download Janelia MaleCNS v1.0 connectome tables and compile FlyNet presets.",
+        description="Download Janelia MaleCNS v1.0 connectome tables and compile FlyNet v2.0 presets.",
     )
     parser.add_argument("--data-dir", type=str, default=None, help="Target data directory (default: data/malecns_v1 or $FLYNET_DATA_DIR)")
     parser.add_argument("--download", action="store_true", help="Download official MaleCNS v1.0 feathers from Janelia public GCS")

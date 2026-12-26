@@ -492,13 +492,16 @@ def reduce_swc_to_rall_branches(
         L = np.sqrt(np.sum(diff * diff, axis=1))
         r_bar = 0.5 * (rad_um[valid] + rad_um[p_v])
         seg_len[valid] = L
-        seg_area[valid] = 2.0 * math.pi * r_bar * L
+        # Exclude passive unipolar soma-bulb spheres (r > 1.85 um; modeled explicitly by c_soma/g_cbf!)
+        soma_bulb = r_bar > 1.85
+        seg_area[valid] = np.where(soma_bulb, 0.05, 1.0) * (2.0 * math.pi * r_bar * L)
         # R_ax = R_i * L / (pi * r^2) [GOhm]
         seg_rax[valid] = (R_I_GOHM_UM * L) / (math.pi * r_bar * r_bar)
 
-    # Root node area proxy (sphere) so root-only degenerate pieces still have positive weight
+    # Tiny epsilon weight on root nodes (passive soma sphere is modeled by c_soma, not dendritic branches)
     for rt in roots:
-        seg_area[rt] = max(seg_area[rt], 4.0 * math.pi * rad_um[rt] * rad_um[rt])
+        r_rt = min(float(rad_um[rt]), 0.75)
+        seg_area[rt] = max(seg_area[rt], 4.0 * math.pi * r_rt * r_rt)
 
     # Topological post-order traversal across all connected components
     order_top: list[int] = []

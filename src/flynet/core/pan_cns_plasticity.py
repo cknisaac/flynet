@@ -462,6 +462,15 @@ class PanCNSPlasticity:
         eng = self._engine if engine is None else engine
         if eng is None:
             return
+        sync_fn = getattr(eng, "update_w_tri_values", None)
+        if callable(sync_fn):
+            if self.n_cx_edges > 0:
+                sync_fn(self.cx_csr_pos, self.cx_orig_w * self.cx_mult)
+            if self.n_al_edges > 0:
+                sync_fn(self.al_csr_pos, self.al_orig_w * self.al_mult)
+            if self.n_vnc_edges > 0:
+                sync_fn(self.vnc_csr_pos, self.vnc_orig_w * self.vnc_mult)
+            return
         vals = eng.w_tri_gpu.values()
         if self.n_cx_edges > 0:
             vals.index_copy_(0, self.cx_csr_pos, self.cx_orig_w * self.cx_mult)
