@@ -63,6 +63,8 @@ def _fused_unipolar_3comp_step(
     h_cat: torch.Tensor,
     m_cal: torch.Tensor,
     r_ih: torch.Tensor,
+    m_shk: torch.Tensor,
+    h_shk: torch.Tensor,
     ca_i: torch.Tensor,
     na_i: torch.Tensor,
     cl_i: torch.Tensor,
@@ -88,6 +90,7 @@ def _fused_unipolar_3comp_step(
     g_glucl_tot: torch.Tensor,
     g_tree_eff: torch.Tensor,
     i_tree_rev: torch.Tensor,
+    tree_i_nmda_pA: torch.Tensor,
     g_ld_eff: torch.Tensor,
     g_ld_el_eff: torch.Tensor,
     g_ld_full: torch.Tensor,
@@ -122,6 +125,8 @@ def _fused_unipolar_3comp_step(
     gbar_cat: torch.Tensor,
     gbar_cal: torch.Tensor,
     gbar_ih: torch.Tensor,
+    gbar_shaker: torch.Tensor,
+    gbar_kna: torch.Tensor,
     ipump_max: torch.Tensor,
     k_ext_mM: torch.Tensor,
     u_stp_0: torch.Tensor,
@@ -167,6 +172,18 @@ def _fused_unipolar_3comp_step(
     ih_v_half: float,
     ih_inv_k: float,
     q_ih: float,
+    shk_v_half_m: float,
+    shk_inv_k_m: float,
+    shk_v_half_h: float,
+    shk_inv_k_h: float,
+    shk_h_floor: float,
+    q_shk_m: float,
+    q_shk_h: float,
+    kna_k3: float,
+    kna_nap_micro: float,
+    na_influx_gain: float,
+    nmda_ca_frac: float,
+    tree_trunk_frac: float,
     na_rest: float,
     na_k3: float,
     na_phi_rest: float,
@@ -196,11 +213,13 @@ def _fused_unipolar_3comp_step(
     g_kcnq_d = g_kcnq * q_kcnq
 
     # Somatodendritic Shal (Kv4) transient I_A (Diao et al. 2010; Pulver & Griffith 2010)
+    # When MultiBranchDendriticTree is active, 85% of Shal & Dmca1D live on the 4 branches and 15% on the trunk!
+    trunk_scale = tree_trunk_frac if tree_active else 1.0
     m_inf = torch.sigmoid((v_d - shal_v_half_m) * shal_inv_k_m)
     h_inf = torch.sigmoid(-(v_d - shal_v_half_h) * shal_inv_k_h)
     m_a_n = (m_a - m_inf) * q_ma + m_inf
     h_a_n = (h_a - h_inf) * q_ha + h_inf
-    g_a = gbar_a * (m_a_n * m_a_n * m_a_n) * h_a_n
+    g_a = (trunk_scale * gbar_a) * (m_a_n * m_a_n * m_a_n) * h_a_n
 
     # Graded / high-bandwidth Shab (Kv2) delayed rectifier (Vahasoyrinki et al. 2006)
     ms_inf = torch.sigmoid((v_d - shab_v_half) * shab_inv_k)
@@ -212,6 +231,13 @@ def _fused_unipolar_3comp_step(
     m_nap_n = (m_nap - mn_inf) * q_nap + mn_inf
     g_nap = gbar_nap * m_nap_n
 
+    # Distal SIZ / Axonal Shaker (Kv1) fast N-type ball-and-chain transient A-current (Ryglewski & Duch 2009; Gasque 2005)
+    mshk_inf = torch.sigmoid((v_s - shk_v_half_m) * shk_inv_k_m)
+    hshk_inf = shk_h_floor + (1.0 - shk_h_floor) * torch.sigmoid(-(v_s - shk_v_half_h) * shk_inv_k_h)
+    m_shk_n = (m_shk - mshk_inf) * q_shk_m + mshk_inf
+    h_shk_n = (h_shk - hshk_inf) * q_shk_h + hshk_inf
+    g_shaker = gbar_shaker * (m_shk_n * m_shk_n * m_shk_n) * h_shk_n
+
     # Low-threshold Ca-alpha1T (Cav3) rebound / PFNa vector-inversion current (Ishida et al. 2025 Cell)
     mct_inf = torch.sigmoid((v_d - cat_v_half_m) * cat_inv_k_m)
     hct_inf = torch.sigmoid(-(v_d - cat_v_half_h) * cat_inv_k_h)
@@ -222,17 +248,22 @@ def _fused_unipolar_3comp_step(
     # High-voltage Dmca1D / Cacophony L/N-type Ca2+ plateau current (Kadas et al. 2017)
     mcl_inf = torch.sigmoid((v_d - cal_v_half) * cal_inv_k)
     m_cal_n = (m_cal - mcl_inf) * q_cal + mcl_inf
-    g_cal = gbar_cal * (m_cal_n * m_cal_n)
+    g_cal = (trunk_scale * gbar_cal) * (m_cal_n * m_cal_n)
 
     # Hyperpolarization-activated DmIh (HCN) sag current (Gonzalo-Gomez et al. 2012)
     rh_inf = torch.sigmoid(-(v_d - ih_v_half) * ih_inv_k)
     r_ih_n = (r_ih - rh_inf) * q_ih + rh_inf
     g_ih = gbar_ih * r_ih_n
 
-    # Intracellular [Ca2+]_i-gated dSK + Electrogenic Atpalpha Na+/K+-ATPase sAHP (Pulver & Griffith 2010)
+    # Intracellular [Ca2+]_i-gated dSK + dSlo2/Slack Na+-activated K+ (I_KNa) + Atpalpha Na+/K+-ATPase sAHP
     ca_ex = torch.clamp(ca_i - ca_rest, min=0.0)
     ca_ex2 = ca_ex * ca_ex
     g_dsk_ca = 0.35 * dg_dsk * (ca_ex2 / (0.30 + ca_ex2))
+
+    i_nap_pre = g_nap * torch.clamp(e_na - v_s, min=0.0)
+    na_eff = torch.clamp((na_i - na_rest) + kna_nap_micro * i_nap_pre, min=0.0)
+    na_eff3 = na_eff * na_eff * na_eff
+    g_kna = gbar_kna * (na_eff3 / (kna_k3 + na_eff3))
 
     na3 = na_i * na_i * na_i
     phi_na = na3 / (na3 + na_k3)
@@ -252,7 +283,8 @@ def _fused_unipolar_3comp_step(
     # 4. Coupled 2x2 Semi-Implicit Backward-Euler Solve for Primary Dendrite (_v_d) & Compact SIZ (_v_s)
     ge_d = g_ach_d + ge_bg + g_tonic + ge_mod
     gi_d = g_gaba_d + gi_bg
-    gk_d = g_a + g_shab + gk_dend_mod
+    gk_d_mod_eff = (trunk_scale * gk_dend_mod) if tree_active else gk_dend_mod
+    gk_d = g_a + g_shab + 0.30 * g_kna + gk_d_mod_eff
     g_ca_tot = g_cat + g_cal
 
     g_d_sum = g_ld_eff + ge_d + gi_d + g_glucl_d + gk_d + g_ca_tot + g_ih + ggap_d_tot + g_soma_eff + g_c
@@ -271,7 +303,7 @@ def _fused_unipolar_3comp_step(
         g_d_sum = g_d_sum + g_tree_eff
         i_d_rev = i_d_rev + i_tree_rev
 
-    gk_s = g_bk_d + g_dsk_d + g_dsk_ca + g_kcnq_d + gk_siz_mod
+    gk_s = g_shaker + 0.70 * g_kna + g_bk_d + g_dsk_d + g_dsk_ca + g_kcnq_d + gk_siz_mod
     g_s_sum = g_ls + gk_s + g_nap + ggap_s_tot + g_c
     i_s_rev = g_ls_el + gk_s * e_k + g_nap * e_na + igap_s - 0.60 * i_pump_out
 
@@ -309,10 +341,13 @@ def _fused_unipolar_3comp_step(
     g_dsk_n = g_dsk_d + sp_f * dg_dsk
     g_kcnq_n = g_kcnq_d + sp_f * dg_kcnq
 
-    i_ca_pA = g_ca_tot * torch.clamp(e_ca - v_d_n, min=0.0)
+    i_nmda_eff = tree_i_nmda_pA if tree_active else torch.zeros_like(v_d_n)
+    i_ca_pA = g_ca_tot * torch.clamp(e_ca - v_d_n, min=0.0) + nmda_ca_frac * i_nmda_eff
     ca_i_n = torch.clamp((ca_i - ca_rest) * q_ca_i + ca_rest + 0.025 * i_ca_pA + 0.35 * sp_f, 0.02, 25.0)
+    i_nap_pA = g_nap * torch.clamp(e_na - v_s_pre, min=0.0)
+    i_cat_na_pA = 0.55 * (g_ach_tot * torch.clamp(-v_d_n, min=0.0) + i_nmda_eff)
     na_i_n = torch.clamp(
-        (na_i - na_rest) * q_na_pump + na_rest + na_spike_load * sp_f + 0.0012 * (g_ach_tot + g_nap),
+        (na_i - na_rest) * q_na_pump + na_rest + na_spike_load * sp_f + na_influx_gain * (i_nap_pA + i_cat_na_pA),
         8.0,
         45.0,
     )
@@ -332,13 +367,14 @@ def _fused_unipolar_3comp_step(
     if enable_stp:
         x_d = (x_stp - 1.0) * q_rec_stp + 1.0
         u_d = (u_stp - u_stp_0) * q_fac_stp + u_stp_0
+        # Evaluate release using pre-jump u_d so isolated 1st spike from rest (u_d == u_stp_0, x_d == 1) emits 1.000x!
+        sp_eff = sp_f * (u_d * x_d * inv_u_stp_0)
         u_plus = torch.where(has_fac_stp, u_d + u_stp_0 * (1.0 - u_d), u_stp_0)
-        sp_eff = sp_f * (u_plus * x_d * inv_u_stp_0)
         # Continuous ribbon-synapse RRP depletion on graded neurons (Nikolaev et al. 2009)
         r_grade = r_grade_raw * (0.35 + 0.65 * x_d)
         x_graded = torch.clamp(x_d * (1.0 - graded_rrp_beta * r_grade_raw), min=0.25, max=1.0)
         u_stp_n = torch.where(sp, u_plus, u_d)
-        x_stp_n = torch.where(sp, x_d * (1.0 - u_plus), torch.where(is_graded_bool, x_graded, x_d))
+        x_stp_n = torch.where(sp, x_d * (1.0 - u_d), torch.where(is_graded_bool, x_graded, x_d))
         u_stp.copy_(u_stp_n)
         x_stp.copy_(x_stp_n)
     else:
@@ -362,6 +398,8 @@ def _fused_unipolar_3comp_step(
     h_cat.copy_(h_cat_n)
     m_cal.copy_(m_cal_n)
     r_ih.copy_(r_ih_n)
+    m_shk.copy_(m_shk_n)
+    h_shk.copy_(h_shk_n)
     ca_i.copy_(ca_i_n)
     na_i.copy_(na_i_n)
     cl_i.copy_(cl_i_n)
@@ -475,6 +513,10 @@ _CANONICAL_GROUP_MAP: dict[str, str] = {
     "dnp01_gf": "DNp01_GF",
     "ttmn": "TTMn",
     "psi": "PSI",
+    "dlmn": "DLMn",
+    "dna03": "DNa03",
+    "pfl2": "PFL2",
+    "pip10": "pIP10",
     "in19a_09a": "IN19A_09A",
 }
 
@@ -497,6 +539,7 @@ class MaleCNSEngine:
         enable_neuromodulators: bool | None = None,
         enable_ou_noise: bool | None = None,
         ou_noise_scale: float | None = None,
+        enable_siz_homeostasis: bool = True,
         seed: int | None = None,
         force_rebuild: bool = False,
     ) -> None:
@@ -517,6 +560,7 @@ class MaleCNSEngine:
         self.enable_neuromodulators = bool(cfg.enable_neuromodulators if enable_neuromodulators is None else enable_neuromodulators)
         self.enable_ou_noise = bool(cfg.ambient_world_noise if enable_ou_noise is None else enable_ou_noise)
         self.ou_noise_scale = float(cfg.ou_noise_scale if ou_noise_scale is None else ou_noise_scale)
+        self.enable_siz_homeostasis = bool(enable_siz_homeostasis)
         self.seed = int(cfg.seed if seed is None else seed)
         self.gen = torch.Generator(device=self.device)
 
@@ -650,7 +694,19 @@ class MaleCNSEngine:
         self.gbar_cat = _col("gbar_cat", 0.0)
         self.gbar_cal = _col("gbar_cal", 0.05)
         self.gbar_ih = _col("gbar_ih", 0.05)
+        pfna_idx = self.resolve_indices("PFNa")
+        if len(pfna_idx) > 0:
+            pf_t = torch.from_numpy(pfna_idx).to(device=dev, dtype=torch.long)
+            self.gbar_cat.index_copy_(0, pf_t, torch.clamp(1.50 * self.g_ld.index_select(0, pf_t), 0.65, 1.15))
+            self.gbar_ih.index_copy_(0, pf_t, torch.clamp(0.42 * self.g_ld.index_select(0, pf_t), 0.18, 0.35))
+        self.gbar_shaker = _col("gbar_shaker", 0.35)
+        self.gbar_kna = _col("gbar_kna", 0.25)
+        self.homeo_target_hz = _col("homeo_target_hz", 5.0)
         self.ipump_max = _col("ipump_max", 2.5)
+        self._v_th_base = self.v_th.clone()
+        self._gbar_nap_base = self.gbar_nap.clone()
+        self._gbar_shaker_base = self.gbar_shaker.clone()
+        self._g_c_base = self.g_c.clone()
         self.dg_bk = _col("dg_bk", 0.05)
         self.dg_dsk = _col("dg_dsk", 0.05)
         self.dg_kcnq = _col("dg_kcnq", 0.15)
@@ -662,6 +718,15 @@ class MaleCNSEngine:
         self.alpha_nmda = _col("alpha_nmda", 0.18)
         self.tau_gaba_vec = _col("tau_gaba_vec", float(self.params["tau_gaba_ms"])).clamp_min(0.5)
         self.is_primary_sensory_f = _col("is_primary_sensory", 0.0)
+        # Subtype-specific axo-axonic bouton shunting (Dallmann et al. Nature 2025):
+        # Movement-encoding FeCO Hook (sn_chan_id 2, 3) undergoes strong IN19A/09A reafference cancellation,
+        # whereas position-encoding FeCO Claw (sn_chan_id 0, 1) is selectively spared!
+        axo_base_np = np.full(n, float(self.params["axo_shunt_gamma"]), dtype=np.float32) * t["is_primary_sensory"].astype(np.float32)
+        if "sn_chan_id" in t:
+            snc = t["sn_chan_id"]
+            axo_base_np[np.isin(snc, [2, 3])] = 2.40
+            axo_base_np[np.isin(snc, [0, 1])] = 0.05
+        self.axo_shunt_vec = torch.from_numpy(axo_base_np).to(device=dev, dtype=torch.float32).unsqueeze(1)
 
         self.is_spiking_bool = torch.from_numpy(t["is_spiking"] > 0.5).to(device=dev).unsqueeze(1)
         self.is_graded_bool = torch.from_numpy(t["is_graded"] > 0.5).to(device=dev).unsqueeze(1)
@@ -709,6 +774,16 @@ class MaleCNSEngine:
         self.ca_i_rest = float(self.params["ca_i_rest_uM"])
         self.ih_v_half = float(self.params["ih_v_half_mv"])
         self.ih_inv_k = 1.0 / float(self.params["ih_k_mv"])
+        self.shk_v_half_m = float(self.params.get("shaker_v_half_m_mv", -26.0))
+        self.shk_inv_k_m = 1.0 / float(self.params.get("shaker_k_m_mv", 6.5))
+        self.shk_v_half_h = float(self.params.get("shaker_v_half_h_mv", -47.0))
+        self.shk_inv_k_h = 1.0 / float(self.params.get("shaker_k_h_mv", 5.5))
+        self.shk_h_floor = float(self.params.get("shaker_h_floor", 0.08))
+        kna_ec50 = float(self.params.get("kna_ec50_delta_mM", 15.0))
+        self.kna_k3 = kna_ec50 * kna_ec50 * kna_ec50
+        self.kna_nap_micro = float(self.params.get("kna_nap_micro_mM_per_pA", 0.14))
+        self.na_influx_gain = float(self.params.get("na_influx_mM_per_pA_ms", 1.8e-5))
+        self.nmda_ca_frac = 0.11
 
         self.na_i_rest = float(self.params["na_i_rest_mM"])
         na_kh = float(self.params["na_i_k_half_mM"])
@@ -800,6 +875,8 @@ class MaleCNSEngine:
         self.q_cal = math.exp(-dt_eff / float(p["tau_cal_ms"]))
         self.q_ca_i = math.exp(-dt_eff / float(p["tau_ca_i_ms"]))
         self.q_ih = math.exp(-dt_eff / float(p["tau_ih_ms"]))
+        self.q_shk_m = math.exp(-dt_eff / float(p.get("tau_shk_m_ms", 0.45)))
+        self.q_shk_h = math.exp(-dt_eff / float(p.get("tau_shk_h_ms", 4.5)))
         self.q_bk = math.exp(-dt_eff / float(p["tau_bk_ms"]))
         self.q_dsk = math.exp(-dt_eff / float(p["tau_dsk_ms"]))
         self.q_kcnq = math.exp(-dt_eff / float(p["tau_kcnq_ms"]))
@@ -863,6 +940,8 @@ class MaleCNSEngine:
         self.h_cat = torch.empty((n, 1), dtype=torch.float32, device=dev)
         self.m_cal = torch.empty((n, 1), dtype=torch.float32, device=dev)
         self.r_ih = torch.empty((n, 1), dtype=torch.float32, device=dev)
+        self.m_shk = torch.empty((n, 1), dtype=torch.float32, device=dev)
+        self.h_shk = torch.empty((n, 1), dtype=torch.float32, device=dev)
 
         self.ca_i = torch.full((n, 1), self.ca_i_rest, dtype=torch.float32, device=dev)
         self.na_i = torch.full((n, 1), self.na_i_rest, dtype=torch.float32, device=dev)
@@ -906,6 +985,7 @@ class MaleCNSEngine:
         self._tree_active_this_step = False
         self._tree_g_eff = torch.zeros((n, 1), dtype=torch.float32, device=dev)
         self._tree_i_rev = torch.zeros((n, 1), dtype=torch.float32, device=dev)
+        self._tree_i_nmda_pA = torch.zeros((n, 1), dtype=torch.float32, device=dev)
         self._tree_d_ach = torch.zeros((n, 1), dtype=torch.float32, device=dev)
         self._tree_d_gaba = torch.zeros((n, 1), dtype=torch.float32, device=dev)
         self._tree_d_glucl = torch.zeros((n, 1), dtype=torch.float32, device=dev)
@@ -928,6 +1008,13 @@ class MaleCNSEngine:
         self._has_gk_ext = False
         self._gk_dend_mod = torch.zeros((n, 1), dtype=torch.float32, device=dev)
         self._axo_presyn_gate = torch.ones((n, 1), dtype=torch.float32, device=dev)
+        self._feco_hook_efference_shunt = torch.zeros((n, 1), dtype=torch.float32, device=dev)
+        # Pumilio -> Para & Cdk5 distal SIZ g_c intrinsic homeostatic plasticity state
+        self.r_homeo_hz = self.homeo_target_hz.clone()
+        self.s_para = torch.ones((n, 1), dtype=torch.float32, device=dev)
+        self.s_siz = torch.ones((n, 1), dtype=torch.float32, device=dev)
+        self._homeo_sp_acc = torch.zeros((n, 1), dtype=torch.float32, device=dev)
+        self._homeo_step_mod: int = 0
         self._igap_d = torch.zeros((n, 1), dtype=torch.float32, device=dev)
         self._igap_s = torch.zeros((n, 1), dtype=torch.float32, device=dev)
         self._ggap_d_tot = torch.zeros((n, 1), dtype=torch.float32, device=dev)
@@ -1220,6 +1307,10 @@ class MaleCNSEngine:
         self.h_cat.copy_(torch.sigmoid(-(self.e_l - self.cat_v_half_h) * self.cat_inv_k_h))
         self.m_cal.copy_(torch.sigmoid((self.e_l - self.cal_v_half) * self.cal_inv_k))
         self.r_ih.copy_(torch.sigmoid(-(self.e_l - self.ih_v_half) * self.ih_inv_k))
+        self.m_shk.copy_(torch.sigmoid((self.e_l - self.shk_v_half_m) * self.shk_inv_k_m))
+        self.h_shk.copy_(
+            self.shk_h_floor + (1.0 - self.shk_h_floor) * torch.sigmoid(-(self.e_l - self.shk_v_half_h) * self.shk_inv_k_h)
+        )
 
         self.ca_i.fill_(self.ca_i_rest)
         self.na_i.fill_(self.na_i_rest)
@@ -1259,9 +1350,20 @@ class MaleCNSEngine:
         self._tree_active_this_step = False
         self._tree_g_eff.zero_()
         self._tree_i_rev.zero_()
+        self._tree_i_nmda_pA.zero_()
         self._tree_d_ach.zero_()
         self._tree_d_gaba.zero_()
         self._tree_d_glucl.zero_()
+        self._feco_hook_efference_shunt.zero_()
+        self.r_homeo_hz.copy_(self.homeo_target_hz)
+        self.s_para.fill_(1.0)
+        self.s_siz.fill_(1.0)
+        self._homeo_sp_acc.zero_()
+        self._homeo_step_mod = 0
+        self.v_th.copy_(self._v_th_base)
+        self.gbar_nap.copy_(self._gbar_nap_base)
+        self.gbar_shaker.copy_(self._gbar_shaker_base)
+        self.g_c.copy_(self._g_c_base)
 
         # Pre-seed resting tonic graded release (L1/L2/L3/Mi9/Dm9 in full_malecns)
         r_init = torch.where(
@@ -1368,14 +1470,47 @@ class MaleCNSEngine:
             self._gk_dend_mod.index_add_(0, self.kc_i, 0.55 * self.gk_machrb)
             self._gk_extra.index_add_(0, self.kc_i, 0.45 * self.gk_machrb)
 
-        # 4. Presynaptic axo-axonic bouton shunting & GABA_B Cav2 release gating (Dallmann et al. 2024; Olsen & Wilson 2008)
-        axo_ion_shunt = self.axo_shunt_gamma * self.is_primary_sensory_f * ((self.g_gaba + self.g_glucl) * norm_g)
+        # 4. Presynaptic axo-axonic bouton shunting & GABA_B Cav2 release gating (Dallmann et al. Nature 2025; Olsen & Wilson 2008)
+        axo_ion_shunt = self.axo_shunt_vec * ((self.g_gaba + self.g_glucl) * norm_g) + self._feco_hook_efference_shunt
         axo_gb_shunt = self.axo_gabab_beta * self.alpha_gabab * hill_gabab
         denom_axo = 1.0 + axo_ion_shunt + axo_gb_shunt
         if self.enable_machrb and self.n_kc > 0:
             kc_gld = self.g_ld.index_select(0, self.kc_i).clamp_min(0.05)
             denom_axo.index_add_(0, self.kc_i, 1.40 * (self.gk_machrb / kc_gld))
         self._axo_presyn_gate.copy_(torch.reciprocal(denom_axo))
+        self._feco_hook_efference_shunt.zero_()
+
+    @torch.no_grad()
+    def _apply_siz_homeostasis_scales(self) -> None:
+        self.v_th.copy_(self._v_th_base - 4.2 * torch.log(torch.clamp(self.s_para, 0.50, 2.00)))
+        self.gbar_nap.copy_(self._gbar_nap_base * self.s_para)
+        self.gbar_shaker.copy_(self._gbar_shaker_base * torch.pow(torch.clamp(self.s_para, 0.50, 2.00), -0.35))
+        self.g_c.copy_(self._g_c_base * self.s_siz)
+
+    @torch.no_grad()
+    def step_siz_homeostasis(self, dt_h_s: float = 0.050, inst_rate_hz: torch.Tensor | None = None) -> None:
+        """Update Pumilio -> Para (`s_para`) & Cdk5 distal SIZ (`s_siz` -> `g_c`) intrinsic firing-rate homeostasis."""
+        if not self.enable_siz_homeostasis or dt_h_s <= 0.0:
+            return
+        tau_h = max(0.05, float(self.params.get("tau_siz_homeo_s", 20.0)))
+        q_h = math.exp(-dt_h_s / tau_h)
+        r_cur = (self._homeo_sp_acc / max(1e-6, dt_h_s)) if inst_rate_hz is None else inst_rate_hz
+        self.r_homeo_hz.mul_(q_h).add_(r_cur, alpha=1.0 - q_h)
+        if inst_rate_hz is None:
+            self._homeo_sp_acc.zero_()
+
+        active_m = self.is_spiking_bool & (self.homeo_target_hz > 0.05)
+        err = torch.clamp(
+            (self.homeo_target_hz - self.r_homeo_hz) / torch.clamp(self.homeo_target_hz, min=1.5),
+            -1.0,
+            1.0,
+        )
+        err = torch.where(active_m & (err.abs() > 0.12), err, torch.zeros_like(err))
+        k_pum = float(self.params.get("k_pumilio_s", 0.025))
+        k_cdk5 = float(self.params.get("k_cdk5_s", 0.015))
+        self.s_para.add_(err, alpha=k_pum * dt_h_s).clamp_(0.65, 1.45)
+        self.s_siz.add_(err, alpha=k_cdk5 * dt_h_s).clamp_(0.78, 1.28)
+        self._apply_siz_homeostasis_scales()
 
     def _update_wireless_gpcr_pools(self) -> None:
         if not self.enable_neuromodulators:
@@ -1472,8 +1607,15 @@ class MaleCNSEngine:
                 self._ggap_d_tot.squeeze(1).index_add_(0, self.rect_d_u, g_r)
 
             if self.rect_s_u.numel() > 0:
-                # Operate on compact distal SIZ (`v_siz_mV`, NOT passive `v_soma_mV`!)
-                vs_u = self.v_siz_mV.index_select(0, self.rect_s_u)
+                # Operate on compact distal SIZ (`v_siz_mV`) and project 1-ms charge-matched axonal AP (+18 mV)
+                # on the step immediately following a presynaptic SIZ spike (fixes post-reset -66 mV GF->PSI/TTMn!)
+                v_ap_eff = float(self.params.get("ap_rect_eff_mv", 18.0))
+                vs_src_all = torch.where(
+                    self.last_spikes > 0.5,
+                    torch.full_like(self.v_siz_mV, v_ap_eff),
+                    self.v_siz_mV,
+                )
+                vs_u = vs_src_all.index_select(0, self.rect_s_u)
                 vs_v = self.v_siz_mV.index_select(0, self.rect_s_v)
                 g_r = self.rect_s_gmin + self.rect_s_gspan * torch.sigmoid((vs_u - vs_v - self.rect_v_half) * self.rect_inv_k)
                 self._igap_s.squeeze(1).index_add_(0, self.rect_s_v, g_r * vs_u)
@@ -1494,6 +1636,8 @@ class MaleCNSEngine:
             self.h_cat,
             self.m_cal,
             self.r_ih,
+            self.m_shk,
+            self.h_shk,
             self.ca_i,
             self.na_i,
             self.cl_i,
@@ -1519,6 +1663,7 @@ class MaleCNSEngine:
             self.g_glucl,
             self._tree_g_eff,
             self._tree_i_rev,
+            self._tree_i_nmda_pA,
             g_ld_eff,
             g_ld_el_eff,
             self.g_ld,
@@ -1553,6 +1698,8 @@ class MaleCNSEngine:
             self.gbar_cat,
             self.gbar_cal,
             self.gbar_ih,
+            self.gbar_shaker,
+            self.gbar_kna,
             self.ipump_max,
             self.k_ext_neuron_mM,
             self.u_stp_0,
@@ -1598,6 +1745,18 @@ class MaleCNSEngine:
             self.ih_v_half,
             self.ih_inv_k,
             self.q_ih,
+            self.shk_v_half_m,
+            self.shk_inv_k_m,
+            self.shk_v_half_h,
+            self.shk_inv_k_h,
+            self.shk_h_floor,
+            self.q_shk_m,
+            self.q_shk_h,
+            self.kna_k3,
+            self.kna_nap_micro,
+            self.na_influx_gain,
+            self.nmda_ca_frac,
+            self._tree_trunk_frac,
             self.na_i_rest,
             self.na_k3,
             self.na_phi_rest,
@@ -1637,6 +1796,12 @@ class MaleCNSEngine:
         if self._epg_idx_t.numel() > 0:
             self._epg_trace.mul_(self.q_epg_rate).add_(self.last_spikes.index_select(0, self._epg_idx_t))
         self.sp_cnt.add_(sp.to(dtype=torch.int32))
+        if self.enable_siz_homeostasis:
+            self._homeo_sp_acc.add_(sp_f)
+            self._homeo_step_mod += 1
+            if self._homeo_step_mod >= 50:
+                self._homeo_step_mod = 0
+                self.step_siz_homeostasis(0.050 * self.dt_ms)
 
         # 14. Clear external staging buffers for next step
         if self._has_ext_input:
@@ -1686,7 +1851,7 @@ class MaleCNSEngine:
         """Serialize complete unipolar biophysical & RNG state for 0.0-drift checkpointing."""
         tensor_keys = (
             "_v_d", "_v_s", "_v_soma",
-            "m_a", "h_a", "m_shab", "m_nap", "m_cat", "h_cat", "m_cal", "r_ih",
+            "m_a", "h_a", "m_shab", "m_nap", "m_cat", "h_cat", "m_cal", "r_ih", "m_shk", "h_shk",
             "ca_i", "na_i", "cl_i", "k_ext_neuron_mM", "e_gaba_vec", "e_glucl_vec",
             "g_bk", "g_dsk", "g_kcnq", "ref",
             "g_ach", "g_gaba", "g_glucl", "g_ach_ext", "g_gaba_ext",
@@ -1697,12 +1862,15 @@ class MaleCNSEngine:
             "c_oa_vuma1", "c_oa_optic", "c_5ht_al", "c_5ht_cx",
             "c_da_cx", "c_da_fb", "c_da_ppl2", "c_tyr",
             "oa_optic_gain", "sp_cnt",
+            "r_homeo_hz", "s_para", "s_siz", "_homeo_sp_acc",
+            "_ge_mod", "_gk_extra", "_gk_dend_mod", "_axo_presyn_gate",
         )
         return {
             "preset": self.preset,
             "num_neurons": self.num_neurons,
             "sim_time_ms": float(self.sim_time_ms),
             "body_temp_c": float(self.body_temp_c),
+            "homeo_step_mod": int(self._homeo_step_mod),
             "seed": int(self.seed),
             "rng_state": self.gen.get_state().cpu().clone(),
             "tensors": {k: getattr(self, k).detach().cpu().clone() for k in tensor_keys},
@@ -1725,6 +1893,8 @@ class MaleCNSEngine:
         for k, val in state["tensors"].items():
             if hasattr(self, k):
                 getattr(self, k).copy_(val.to(device=self.device))
+        self._homeo_step_mod = int(state.get("homeo_step_mod", 0))
+        self._apply_siz_homeostasis_scales()
         if self.km_csr_pos.numel() > 0 and "w_tri_km_vals" in state:
             self.update_w_tri_values(self.km_csr_pos, state["w_tri_km_vals"].to(device=self.device))
         self.gen.set_state(state["rng_state"].detach().cpu().to(dtype=torch.uint8))

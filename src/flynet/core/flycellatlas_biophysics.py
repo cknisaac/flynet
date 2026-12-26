@@ -68,6 +68,9 @@ class CellFamilyBiophysics:
     alpha_machra: float = 0.0    # Signed mAChR-A (Gq + on AL iLNs/relays; - adaptation on KCs)
     f_eglu: float = 0.0          # Fraction of incoming Glu decoded via excitatory DKaiR1D/GluRIA/B (0 mV)
     alpha_nmda: float = 0.18     # Postsynaptic dNR1/dNR2 (Nmdar1/2) glutamate-gated coincidence density
+    gbar_shaker_nS: float = 0.0  # Axonal/SIZ Shaker (Kv1) fast N-type transient A-current (Ryglewski & Duch 2009)
+    gbar_kna_nS: float = 0.0     # dSlo2/Slack Na+-activated K+ shunting brake coupled to I_NaP (Byers et al. 2021)
+    homeo_target_hz: float = 4.0 # Pumilio/Cdk5 intrinsic SIZ homeostatic firing set-point (Giachello & Baines 2015)
 
 
 # 24 biologically distinct FlyCellAtlas cell families spanning the intact adult CNS
@@ -401,13 +404,19 @@ ORT_FAST_TARGET_PREFIXES: Final[tuple[str, ...]] = (
 
 # Presynaptic O(N) Tsodyks-Markram short-term plasticity table: (U_0, tau_rec_ms, tau_fac_ms)
 STP_PRESYN_TABLE: Final[dict[str, tuple[float, float, float]]] = {
-    "ORN":      (0.58, 380.0, 0.0),   # Balanced Unc13A/Unc13B ORN release (Fulterer et al. 2018)
-    "SENSORY":  (0.48, 220.0, 0.0),   # JO / FeCO / CS onset adaptation
-    "PN_VPN":   (0.32, 190.0, 0.0),   # ALPN / VPN moderate STD
-    "KC":       (0.24, 150.0, 85.0),  # Sparse KC facilitation
-    "MBON_DN":  (0.20, 120.0, 0.0),   # Homeostatic burst damping
-    "GRADED":   (0.18, 140.0, 0.0),   # Photoreceptor/lamina ribbon RRP adaptation (Nikolaev 2009)
-    "DEFAULT":  (0.20, 150.0, 0.0),   # Central & VNC IN baseline
+    "ORN":          (0.75, 500.0, 0.0),   # Kazama & Wilson 2008 MPFA Pr ~ 0.75, strong vesicle depletion STD
+    "SENSORY":      (0.48, 220.0, 0.0),   # JO / FeCO / CS mechanosensory onset adaptation
+    "ALPN":         (0.18, 110.0, 140.0), # Gruntman & Turner 2013 sustaining/facilitating PN->KC calyx claws
+    "ALLN":         (0.20, 120.0, 110.0), # Nagel & Wilson 2016 sustaining AL local interneuron inhibition
+    "VPN":          (0.32, 190.0, 0.0),   # Visual projection onset STD (fam_id == 6 ONLY!)
+    "PN_VPN":       (0.32, 190.0, 0.0),   # Backward-compat alias for VPN
+    "KC":           (0.14,  90.0, 220.0), # Sparse KC facilitation (exact 1.0x 1st spike, >1.45x paired-pulse facilitation)
+    "MBON_DN":      (0.20, 120.0, 0.0),   # MBON & general DN burst damping
+    "GF_DNP01":     (0.45,  22.0, 0.0),   # Tanouye & Wyman 1980 >150 Hz 1:1 Giant Fiber fidelity
+    "PSI_LABILE":   (0.68, 180.0, 0.0),   # Tanouye & Wyman 1980 ~50 Hz labile PSI->DLMn cutoff
+    "VNC_PREMOTOR": (0.22,  90.0, 40.0),  # 10-15 Hz tripod CPG premotor burst sustain
+    "GRADED":       (0.18, 140.0, 0.0),   # Photoreceptor/lamina ribbon RRP adaptation (Nikolaev 2009)
+    "DEFAULT":      (0.20, 150.0, 0.0),   # Central & VNC IN baseline
 }
 
 # Core biophysical constants (1.0 ms Rush-Larsen + exact unipolar Schur 3-compartment solver)
@@ -446,6 +455,22 @@ ENGINE_BIOPHYSICS_DEFAULTS: Final[dict[str, float]] = {
     "shab_v_half_mv": -34.0,
     "shab_k_mv": 7.5,
     "tau_shab_ms": 4.5,
+    # Axonal / SIZ Shaker (Kv1) fast N-type ball-and-chain transient A-current (Ryglewski & Duch 2009; Gasque 2005)
+    "shaker_v_half_m_mv": -26.0,
+    "shaker_k_m_mv": 6.5,
+    "tau_shk_m_ms": 0.45,
+    "shaker_v_half_h_mv": -47.0,
+    "shaker_k_h_mv": 5.5,
+    "shaker_h_floor": 0.08,
+    "tau_shk_h_ms": 4.5,
+    # dSlo2 / Slack Na+-activated K+ conductance brake coupled to I_NaP (Byers, Hahm & Tsunoda 2021)
+    "kna_ec50_delta_mM": 15.0,
+    "kna_nap_micro_mM_per_pA": 0.14,
+    "na_influx_mM_per_pA_ms": 1.8e-5,
+    # Pumilio -> Para & Cdk5 distal SIZ g_c intrinsic homeostatic plasticity (Giachello & Baines 2015; Günay 2015)
+    "tau_siz_homeo_s": 20.0,
+    "k_pumilio_s": 0.025,
+    "k_cdk5_s": 0.015,
     "tau_bk_ms": 3.0,
     "tau_dsk_ms": 25.0,
     "tau_kcnq_ms": 90.0,
@@ -460,9 +485,11 @@ ENGINE_BIOPHYSICS_DEFAULTS: Final[dict[str, float]] = {
     "cat_k_h_mv": 4.0,
     "tau_cat_h_ms": 45.0,
     "cat_rel_gain": 0.55,   # Ca-alpha1T burst vesicular release efficacy (Ishida et al. 2025 Cell)
-    "cal_v_half_mv": -32.0,
-    "cal_k_mv": 5.5,
-    "tau_cal_ms": 2.0,
+    "cal_v_half_mv": -37.5, # Subthreshold Dmca1D L-type dendritic plateau onset (Kadas et al. 2017)
+    "cal_k_mv": 4.5,
+    "tau_cal_ms": 2.5,
+    "tau_cal_cdi_ms": 260.0,
+    "cal_cdi_k_uM": 1.8,
     "tau_ca_i_ms": 35.0,
     "ca_i_rest_uM": 0.05,
     "ih_v_half_mv": -74.0,
@@ -488,9 +515,10 @@ ENGINE_BIOPHYSICS_DEFAULTS: Final[dict[str, float]] = {
     "axo_shunt_gamma": 0.45,
     "axo_gabab_beta": 1.10,
     "graded_rrp_beta": 0.0025,
-    # Rectifying ShakB(N+16)/ShakB(L) gap junction parameters
-    "rect_v_half_mv": 2.0,
-    "rect_k_mv": 4.0,
+    # Rectifying ShakB(N+16)/ShakB(L) gap junction parameters (Phelan et al. Curr Biol 2008: V_j,1/2 ~ +15..20 mV)
+    "rect_v_half_mv": 15.0,
+    "rect_k_mv": 5.0,
+    "ap_rect_eff_mv": 18.0, # 1-ms charge-equivalent SIZ AP potential across rectifying ShakB(N+16)/(L) synapses
     # Wireless monoaminergic GPCR arousal time constants (ms)
     "tau_oa_vuma1_ms": 500.0,
     "tau_oa_optic_ms": 600.0,
@@ -705,8 +733,8 @@ def build_biophysical_vectors(
     # 1) PFNa: strong Ca-alpha1T (Cav3) + DmIh enabling hyperpolarization-evoked 180-deg Ca2+ vector inversion
     is_pfna = np.array([t.startswith("PFNa") for t in tp_arr], dtype=bool)
     if np.any(is_pfna):
-        gbar_cat[is_pfna] = 0.95
-        gbar_ih[is_pfna] = 0.30
+        gbar_cat[is_pfna] = np.clip(1.50 * g_ld[is_pfna], 0.65, 1.15)
+        gbar_ih[is_pfna] = np.clip(0.42 * g_ld[is_pfna], 0.18, 0.35)
 
     # 2) Tm5c: Clumsy / DKaiR1D excitatory kainate glutamate receptor (Karuppudurai et al. 2014 Neuron)
     is_tm5c = np.array([t.startswith("Tm5c") for t in tp_arr], dtype=bool)
@@ -714,13 +742,28 @@ def build_biophysical_vectors(
         f_eglu[is_tm5c] = 0.92
         scale_glucl[is_tm5c] = 0.10
 
-    # 3) Strictly GluCla-inhibitory postsynaptic targets (Mi1, Tm3, L5, T4/T5, EPG, ALPN, ORN)
+    # 3) Strictly GluCla-inhibitory postsynaptic targets (Mi1, Tm3, L5, T4/T5, EPG, ALPNs *_adPN/*_lPN/*_vPN, ALLN, MBON, ORN)
     is_pure_glucl = np.array(
-        [t.startswith(("Mi1", "Tm3", "L5", "T4", "T5", "EPG", "ORN", "adPN", "lPN", "vPN")) for t in tp_arr],
+        [
+            t.startswith(("Mi1", "Tm3", "L5", "T4", "T5", "EPG", "ORN", "MBON", "adPN", "lPN", "vPN", "lLN", "vLN"))
+            or t.endswith(("_adPN", "_lPN", "_vPN", "_lvPN"))
+            or ("_adPN" in t)
+            or ("_lPN" in t)
+            or ("_lvPN" in t)
+            for t in tp_arr
+        ],
         dtype=bool,
     )
     if np.any(is_pure_glucl):
         f_eglu[is_pure_glucl] = 0.0
+
+    # 3b) Persistent social/compass plateau hubs (pC1/P1 & EPG/hDelta Dmca1D L-type dendritic bistability; Deutsch 2020; Kadas 2017)
+    is_pc1 = np.array([t.startswith(("pC1", "P1")) for t in tp_arr], dtype=bool)
+    if np.any(is_pc1):
+        gbar_cal[is_pc1] = np.maximum(gbar_cal[is_pc1], 0.42)
+    is_cx_plat = np.array([t.startswith(("EPG", "hDelta", "FC2")) for t in tp_arr], dtype=bool)
+    if np.any(is_cx_plat):
+        gbar_cal[is_cx_plat] = np.maximum(gbar_cal[is_cx_plat], 0.28)
 
     # 4) Ultra-fast Ort histamine Cl- decay (1.6 ms vs 7.5 ms Rdl) on photoreceptor postsynaptic targets
     is_ort_fast = np.array([t.startswith(ORT_FAST_TARGET_PREFIXES) for t in tp_arr], dtype=bool)
@@ -773,6 +816,17 @@ def build_biophysical_vectors(
     g_lsiz = np.clip(float(p["siz_cap_ratio"]) * g_ld, 0.04, 0.65).astype(np.float32)
     g_cbf = np.clip(float(p["cbf_g_per_pf"]) * c_soma, float(p["cbf_g_min_ns"]), float(p["cbf_g_max_ns"])).astype(np.float32)
 
+    # Axonal/SIZ Shaker (Kv1) transient I_A & dSlo2/Slack Na+-activated K+ (I_KNa) conductances
+    is_sp_mask = is_spiking > 0.5
+    gbar_shaker = np.where(is_sp_mask, np.clip(0.55 * gbar_a + 0.35 * c_siz, 0.12, 2.60), 0.0).astype(np.float32)
+    # Kenyon Cells have prominent axonal/peduncular Shaker Kv1 (~60% of total KC I_A; Gasque et al. 2005)
+    gbar_shaker[family_id == 8] = np.maximum(gbar_shaker[family_id == 8], 0.38)
+    # dSlo2 I_KNa enriched in cholinergic central neurons & glutamatergic MNs with I_NaP (Byers et al. 2021)
+    gbar_kna = np.where(is_sp_mask, np.clip(0.25 * g_ld + 3.8 * gbar_nap, 0.08, 2.20), 0.0).astype(np.float32)
+    homeo_target_hz = np.where(
+        family_id == 8, 1.2, np.where(np.isin(family_id, [10, 20]), 7.5, np.where(is_sp_mask, 5.0, 0.0))
+    ).astype(np.float32)
+
     # Graded release resting offset:
     # Tonically active early visual neurons (R1-R8, L1, L2, L3, Mi9, Dm9, Dm-DRA1/2) have
     # grade_r_rest = 0.0 so adapted background luminance drives continuous histamine / GluCla /
@@ -806,6 +860,9 @@ def build_biophysical_vectors(
         "gbar_cat": gbar_cat,
         "gbar_cal": gbar_cal,
         "gbar_ih": gbar_ih,
+        "gbar_shaker": gbar_shaker,
+        "gbar_kna": gbar_kna,
+        "homeo_target_hz": homeo_target_hz,
         "ipump_max": ipump_max,
         "dg_bk": dg_bk,
         "dg_dsk": dg_dsk,

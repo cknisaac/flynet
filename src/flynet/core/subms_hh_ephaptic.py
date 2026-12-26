@@ -164,6 +164,10 @@ class SubMsHHEphapticSolver:
         self.q_bk_sub: float = math.exp(-dt_sub / float(engine.params["tau_bk_ms"]))
         self.q_dsk_sub: float = math.exp(-dt_sub / float(engine.params["tau_dsk_ms"]))
         self.q_kcnq_sub: float = math.exp(-dt_sub / float(engine.params["tau_kcnq_ms"]))
+        self.q_shk_m_sub: float = math.exp(-dt_sub / float(engine.params.get("tau_shk_m_ms", 0.45)))
+        self.q_shk_h_sub: float = math.exp(-dt_sub / float(engine.params.get("tau_shk_h_ms", 4.5)))
+        self.q_cal_ax_sub: float = math.exp(-dt_sub / 0.45)
+        self.q_bk_nano_sub: float = math.exp(-dt_sub / 0.26)
 
         self._tri_scale_ach: float = (
             1.0 if self.substeps == 1 else (1.0 - self.q_ach_sub) / max(1e-9, 1.0 - engine.q_ach)
@@ -180,8 +184,9 @@ class SubMsHHEphapticSolver:
         # Capacitance-matched Para (DmNav) & Shab/Shaw (Kv) maximal conductances on compact distal SIZ `c_s`!
         # Ensure SIZ active conductances dominate dendrite->SIZ coupling `g_c` so distal APs crest > +10 mV cleanly.
         sp_mask_f = engine.is_spiking_bool.to(dtype=torch.float32)
-        c_siz_eff = torch.maximum(self.c_s, 0.85 * engine.g_c)
-        self.gbar_na: torch.Tensor = sp_mask_f * (float(p["rho_na_ns_per_pf"]) * c_siz_eff)
+        c_siz_eff = torch.maximum(self.c_s, 0.85 * engine._g_c_base)
+        self._gbar_na_base: torch.Tensor = sp_mask_f * (float(p["rho_na_ns_per_pf"]) * c_siz_eff)
+        self.gbar_na: torch.Tensor = self._gbar_na_base.clone()
         self.gbar_kv: torch.Tensor = sp_mask_f * (float(p["rho_kv_ns_per_pf"]) * c_siz_eff)
         self._v_shift: torch.Tensor = torch.where(
             engine.is_spiking_bool,
@@ -415,6 +420,8 @@ class SubMsHHEphapticSolver:
         self.h_na = torch.ones((n, 1), dtype=torch.float32, device=dev)
         self.n_kv = torch.zeros((n, 1), dtype=torch.float32, device=dev)
         self.h_kv = torch.ones((n, 1), dtype=torch.float32, device=dev)
+        self.m_cal_ax = torch.zeros((n, 1), dtype=torch.float32, device=dev)
+        self.m_bk_hh = torch.zeros((n, 1), dtype=torch.float32, device=dev)
 
         self._ap_above_dur_ms = torch.zeros((n, 1), dtype=torch.float32, device=dev)
         self._ap_cur_peak_mV = torch.full((n, 1), -85.0, dtype=torch.float32, device=dev)
@@ -473,6 +480,8 @@ class SubMsHHEphapticSolver:
         self.h_na.copy_(torch.where(sp_m, h_inf, torch.ones_like(h_inf)))
         self.n_kv.copy_(torch.where(sp_m, n_inf, torch.zeros_like(n_inf)))
         self.h_kv.copy_(torch.where(sp_m, h_kv_inf, torch.ones_like(h_kv_inf)))
+        self.m_cal_ax.copy_(torch.where(sp_m, torch.sigmoid((v_rest - (-28.0)) / 5.2), torch.zeros_like(v_rest)))
+        self.m_bk_hh.copy_(torch.where(sp_m, torch.sigmoid((v_rest - (-12.0)) / 6.8), torch.zeros_like(v_rest)))
 
         self._ap_above_dur_ms.zero_()
         self._ap_cur_peak_mV.copy_(v_rest)
@@ -586,9 +595,11 @@ class SubMsHHEphapticSolver:
         ge_base = eng.ge_bg + eng.g_tonic + eng._ge_mod
         g_d_const = g_ld_eff + ge_base + eng.gi_bg + eng._ggap_d_tot + eng.g_c
         i_d_const = g_ld_el_eff + 0.55 * g_ld_eff * de_k_vec + eng.gi_bg * e_gaba_i + eng._igap_d - 0.40 * i_pump_out
-        if tree_active:
-            g_d_const = g_d_const + eng._tree_g_eff
-            i_d_const = i_d_const + eng._tree_i_rev
+        # Synchronize Pumilio -> Para dynamic gbar_na & threshold shift _v_shift from engine
+        self.gbar_na.copy_(self._gbar_na_base * eng.s_para)
+        self._v_shift.copy_(
+            torch.where(eng.is_spiking_bool, (eng.v_th - (-45.0)).clamp(-8.0, 8.0), torch.zeros_like(eng.v_th))
+        )
 
         g_s_const = eng.g_ls + eng._ggap_s_tot + eng.g_c
         i_s_const = eng.g_ls_el + 0.60 * eng.g_ls * de_k_vec + eng._igap_s - 0.60 * i_pump_out
@@ -631,6 +642,10 @@ class SubMsHHEphapticSolver:
             q_bk_s = self.q_bk_sub ** q10
             q_dsk_s = self.q_dsk_sub ** q10
             q_kcnq_s = self.q_kcnq_sub ** q10
+            q_shk_m_s = self.q_shk_m_sub ** q10
+            q_shk_h_s = self.q_shk_h_sub ** q10
+            q_cal_ax_s = self.q_cal_ax_sub ** q10
+            q_bk_nano_s = self.q_bk_nano_sub ** q10
         else:
             q_ach_s = self.q_ach_sub
             q_gaba_s = self.q_gaba_vec_sub
@@ -646,6 +661,11 @@ class SubMsHHEphapticSolver:
             q_bk_s = self.q_bk_sub
             q_dsk_s = self.q_dsk_sub
             q_kcnq_s = self.q_kcnq_sub
+            q_shk_m_s = self.q_shk_m_sub
+            q_shk_h_s = self.q_shk_h_sub
+            q_cal_ax_s = self.q_cal_ax_sub
+            q_bk_nano_s = self.q_bk_nano_sub
+        trunk_scale = eng._tree_trunk_frac if tree_active else 1.0
         e_ca = eng.e_ca
         e_h = eng.e_h
         na_vh_m = float(p["na_v_half_m_mv"])
@@ -779,18 +799,39 @@ class SubMsHHEphapticSolver:
             rh_inf = torch.sigmoid(-(vd - eng.ih_v_half) * eng.ih_inv_k)
             eng.r_ih.sub_(rh_inf).mul_(q_ih_s).add_(rh_inf)
 
-            g_na = self.gbar_na * (self.m_na * self.m_na * self.m_na) * self.h_na + eng.gbar_nap * eng.m_nap
+            # Axonal/SIZ Shaker (Kv1) transient A-current + Dmca1D -> Slowpoke (BK) nanodomain fAHP + dSlo2 I_KNa
+            mshk_inf = torch.sigmoid((vs - eng.shk_v_half_m) * eng.shk_inv_k_m)
+            hshk_inf = eng.shk_h_floor + (1.0 - eng.shk_h_floor) * torch.sigmoid(-(vs - eng.shk_v_half_h) * eng.shk_inv_k_h)
+            eng.m_shk.sub_(mshk_inf).mul_(q_shk_m_s).add_(mshk_inf)
+            eng.h_shk.sub_(hshk_inf).mul_(q_shk_h_s).add_(hshk_inf)
+            g_shaker = eng.gbar_shaker * (eng.m_shk * eng.m_shk * eng.m_shk) * eng.h_shk
+
+            mcal_ax_inf = torch.sigmoid((vs - (-28.0)) * (1.0 / 5.2))
+            self.m_cal_ax.sub_(mcal_ax_inf).mul_(q_cal_ax_s).add_(mcal_ax_inf)
+            j_ca_ax = (0.25 * eng.gbar_cal) * (self.m_cal_ax * self.m_cal_ax) * torch.clamp(e_ca - vs, min=0.0)
+            vh_bk = -12.0 - 24.0 * (j_ca_ax / (j_ca_ax + 3.5))
+            mbk_inf = torch.sigmoid((vs - vh_bk) * (1.0 / 6.8))
+            self.m_bk_hh.sub_(mbk_inf).mul_(q_bk_nano_s).add_(mbk_inf)
+            g_bk_nano = (2.8 * eng.dg_bk) * self.m_bk_hh
+
+            g_nap_cur = eng.gbar_nap * eng.m_nap
+            i_nap_sub = g_nap_cur * torch.clamp(e_na - vs, min=0.0)
+            na_eff = torch.clamp((eng.na_i - eng.na_i_rest) + eng.kna_nap_micro * i_nap_sub, min=0.0)
+            na_eff3 = na_eff * na_eff * na_eff
+            g_kna = eng.gbar_kna * (na_eff3 / (eng.kna_k3 + na_eff3))
+
+            g_na = self.gbar_na * (self.m_na * self.m_na * self.m_na) * self.h_na + g_nap_cur
             n2 = self.n_kv * self.n_kv
             g_kv = self.gbar_kv * (n2 * n2) * self.h_kv
-            g_a = eng.gbar_a * (eng.m_a * eng.m_a * eng.m_a) * eng.h_a
+            g_a = (trunk_scale * eng.gbar_a) * (eng.m_a * eng.m_a * eng.m_a) * eng.h_a
             g_shab = eng.gbar_shab * (eng.m_shab * eng.m_shab)
             g_cat = eng.gbar_cat * (eng.m_cat * eng.m_cat) * eng.h_cat
-            g_cal = eng.gbar_cal * (eng.m_cal * eng.m_cal)
+            g_cal = (trunk_scale * eng.gbar_cal) * (eng.m_cal * eng.m_cal)
             g_ca_tot = g_cat + g_cal
             g_ih = eng.gbar_ih * eng.r_ih
 
-            gk_d = g_a + g_shab + eng._gk_dend_mod
-            gk_s = g_kv + eng.g_bk + eng.g_dsk + g_dsk_ca + eng.g_kcnq + eng._gk_extra
+            gk_d = g_a + g_shab + 0.30 * g_kna + (trunk_scale * eng._gk_dend_mod)
+            gk_s = g_kv + g_shaker + g_bk_nano + 0.70 * g_kna + eng.g_bk + eng.g_dsk + g_dsk_ca + eng.g_kcnq + eng._gk_extra
 
             # O(M <= N) Biological Ephaptic Extracellular Field Coupling
             if has_eph:
@@ -846,7 +887,7 @@ class SubMsHHEphapticSolver:
                 self._i_eph_d_col.squeeze(1).index_copy_(0, e_idx, i_eph_d_m)
                 self._i_eph_s_col.squeeze(1).index_copy_(0, e_idx, i_eph_s_m)
 
-            # Exact Unipolar 3-Compartment Schur Backward-Euler Solve (Passive Soma + Dendrite + SIZ)
+            # Exact Unipolar 3-Compartment Schur Backward-Euler Solve (Passive Soma + 25us Substep Dendrite Tree + SIZ)
             alpha_soma = (eng._v_soma + self.inv_csoma_sub * i_soma_rhs_const) * inv_denom_soma
             g_d_sum = g_d_const + g_ach_d + g_gaba_d + g_glucl_d + gk_d + g_ca_tot + g_ih
             i_d_rev = (
@@ -858,6 +899,10 @@ class SubMsHHEphapticSolver:
                 + g_ih * e_h
                 + eng.g_cbf * alpha_soma
             )
+            if tree_active:
+                g_tr_sub, i_tr_sub = eng._dendrite_tree.substep_schur_25us(eng, dt_sub, e_gaba_i, e_glucl_i, e_k)
+                g_d_sum = g_d_sum + g_tr_sub
+                i_d_rev = i_d_rev + i_tr_sub
 
             g_s_sum = g_s_const + g_na + gk_s
             i_s_rev = i_s_const + g_na * e_na + gk_s * e_k
@@ -883,6 +928,8 @@ class SubMsHHEphapticSolver:
             eng._v_d.copy_(vd_new)
             eng._v_s.copy_(vs_new)
             eng._v_soma.copy_(vsoma_new)
+            if tree_active:
+                eng._dendrite_tree.finalize_from_trunk(vd_new)
 
             # Action-Potential Crossing, Substep Timestamp & Half-Width Tracking
             above_hw = sp_bool_mask & (vs_new >= ap_hw_v)
@@ -905,7 +952,7 @@ class SubMsHHEphapticSolver:
             self._last_spike_offset_col.masked_fill_(first_in_ms, t_sub_ms)
             self._sp_1ms_bool.logical_or_(new_ap)
             new_ap_f = new_ap.to(dtype=torch.float32)
-            eng.g_bk.addcmul_(new_ap_f, eng.dg_bk)
+            eng.g_bk.addcmul_(new_ap_f, 0.25 * eng.dg_bk)
             eng.g_dsk.addcmul_(new_ap_f, eng.dg_dsk)
             eng.g_kcnq.addcmul_(new_ap_f, eng.dg_kcnq)
 
@@ -934,7 +981,6 @@ class SubMsHHEphapticSolver:
             )
 
         if tree_active:
-            eng._dendrite_tree.finalize_from_trunk(eng._v_d)
             eng._tree_active_this_step = False
 
         eng.ref.sub_(1.0).clamp_(min=0.0)
@@ -943,16 +989,22 @@ class SubMsHHEphapticSolver:
         self._sp_1ms_f.copy_(sp.to(dtype=torch.float32))
         eng._last_spikes_col.copy_(self._sp_1ms_f)
 
-        # Update intracellular [Ca2+]_i, [Na+]_i, [Cl-]_i
+        # Update intracellular [Ca2+]_i, [Na+]_i, [Cl-]_i (coupled to I_NaP & dNR1/dNR2 I_NMDA!)
+        i_nmda_eff = eng._tree_i_nmda_pA if tree_active else torch.zeros_like(eng._v_d)
         g_cat_end = eng.gbar_cat * (eng.m_cat * eng.m_cat) * eng.h_cat
-        g_cal_end = eng.gbar_cal * (eng.m_cal * eng.m_cal)
-        i_ca_pA = (g_cat_end + g_cal_end) * torch.clamp(e_ca - eng._v_d, min=0.0)
+        g_cal_end = (trunk_scale * eng.gbar_cal) * (eng.m_cal * eng.m_cal)
+        i_ca_pA = (g_cat_end + g_cal_end) * torch.clamp(e_ca - eng._v_d, min=0.0) + eng.nmda_ca_frac * i_nmda_eff
         eng.ca_i.copy_(
             torch.clamp((eng.ca_i - eng.ca_i_rest) * eng.q_ca_i + eng.ca_i_rest + 0.025 * i_ca_pA + 0.35 * self._sp_1ms_f, 0.02, 25.0)
         )
+        i_nap_end = (eng.gbar_nap * eng.m_nap) * torch.clamp(e_na - eng._v_s, min=0.0)
+        i_cat_na_end = 0.55 * (eng.g_ach * torch.clamp(-eng._v_d, min=0.0) + i_nmda_eff)
         eng.na_i.copy_(
             torch.clamp(
-                (eng.na_i - eng.na_i_rest) * eng.q_na_pump + eng.na_i_rest + eng.na_spike_load * self._sp_1ms_f + 0.0012 * eng.g_ach,
+                (eng.na_i - eng.na_i_rest) * eng.q_na_pump
+                + eng.na_i_rest
+                + eng.na_spike_load * self._sp_1ms_f
+                + eng.na_influx_gain * (i_nap_end + i_cat_na_end),
                 8.0,
                 45.0,
             )
@@ -975,16 +1027,17 @@ class SubMsHHEphapticSolver:
         if eng.enable_stp:
             eng.x_stp.sub_(1.0).mul_(eng.q_rec_stp).add_(1.0)
             eng.u_stp.sub_(eng.u_stp_0).mul_(eng.q_fac_stp).add_(eng.u_stp_0)
+            sp_eff = self._sp_1ms_f * self._ap_ca_factor_col * (eng.u_stp * eng.x_stp * eng.inv_u_stp_0)
             u_plus = torch.where(
                 eng.has_fac_stp,
                 eng.u_stp + eng.u_stp_0 * (1.0 - eng.u_stp),
                 eng.u_stp_0,
             )
-            sp_eff = self._sp_1ms_f * self._ap_ca_factor_col * (u_plus * eng.x_stp * eng.inv_u_stp_0)
             r_grade = r_grade_raw * (0.35 + 0.65 * eng.x_stp)
             x_graded = torch.clamp(eng.x_stp * (1.0 - eng.graded_rrp_beta * r_grade_raw), min=0.25, max=1.0)
+            x_post_sp = eng.x_stp * (1.0 - eng.u_stp)
             eng.u_stp.copy_(torch.where(sp, u_plus, eng.u_stp))
-            eng.x_stp.copy_(torch.where(sp, eng.x_stp * (1.0 - u_plus), torch.where(eng.is_graded_bool, x_graded, eng.x_stp)))
+            eng.x_stp.copy_(torch.where(sp, x_post_sp, torch.where(eng.is_graded_bool, x_graded, eng.x_stp)))
         else:
             sp_eff = self._sp_1ms_f * self._ap_ca_factor_col
             r_grade = r_grade_raw
@@ -1007,6 +1060,12 @@ class SubMsHHEphapticSolver:
         if eng._epg_idx_t.numel() > 0:
             eng._epg_trace.mul_(eng.q_epg_rate).add_(eng.last_spikes.index_select(0, eng._epg_idx_t))
         eng.sp_cnt.add_(sp.to(dtype=torch.int32))
+        if eng.enable_siz_homeostasis:
+            eng._homeo_sp_acc.add_(self._sp_1ms_f)
+            eng._homeo_step_mod += 1
+            if eng._homeo_step_mod >= 50:
+                eng._homeo_step_mod = 0
+                eng.step_siz_homeostasis(0.050 * eng.dt_ms)
 
         if eng._has_ext_input:
             eng._ext_ge.zero_()
@@ -1071,6 +1130,8 @@ class SubMsHHEphapticSolver:
             "h_na",
             "n_kv",
             "h_kv",
+            "m_cal_ax",
+            "m_bk_hh",
             "_ap_above_dur_ms",
             "_ap_cur_peak_mV",
             "_ap_triggered",

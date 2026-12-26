@@ -49,13 +49,21 @@ if TYPE_CHECKING:
 DENDRITIC_CABLE_DEFAULTS: Final[dict[str, float]] = {
     "dt_ms": 1.0,
     "branch_cap_total_frac": 0.85,  # 85% across 4 branches + 15% on primary neurite trunk = 100% C_d & g_Ld!
-    # dNR1/dNR2 insect glutamate-specific NMDA coincidence receptor kinetics (Xia et al. 2005; Miyashita et al. 2012)
+    # dNR1/dNR2 insect glutamate-specific NMDA coincidence receptor kinetics (Xia et al. 2005; Miyashita et al. Neuron 2012)
+    # Real Drosophila dNR1(N631) has weaker resting Mg2+ block (K_Mg,0 ~ 15 mM, [Mg2+]_o ~ 2.5 mM -> eta_Mg = 0.167,
+    # Woodhull delta ~ 0.52 -> slope ~ 1.04 / RTF = 0.0408 mV^-1 at 23 C -> ~32-36% open at -58 mV, ~73% at -20 mV!)
     "tau_nmda_ms": 35.0,
-    "nmda_mg_coeff": 0.28,          # Exact Mg2+ block prefactor in 1 / (1 + 0.28 * exp(-0.062 * V))
-    "nmda_mg_slope": 0.062,         # Exact voltage slope (mV^-1)
-    "nmda_v_th_mv": -42.0,          # Coincidence unblock threshold (mV)
-    "nmda_k_mv": 3.5,               # Coincidence sigmoid steepness (mV)
+    "nmda_mg_coeff": 0.167,
+    "nmda_mg_zdelta": 1.04,
+    "nmda_ca_frac": 0.11,           # Fractional Ca2+ current through dNR1/dNR2 pore
     "nmda_cap_rel": 2.2,            # Cap g_nmda <= nmda_cap_rel * (g_l_branch + g_ax_branch)
+    # Branch-local Dmca1D (Cav1 L-type) plateau & CDI parameters (Kadas et al. 2017; Ryglewski et al. 2012)
+    "cal_v_half_mv": -40.5,
+    "cal_k_mv": 4.6,
+    "tau_cal_ms": 2.5,
+    "tau_cal_cdi_ms": 260.0,
+    "cal_cdi_k_uM": 1.8,
+    "tau_ca_branch_ms": 35.0,
     "v_min_mv": -85.0,
     "v_max_mv": 20.0,
 }
@@ -68,6 +76,11 @@ def _fused_branch_schur_nmda_step(
     g_gaba: torch.Tensor,
     g_glucl: torch.Tensor,
     g_nmda: torch.Tensor,
+    m_cal_b: torch.Tensor,
+    h_cal_b: torch.Tensor,
+    ca_b: torch.Tensor,
+    m_shal_b: torch.Tensor,
+    h_shal_b: torch.Tensor,
     d_ach: torch.Tensor,
     d_gaba: torch.Tensor,
     d_glucl: torch.Tensor,
@@ -82,17 +95,36 @@ def _fused_branch_schur_nmda_step(
     g_ax: torch.Tensor,
     inv_c: torch.Tensor,
     g_nmda_cap: torch.Tensor,
+    gbar_cal_b: torch.Tensor,
+    gbar_shal_b: torch.Tensor,
+    dg_dsk_b: torch.Tensor,
+    is_serial_t45: torch.Tensor,
     v_d_prev: torch.Tensor,
     q_gaba_vec: torch.Tensor,
     e_gaba_vec: torch.Tensor,
     e_glucl_vec: torch.Tensor,
+    gk_dend_mod_b: torch.Tensor,
     q_ach: float,
     q_glucl: float,
     q_nmda: float,
     mg_coeff: float,
     mg_slope: float,
-    v_th: float,
-    inv_k: float,
+    q_cal_m: float,
+    q_cal_cdi: float,
+    cal_v_half: float,
+    cal_inv_k: float,
+    cal_cdi_k: float,
+    q_ca_b: float,
+    ca_rest: float,
+    nmda_ca_frac: float,
+    q_ma: float,
+    q_ha: float,
+    shal_vh_m: float,
+    shal_ik_m: float,
+    shal_vh_h: float,
+    shal_ik_h: float,
+    e_ca: float,
+    e_k: float,
     v_min: float,
     v_max: float,
     enable_nmda: bool,
@@ -108,8 +140,14 @@ def _fused_branch_schur_nmda_step(
     torch.Tensor,
     torch.Tensor,
     torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
 ]:
-    """TorchScript-fused `(N, 4)` exact Schur-complement star-tree + glutamate-gated `dNR1/dNR2` NMDA kernel."""
+    """TorchScript-fused `(N, 4)` 2-stage directed Schur tree + *Drosophila* `dNR1/dNR2` NMDA + `Dmca1D` plateau kernel."""
     if has_ext:
         ach_in = d_ach + ext_ge
         gaba_in = d_gaba + ext_gi
@@ -125,28 +163,105 @@ def _fused_branch_schur_nmda_step(
 
     if enable_nmda:
         g_nmda_n = torch.minimum(g_nmda * q_nmda + glu_nmda_in, g_nmda_cap)
+        # Temperature-scaled Drosophila dNR1(N631) Woodhull Mg2+ unblock (~32-36% open at -58 mV; Miyashita et al. Neuron 2012)
         b_mg = torch.reciprocal(1.0 + mg_coeff * torch.exp(torch.clamp(-mg_slope * v_b, -20.0, 20.0)))
-        coinc = torch.sigmoid((v_b - v_th) * inv_k)
-        g_nmda_eff = g_nmda_n * (b_mg * coinc)
+        g_nmda_eff = g_nmda_n * b_mg
     else:
         g_nmda_n = torch.zeros_like(g_nmda)
         b_mg = torch.zeros_like(g_nmda)
         g_nmda_eff = g_nmda_n
 
-    g_mem = g_l_branch + g_ach_n + g_nmda_eff + g_gaba_n + g_glucl_n
-    i_rev = g_l_el_branch + g_gaba_n * e_gaba_vec + g_glucl_n * e_glucl_vec
+    # Branch-local Dmca1D (Cav1 L-type) plateau + CDI + Shal (Kv4) + local Ca2+-activated dSK
+    mcl_inf = torch.sigmoid((v_b - cal_v_half) * cal_inv_k)
+    m_cal_n = (m_cal_b - mcl_inf) * q_cal_m + mcl_inf
+    hcl_inf = cal_cdi_k / (cal_cdi_k + torch.clamp(ca_b, min=0.0))
+    h_cal_n = (h_cal_b - hcl_inf) * q_cal_cdi + hcl_inf
+    g_cal_b = gbar_cal_b * (m_cal_n * m_cal_n) * h_cal_n
+
+    ma_inf = torch.sigmoid((v_b - shal_vh_m) * shal_ik_m)
+    ha_inf = torch.sigmoid(-(v_b - shal_vh_h) * shal_ik_h)
+    m_shal_n = (m_shal_b - ma_inf) * q_ma + ma_inf
+    h_shal_n = (h_shal_b - ha_inf) * q_ha + ha_inf
+    g_shal_b = gbar_shal_b * (m_shal_n * m_shal_n * m_shal_n) * h_shal_n
+
+    ca_ex = torch.clamp(ca_b - ca_rest, min=0.0)
+    ca_ex2 = ca_ex * ca_ex
+    g_dsk_loc = 0.35 * dg_dsk_b * (ca_ex2 / (0.30 + ca_ex2))
+    gk_b = g_shal_b + g_dsk_loc + gk_dend_mod_b
+
+    g_inh_cl = g_gaba_n + g_glucl_n
+    i_inh_cl = g_gaba_n * e_gaba_vec + g_glucl_n * e_glucl_vec
+
+    # Split 35% of inhibitory conductance onto proximal branch-to-trunk neck for Koch-Poggio-Torre divisive on-path shunting!
+    g_inh_dist = 0.65 * g_inh_cl
+    g_inh_prox = 0.35 * g_inh_cl
+    i_inh_dist = 0.65 * i_inh_cl
+    i_inh_prox = 0.35 * i_inh_cl
+
+    g_mem = g_l_branch + g_ach_n + g_nmda_eff + g_inh_dist + g_cal_b + gk_b
+    i_rev = g_l_el_branch + i_inh_dist + g_cal_b * e_ca + gk_b * e_k
     if has_ext:
         i_rev = i_rev + ext_i
 
-    denom = 1.0 + inv_c * (g_mem + g_ax)
-    inv_denom = torch.reciprocal(denom)
-    alpha_b = (v_b + inv_c * i_rev) * inv_denom
-    beta_b = (inv_c * g_ax) * inv_denom
+    # 1) Parallel star-tree with proximal on-path neck shunting (Gamma_on = 2*g_ax / (4*g_ax + g_inh_prox))
+    g_ax2 = 2.0 * g_ax
+    gamma_on = g_ax2 / torch.clamp(4.0 * g_ax + g_inh_prox, min=1e-6)
+    g_ax_veto = gamma_on * g_ax2  # equals g_ax when g_inh_prox == 0; divisively shrinks as g_inh_prox grows!
+    i_neck_rev = (1.0 - gamma_on) * i_inh_prox
 
-    g_tree_eff = torch.sum(g_ax * (1.0 - beta_b), dim=1, keepdim=True)
-    i_tree_rev = torch.sum(g_ax * alpha_b, dim=1, keepdim=True)
+    denom = 1.0 + inv_c * (g_mem + g_ax_veto)
+    inv_denom = torch.reciprocal(denom)
+    alpha_star = (v_b + inv_c * (i_rev + i_neck_rev)) * inv_denom
+    beta_star = (inv_c * g_ax_veto) * inv_denom
+
+    g_tree_star = torch.sum(g_ax_veto * (1.0 - beta_star), dim=1, keepdim=True)
+    i_tree_star = torch.sum(g_ax_veto * alpha_star + i_neck_rev, dim=1, keepdim=True)
+
+    # 2) Exact serial 3-zone Schur chain B0 (Mi9/Tm9) -> B1 (Mi1/Tm3) -> B2 (proximal Rdl on-path veto!) + parallel B3 -> Trunk for T4/T5!
+    #    Eliminate leaf B0 -> parent B1 -> proximal B2 -> Trunk (Groschner et al. Nature 2022)
+    g_mem_full = g_l_branch + g_ach_n + g_nmda_eff + g_inh_cl + g_cal_b + gk_b
+    i_rev_full = g_l_el_branch + i_inh_cl + g_cal_b * e_ca + gk_b * e_k + (ext_i if has_ext else torch.zeros_like(i_rev))
+
+    g01 = g_ax[:, 0]
+    d0 = 1.0 + inv_c[:, 0] * (g_mem_full[:, 0] + g01)
+    a0 = (v_b[:, 0] + inv_c[:, 0] * i_rev_full[:, 0]) / d0
+    b0 = (inv_c[:, 0] * g01) / d0
+
+    g12 = g_ax[:, 1]
+    gm1 = g_mem_full[:, 1] + g01 * (1.0 - b0)
+    ir1 = i_rev_full[:, 1] + g01 * a0
+    d1 = 1.0 + inv_c[:, 1] * (gm1 + g12)
+    a1 = (v_b[:, 1] + inv_c[:, 1] * ir1) / d1
+    b1 = (inv_c[:, 1] * g12) / d1
+
+    g2t = g_ax[:, 2]
+    gm2 = g_mem_full[:, 2] + g12 * (1.0 - b1)
+    ir2 = i_rev_full[:, 2] + g12 * a1
+    d2 = 1.0 + inv_c[:, 2] * (gm2 + g2t)
+    a2 = (v_b[:, 2] + inv_c[:, 2] * ir2) / d2
+    b2 = (inv_c[:, 2] * g2t) / d2
+
+    # Unroll serial back-substitution coefficients so V_b = alpha_ser + beta_ser * V_dend for all b=0..3!
+    b1_t = b1 * b2
+    a1_t = a1 + b1 * a2
+    b0_t = b0 * b1_t
+    a0_t = a0 + b0 * a1_t
+
+    alpha_ser = torch.stack((a0_t, a1_t, a2, alpha_star[:, 3]), dim=1)
+    beta_ser = torch.stack((b0_t, b1_t, b2, beta_star[:, 3]), dim=1)
+    g_tree_ser = (g2t * (1.0 - b2) + g_ax_veto[:, 3] * (1.0 - beta_star[:, 3])).unsqueeze(1)
+    i_tree_ser = (g2t * a2 + g_ax_veto[:, 3] * alpha_star[:, 3] + i_neck_rev[:, 3]).unsqueeze(1)
+
+    alpha_b = torch.where(is_serial_t45, alpha_ser, alpha_star)
+    beta_b = torch.where(is_serial_t45, beta_ser, beta_star)
+    g_tree_eff = torch.where(is_serial_t45, g_tree_ser, g_tree_star)
+    i_tree_rev = torch.where(is_serial_t45, i_tree_ser, i_tree_star)
 
     v_preview = torch.clamp(alpha_b + beta_b * v_d_prev, v_min, v_max)
+    i_nmda_b = g_nmda_eff * torch.clamp(-v_preview, min=0.0)
+    i_cal_b = g_cal_b * torch.clamp(e_ca - v_preview, min=0.0)
+    ca_b_n = torch.clamp((ca_b - ca_rest) * q_ca_b + ca_rest + 0.030 * (i_cal_b + nmda_ca_frac * i_nmda_b), 0.02, 25.0)
+    i_nmda_tot = torch.sum(i_nmda_b, dim=1, keepdim=True)
     i_trunk_preview = torch.sum(g_ax * (v_preview - v_d_prev), dim=1, keepdim=True)
     return (
         v_preview,
@@ -155,11 +270,17 @@ def _fused_branch_schur_nmda_step(
         g_glucl_n,
         g_nmda_n,
         b_mg,
+        m_cal_n,
+        h_cal_n,
+        ca_b_n,
+        m_shal_n,
+        h_shal_n,
         alpha_b,
         beta_b,
         g_tree_eff,
         i_tree_rev,
         i_trunk_preview,
+        i_nmda_tot,
     )
 
 
@@ -203,9 +324,8 @@ class MultiBranchDendriticTree:
 
         p = self.params
         self.nmda_mg_coeff: float = float(p["nmda_mg_coeff"])
-        self.nmda_mg_slope: float = float(p["nmda_mg_slope"])
-        self.nmda_v_th_mv: float = float(p["nmda_v_th_mv"])
-        self.nmda_inv_k_mv: float = 1.0 / max(0.25, float(p["nmda_k_mv"]))
+        self.nmda_mg_zdelta: float = float(p["nmda_mg_zdelta"])
+        self.nmda_ca_frac: float = float(p["nmda_ca_frac"])
         self.v_min_mv: float = float(p["v_min_mv"])
         self.v_max_mv: float = float(p["v_max_mv"])
 
@@ -276,6 +396,13 @@ class MultiBranchDendriticTree:
         self._g_nmda_cap: torch.Tensor = (
             float(self.params["nmda_cap_rel"]) * (self.g_l_branch + self.branch_g_ax_nS)
         )
+        # Partition 85% of active dendritic channels (Dmca1D plateau, Shal Kv4, dSK) across the 4 branches!
+        self.gbar_cal_branch: torch.Tensor = (f_tot * engine.gbar_cal) * self.branch_cap_frac
+        self.gbar_shal_branch: torch.Tensor = (f_tot * engine.gbar_a) * self.branch_cap_frac
+        self.dg_dsk_branch: torch.Tensor = (f_tot * engine.dg_dsk) * self.branch_cap_frac
+        tp_np = engine.tables_np["cell_types"].astype(str)
+        is_t45_np = np.array([x.startswith(("T4a", "T4b", "T4c", "T4d", "T5a", "T5b", "T5c", "T5d")) for x in tp_np], dtype=bool)
+        self.is_serial_t45: torch.Tensor = torch.from_numpy(is_t45_np).to(device=dev).unsqueeze(1)
 
     def _build_segregated_branch_spmv(self, engine: MaleCNSEngine) -> None:
         """Build `(16N, D*N)` segregated 4-pathway x 4-receptor (`nAChR`, `Rdl/Ort`, `GluCla`, `Glu-NMDA`) CSR.
@@ -354,17 +481,31 @@ class MultiBranchDendriticTree:
                 val_parts.append(0.25 * data[apl_e])
 
         # 3) Block 3 (rows 12N .. 16N): Strictly Glutamate-Gated dNR1/dNR2 NMDA Drive!
-        #    Only glutamatergic presynaptic terminals (is_glu_pre[pre]) onto Nmdar+ postsynapses (alpha_nmda > 0)
-        #    accrue slow NMDA conductance (0.0 from pure ACh, GABA, or histamine!).
-        #    Convert block-2 GluCla conductance scale to block-0 cation scale (~0.24x) when derived from block 2.
-        m_glu_nmda = m_single & is_glu_pre[pre_idx] & ((nt_block == 0) | (nt_block == 2)) & (alpha_nmda[post_idx] > 1e-4)
-        if np.any(m_glu_nmda):
-            gn_e = np.where(m_glu_nmda)[0]
-            scale_cat = np.where(nt_block[gn_e] == 2, 0.24, 1.0).astype(np.float32)
+        #    Use a strict 1-to-1 source block per postsynaptic target (`nt_block == 0` when `f_eglu > 0`,
+        #    else `nt_block == 2` scaled by 0.24x) so dual-sign glutamatergic edges never duplicate-sum in Block 3!
+        f_eglu_np = t.get("f_eglu", np.zeros(n, dtype=np.float32)).astype(np.float32)
+        use_blk0 = f_eglu_np[post_idx] > 1e-3
+        m_glu_nmda = (
+            m_single
+            & is_glu_pre[pre_idx]
+            & (alpha_nmda[post_idx] > 1e-4)
+            & (((nt_block == 0) & use_blk0) | ((nt_block == 2) & (~use_blk0)))
+        )
+        gn_e = np.where(m_glu_nmda)[0]
+        if len(gn_e) > 0:
+            fe_post = np.maximum(f_eglu_np[post_idx[gn_e]], 0.20)
+            gn_scale = (
+                np.where(nt_block[gn_e] == 0, 1.0 / fe_post, 0.24) * alpha_nmda[post_idx[gn_e]]
+            ).astype(np.float32)
             gn_rows = (3 * n + post_idx[gn_e]) * b + edge_b[gn_e]
+            gn_cols = indices[gn_e]
             row_parts.append(gn_rows)
-            col_parts.append(indices[gn_e])
-            val_parts.append(data[gn_e] * scale_cat * alpha_nmda[post_idx[gn_e]])
+            col_parts.append(gn_cols)
+            val_parts.append(data[gn_e] * gn_scale)
+        else:
+            gn_scale = np.empty(0, dtype=np.float32)
+            gn_rows = np.empty(0, dtype=np.int32)
+            gn_cols = np.empty(0, dtype=np.int32)
 
         all_r = np.concatenate(row_parts).astype(np.int32)
         all_c = np.concatenate(col_parts).astype(np.int32)
@@ -378,8 +519,7 @@ class MultiBranchDendriticTree:
         w_16.sort_indices()
         w_16.sum_duplicates()
 
-        # Build exact O(1) mapping `tri_pos -> branch_csr_pos` for all non-split w_tri edges
-        # Using vectorized searchsorted within each sorted CSR row of w_16!
+        # Build exact O(1) mapping `tri_pos -> branch_csr_pos` AND `tri_pos -> nmda_csr_pos` (Block 3!)
         w16_indptr = w_16.indptr.astype(np.int32)
         w16_indices = w_16.indices.astype(np.int32)
         tri_to_b_np = np.full(nnz_tri, -1, dtype=np.int64)
@@ -392,7 +532,21 @@ class MultiBranchDendriticTree:
             if loc < end and int(w16_indices[loc]) == c_b:
                 tri_to_b_np[int(orig_pos)] = loc
 
+        tri_to_nmda_np = np.full(nnz_tri, -1, dtype=np.int64)
+        tri_nmda_scale_np = np.zeros(nnz_tri, dtype=np.float32)
+        for k_idx, orig_pos in enumerate(gn_e):
+            r_n = int(gn_rows[k_idx])
+            c_n = int(gn_cols[k_idx])
+            start = int(w16_indptr[r_n])
+            end = int(w16_indptr[r_n + 1])
+            loc = start + int(np.searchsorted(w16_indices[start:end], c_n))
+            if loc < end and int(w16_indices[loc]) == c_n:
+                tri_to_nmda_np[int(orig_pos)] = loc
+                tri_nmda_scale_np[int(orig_pos)] = float(gn_scale[k_idx])
+
         self._tri_to_branch_pos: torch.Tensor = torch.from_numpy(tri_to_b_np).to(device=dev, dtype=torch.long)
+        self._tri_to_nmda_pos: torch.Tensor = torch.from_numpy(tri_to_nmda_np).to(device=dev, dtype=torch.long)
+        self._tri_nmda_scale: torch.Tensor = torch.from_numpy(tri_nmda_scale_np).to(device=dev, dtype=torch.float32)
         self.w_branch_spmv: torch.Tensor = torch.sparse_csr_tensor(
             torch.from_numpy(w16_indptr).to(device=dev, dtype=torch.int32),
             torch.from_numpy(w16_indices).to(device=dev, dtype=torch.int32),
@@ -408,7 +562,7 @@ class MultiBranchDendriticTree:
 
     @torch.no_grad()
     def sync_plastic_weights(self, tri_csr_pos: torch.Tensor, new_vals: torch.Tensor) -> None:
-        """Mirror in-place plastic CSR updates from `engine.w_tri_gpu` into `w_branch_spmv` (`< 15 us`)."""
+        """Mirror in-place plastic CSR updates from `engine.w_tri_gpu` into `w_branch_spmv` (Blocks 0..2 AND Block 3 NMDA!)."""
         if tri_csr_pos.numel() == 0:
             return
         b_pos = self._tri_to_branch_pos.index_select(0, tri_csr_pos)
@@ -417,6 +571,12 @@ class MultiBranchDendriticTree:
             self.w_branch_spmv.values().index_copy_(0, b_pos, new_vals)
         elif bool(valid.any().item()):
             self.w_branch_spmv.values().index_copy_(0, b_pos[valid], new_vals[valid])
+
+        n_pos = self._tri_to_nmda_pos.index_select(0, tri_csr_pos)
+        v_nmda = n_pos >= 0
+        if bool(v_nmda.any().item()):
+            sc = self._tri_nmda_scale.index_select(0, tri_csr_pos[v_nmda])
+            self.w_branch_spmv.values().index_copy_(0, n_pos[v_nmda], new_vals[v_nmda] * sc)
 
     def _alloc_buffers(self) -> None:
         dev = self.device
@@ -429,6 +589,12 @@ class MultiBranchDendriticTree:
         self.g_glucl_branch: torch.Tensor = torch.zeros((n, b), dtype=torch.float32, device=dev)
         self.g_nmda_branch: torch.Tensor = torch.zeros((n, b), dtype=torch.float32, device=dev)
         self.nmda_unblock: torch.Tensor = torch.zeros((n, b), dtype=torch.float32, device=dev)
+        self.m_cal_branch: torch.Tensor = torch.zeros((n, b), dtype=torch.float32, device=dev)
+        self.h_cal_branch: torch.Tensor = torch.ones((n, b), dtype=torch.float32, device=dev)
+        self.ca_branch: torch.Tensor = torch.full((n, b), float(self._engine.ca_i_rest), dtype=torch.float32, device=dev)
+        self.m_shal_branch: torch.Tensor = torch.zeros((n, b), dtype=torch.float32, device=dev)
+        self.h_shal_branch: torch.Tensor = torch.ones((n, b), dtype=torch.float32, device=dev)
+        self.i_nmda_tot_pA: torch.Tensor = torch.zeros((n, 1), dtype=torch.float32, device=dev)
         self.i_trunk_pA: torch.Tensor = torch.zeros((n, 1), dtype=torch.float32, device=dev)
 
         self._alpha_b: torch.Tensor = torch.zeros((n, b), dtype=torch.float32, device=dev)
@@ -514,9 +680,19 @@ class MultiBranchDendriticTree:
         self.g_glucl_branch.zero_()
         self.g_nmda_branch.zero_()
         self.nmda_unblock.zero_()
+        self.i_nmda_tot_pA.zero_()
         self.i_trunk_pA.zero_()
         self._alpha_b.copy_(self.v_branch_mV)
         self._beta_b.zero_()
+
+        p = self.params
+        self.ca_branch.fill_(float(eng.ca_i_rest))
+        mcl0 = torch.sigmoid((self.v_branch_mV - float(p["cal_v_half_mv"])) / float(p["cal_k_mv"]))
+        hcl0 = float(p["cal_cdi_k_uM"]) / (float(p["cal_cdi_k_uM"]) + self.ca_branch)
+        self.m_cal_branch.copy_(mcl0)
+        self.h_cal_branch.copy_(hcl0)
+        self.m_shal_branch.copy_(torch.sigmoid((self.v_branch_mV - eng.shal_v_half_m) * eng.shal_inv_k_m))
+        self.h_shal_branch.copy_(torch.sigmoid(-(self.v_branch_mV - eng.shal_v_half_h) * eng.shal_inv_k_h))
 
         self._ext_ge_b.zero_()
         self._ext_gi_b.zero_()
@@ -572,9 +748,16 @@ class MultiBranchDendriticTree:
         # 1. Single-SpMV segregated 4-pathway x 4-receptor propagation `(16N, D*N) @ (D*N, 1)`
         tri_16 = torch.sparse.mm(self.w_branch_spmv, eng.sp_stack).view(4, n, b)
 
-        q_nmda = math.exp(-(self.dt_ms * eng.q10_kin) / float(self.params["tau_nmda_ms"]))
+        p = self.params
+        dt_eff = self.dt_ms * eng.q10_kin
+        q_nmda = math.exp(-dt_eff / float(p["tau_nmda_ms"]))
+        q_cal_m = math.exp(-dt_eff / float(p["tau_cal_ms"]))
+        q_cal_cdi = math.exp(-dt_eff / float(p["tau_cal_cdi_ms"]))
+        q_ca_b = math.exp(-dt_eff / float(p["tau_ca_branch_ms"]))
+        mg_slope = self.nmda_mg_zdelta / max(15.0, float(eng.nernst_rtf))
+        gk_dend_mod_b = (float(p["branch_cap_total_frac"]) * eng._gk_dend_mod) * self.branch_cap_frac
 
-        # 2. TorchScript-fused Schur elimination + strictly glutamate-gated dNR1/dNR2 NMDA
+        # 2. TorchScript-fused 2-stage directed Schur tree + dNR1/dNR2 NMDA + Dmca1D plateau
         (
             v_preview,
             g_ach_n,
@@ -582,17 +765,28 @@ class MultiBranchDendriticTree:
             g_glucl_n,
             g_nmda_n,
             b_mg,
+            m_cal_n,
+            h_cal_n,
+            ca_b_n,
+            m_shal_n,
+            h_shal_n,
             alpha_b,
             beta_b,
             g_tree_eff,
             i_tree_rev,
             i_trunk_preview,
+            i_nmda_tot,
         ) = _fused_branch_schur_nmda_step(
             self.v_branch_mV,
             self.g_ach_branch,
             self.g_gaba_branch,
             self.g_glucl_branch,
             self.g_nmda_branch,
+            self.m_cal_branch,
+            self.h_cal_branch,
+            self.ca_branch,
+            self.m_shal_branch,
+            self.h_shal_branch,
             tri_16[0],
             tri_16[1],
             tri_16[2],
@@ -607,17 +801,36 @@ class MultiBranchDendriticTree:
             self.branch_g_ax_nS,
             self.inv_c_branch,
             self._g_nmda_cap,
+            self.gbar_cal_branch,
+            self.gbar_shal_branch,
+            self.dg_dsk_branch,
+            self.is_serial_t45,
             eng._v_d,
             eng.q_gaba_vec,
             eng.e_gaba_vec,
             eng.e_glucl_vec,
+            gk_dend_mod_b,
             eng.q_ach,
             eng.q_glucl,
             q_nmda,
             self.nmda_mg_coeff,
-            self.nmda_mg_slope,
-            self.nmda_v_th_mv,
-            self.nmda_inv_k_mv,
+            mg_slope,
+            q_cal_m,
+            q_cal_cdi,
+            float(p["cal_v_half_mv"]),
+            1.0 / float(p["cal_k_mv"]),
+            float(p["cal_cdi_k_uM"]),
+            q_ca_b,
+            float(eng.ca_i_rest),
+            self.nmda_ca_frac,
+            eng.q_ma,
+            eng.q_ha,
+            eng.shal_v_half_m,
+            eng.shal_inv_k_m,
+            eng.shal_v_half_h,
+            eng.shal_inv_k_h,
+            eng.e_ca,
+            eng.e_k,
             self.v_min_mv,
             self.v_max_mv,
             self.enable_nmda,
@@ -629,13 +842,21 @@ class MultiBranchDendriticTree:
         self.g_glucl_branch.copy_(g_glucl_n)
         self.g_nmda_branch.copy_(g_nmda_n)
         self.nmda_unblock.copy_(b_mg)
+        self.m_cal_branch.copy_(m_cal_n)
+        self.h_cal_branch.copy_(h_cal_n)
+        self.ca_branch.copy_(ca_b_n)
+        self.m_shal_branch.copy_(m_shal_n)
+        self.h_shal_branch.copy_(h_shal_n)
         self._alpha_b.copy_(alpha_b)
         self._beta_b.copy_(beta_b)
         self.i_trunk_pA.copy_(i_trunk_preview)
+        self.i_nmda_tot_pA.copy_(i_nmda_tot)
 
-        # 3. Publish exact Schur star-tree terms & summed neurotransmitter flux to `engine`
+        # 3. Publish exact Schur star-tree terms, NMDA inward current & summed neurotransmitter flux to `engine`
         eng._tree_g_eff.copy_(g_tree_eff)
         eng._tree_i_rev.copy_(i_tree_rev)
+        if hasattr(eng, "_tree_i_nmda_pA"):
+            eng._tree_i_nmda_pA.copy_(i_nmda_tot)
         eng._tree_d_ach.copy_(tri_16[0].sum(dim=1, keepdim=True))
         eng._tree_d_gaba.copy_(tri_16[1].sum(dim=1, keepdim=True))
         eng._tree_d_glucl.copy_(tri_16[2].sum(dim=1, keepdim=True))
@@ -698,8 +919,42 @@ class MultiBranchDendriticTree:
             "sim_time_ms": float(self._sim_time_ms),
         }
 
+    @torch.no_grad()
+    def substep_schur_25us(
+        self,
+        eng: MaleCNSEngine,
+        dt_sub_ms: float,
+        e_gaba_i: torch.Tensor,
+        e_glucl_i: torch.Tensor,
+        e_k_vec: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Evaluate exact high-frequency `dt_sub_ms` (`25 us`) Schur capacitive admittance `(g_tree_eff, i_tree_rev)` (zero SpMV!)."""
+        inv_c_sub = float(dt_sub_ms) / self.c_branch
+        mg_slope = self.nmda_mg_zdelta / max(15.0, float(eng.nernst_rtf))
+        if self.enable_nmda:
+            b_mg = torch.reciprocal(1.0 + self.nmda_mg_coeff * torch.exp(torch.clamp(-mg_slope * self.v_branch_mV, -20.0, 20.0)))
+            g_nmda_eff = self.g_nmda_branch * b_mg
+        else:
+            g_nmda_eff = torch.zeros_like(self.g_nmda_branch)
+        g_cal_b = self.gbar_cal_branch * (self.m_cal_branch * self.m_cal_branch) * self.h_cal_branch
+        g_shal_b = self.gbar_shal_branch * (self.m_shal_branch ** 3) * self.h_shal_branch
+        g_inh_cl = self.g_gaba_branch + self.g_glucl_branch
+        i_inh_cl = self.g_gaba_branch * e_gaba_i + self.g_glucl_branch * e_glucl_i
+        g_mem = self.g_l_branch + self.g_ach_branch + g_nmda_eff + 0.65 * g_inh_cl + g_cal_b + g_shal_b
+        i_rev = self.g_l_el_branch + 0.65 * i_inh_cl + g_cal_b * eng.e_ca + g_shal_b * e_k_vec
+        g_ax2 = 2.0 * self.branch_g_ax_nS
+        gamma_on = g_ax2 / torch.clamp(4.0 * self.branch_g_ax_nS + 0.35 * g_inh_cl, min=1e-6)
+        g_ax_veto = gamma_on * g_ax2
+        i_neck = (1.0 - gamma_on) * (0.35 * i_inh_cl)
+        inv_den = torch.reciprocal(1.0 + inv_c_sub * (g_mem + g_ax_veto))
+        self._alpha_b.copy_((self.v_branch_mV + inv_c_sub * (i_rev + i_neck)) * inv_den)
+        self._beta_b.copy_((inv_c_sub * g_ax_veto) * inv_den)
+        g_eff = torch.sum(g_ax_veto * (1.0 - self._beta_b), dim=1, keepdim=True)
+        i_eff = torch.sum(g_ax_veto * self._alpha_b + i_neck, dim=1, keepdim=True)
+        return g_eff, i_eff
+
     def state_dict(self) -> dict[str, Any]:
-        """Serialize complete multi-branch dendritic cable & NMDA state (pickle-free)."""
+        """Serialize complete multi-branch dendritic cable, Dmca1D plateau & NMDA state (pickle-free)."""
         return {
             "num_neurons": int(self.num_neurons),
             "n_branches": int(self.n_branches),
@@ -711,6 +966,12 @@ class MultiBranchDendriticTree:
             "g_glucl_branch": self.g_glucl_branch.detach().cpu().clone(),
             "g_nmda_branch": self.g_nmda_branch.detach().cpu().clone(),
             "nmda_unblock": self.nmda_unblock.detach().cpu().clone(),
+            "m_cal_branch": self.m_cal_branch.detach().cpu().clone(),
+            "h_cal_branch": self.h_cal_branch.detach().cpu().clone(),
+            "ca_branch": self.ca_branch.detach().cpu().clone(),
+            "m_shal_branch": self.m_shal_branch.detach().cpu().clone(),
+            "h_shal_branch": self.h_shal_branch.detach().cpu().clone(),
+            "i_nmda_tot_pA": self.i_nmda_tot_pA.detach().cpu().clone(),
             "i_trunk_pA": self.i_trunk_pA.detach().cpu().clone(),
             "_alpha_b": self._alpha_b.detach().cpu().clone(),
             "_beta_b": self._beta_b.detach().cpu().clone(),
@@ -737,6 +998,12 @@ class MultiBranchDendriticTree:
             "g_glucl_branch",
             "g_nmda_branch",
             "nmda_unblock",
+            "m_cal_branch",
+            "h_cal_branch",
+            "ca_branch",
+            "m_shal_branch",
+            "h_shal_branch",
+            "i_nmda_tot_pA",
             "i_trunk_pA",
             "_alpha_b",
             "_beta_b",
