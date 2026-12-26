@@ -1,0 +1,186 @@
+# FlyNet
+
+**A complete, living adult *Drosophila melanogaster* (`MaleCNS v1.0`, `164,587` neurons + `0.82 mg` `57-DOF` articulated `MuJoCo` body) wrapped in a 5-line plug-and-play Python SDK.**
+
+Hook **any input** (camera frames, 2D/3D game screens, stereo audio, odor plumes, wind, temperature, touch, natural sugar/bitter reinforcement) to **any output** (3D virtual treadmill walking, free-roaming terrain locomotion, wing songs, proboscis extension, escape jumps, custom descending-neuron channels, or any `Gymnasium` environment) — with zero backpropagation and zero hardcoded task assumptions.
+
+> Looking for a downstream experiment built on top of `FlyNet`? Check out our sister project, [FlyNet - Mania](https://github.com/cknisaac/flynetmania).
+
+---
+
+## Why FlyNet?
+
+Most embodied AI agents start as blank-slate neural networks trained from scratch with millions of gradient updates. **FlyNet starts with a real animal**: the complete single-specimen Janelia `MaleCNS v1.0` electron-microscopy connectome — optic lobes, central brain, intact neck connective (zero female-on-male neck stitching), and ventral nerve cord — paired with a biophysically scaled `0.820 mg` adult male 6-legged body.
+
+Out of the box, your digital fly already has:
+- **Real visual motion & looming detection** (`4,109` photoreceptors → `89,384` graded/spiking optic-lobe neurons → `9,200` Visual Projection Neurons with exact `MaleCNS` EM `ol_intrinsic → VPN` receptive fields).
+- **3D Janelia `.swc` & ROI multi-branch dendritic arbors with `Mg2+` NMDA spikes** (`2,998` 3D `.swc` hub skeletons + `88.4M`-row whole-CNS neuropil ROI parcellation into `4` electrotonic Rall cable branches/neuron with `dNR1/dNR2` NMDA supralinearity).
+- **An internal 360° heading compass with visual landmark learning** (`ER → EPG` anti-Hebbian ring plasticity in the Central Complex).
+- **Active stereo hearing** (Hopf-oscillator arista mechanics tuned to *Drosophila* courtship & acoustic bands).
+- **53-glomerulus olfaction, odor habituation & associative learning** (`4,064` Kenyon Cells, 5-zone subcellular Mushroom Body plasticity, `53,823` Pan-CNS plastic edges across `CX` / `AL` / `VNC`, `PAM` reward & `PPL1` punishment dopamine, and `DPM`/`Orb2` prion long-term memory consolidation).
+- **All 32 *Drosophila* neuropeptide GPCR systems** (burst-frequency Hill `n = 2` dense-core vesicle release + `2–60 s` peptidase decay across `sNPF`, `dNPF`, `PDF`, `AstA/C`, `MIP`, `SIFa`, `Tk`, `DH44/31`, `Lk`, `Proctolin`, `ITP`, `amn`, `dILP2/3/5`, `AKH`, and more).
+- **16-region glial `[K+]_o` buffering, `ATP`/lactate shuttle & `dFB/R5` homeostatic sleep** (`fly.sleep(seconds=...)` toggles the `Sandman` K2P sleep switch, clears `[K+]_o`, and restores `ATP`).
+- **Crop viscera, hunger/thirst hormones, heartbeat & 24h circadian clock** (microliter crop tank, `Piezo` `ENS` stretch satiety, `dILP` / `AKH` / `sNPF` state-dependent reward motivation, `PER/TIM` + `PDF` `s-LNv/DN1p` 24h clock, and dorsal-vessel cardiac hydraulics).
+- **57-DOF whole-body neuromechanics & Dickinson aerodynamics** (`42` leg DOFs + `3` neck gaze DOFs + `6` flapping/courtship wing DOFs + `2` vibrating halteres with real 3D Coriolis gyroscopes + `2` proboscis feeding DOFs + `2` abdomen DOFs).
+- **Optional `25 µs` `Para` `Na+` spike waveforms & ephaptic coupling** (`enable_subms_hh=True` for Hodgkin-Huxley action-potential broadening + sensillum/fascicle ephaptic fields).
+- **A built-in virtual optogenetics rig** (`CsChrimson` stimulation, `GtACR1` silencing, and live population electrophysiology).
+
+---
+
+## Quickstart (5 Lines)
+
+### Installation
+
+```bash
+git clone https://github.com/cknisaac/flynet.git
+cd flynet
+pip install -e .
+flynet-setup        # Downloads & caches the MaleCNS v1.0 tables (optional for lite_6k)
+```
+
+For `Gymnasium` wrapper support:
+
+```bash
+pip install -e ".[gym]"
+```
+
+### Run Your First Living Fly
+
+```python
+import numpy as np
+from flynet import FlyNet
+
+fly = FlyNet(preset="fast_75k", body="mujoco_treadmill", plasticity=True)
+frame = np.zeros((64, 128, 3), dtype=np.uint8)
+res = fly.step(vision=frame, odor={"apple_cider_vinegar": 0.8}, sugar=1.0)
+print(f"fwd={res.forward:.2f} turn={res.turn:.2f} heading={res.telemetry.cx_heading_rad:.2f} rad")
+fly.rest(seconds=2.0)  # Dark quiet rest -> DPM (5-HT) + Orb2 LTM consolidation
+```
+
+Need instant CPU iteration on a laptop without a GPU? Pass `preset="lite_6k"`:
+
+```python
+fly = FlyNet(preset="lite_6k", body="dn_direct", device="cpu")
+```
+
+---
+
+## 3 Connectome Presets
+
+Scale seamlessly from rapid laptop prototyping to the entire single-animal `MaleCNS v1.0` nervous system:
+
+| Preset | Traced Neurons | Optic Lobe | Hardware Target | Best For |
+| :--- | ---: | :--- | :--- | :--- |
+| **`full_malecns`** | **164,587** | Native EM (`4,109` R1–R8 → `89,384` graded/spiking optic lobe) | CUDA GPU (≥4 GB VRAM) | Publication-grade whole-CNS physiology, optogenetics, retinal-to-motor studies |
+| **`fast_75k`** *(default)* | **71,094** | Fast analytical GPU/CPU retina → native `9,200` EM VPNs | Entry-level GPU or desktop CPU | Closed-loop RL, VR arenas, rapid multi-episode conditioning |
+| **`lite_6k`** | **6,461** | Compact canonical retina + sensory → MB/CX/LAL → DN/VNC subcircuit | Any laptop CPU (~200+ sim-Hz) | Unit tests, starter examples, interactive game adapters in seconds |
+
+Inspect available presets and requirements at runtime with `from flynet import list_presets; print(list_presets())`.
+
+---
+
+## 4 Swappable Output Bodies
+
+Swap the organism's physical or headless actuator backend with one argument (`body=...`) without changing your brain or sensory code:
+
+| Body Mode | Description | Primary Outputs | Overhead |
+| :--- | :--- | :--- | :--- |
+| **`mujoco_treadmill`** *(default)* | `0.820 mg` `57-DOF` adult male fly (legs, neck, wings, halteres, proboscis, abdomen) tethered over a VR air-supported ball | `forward`, `turn`, `lateral`, `wing_left/right`, `proboscis_extension`, `body_pose["ball_rot_rad", "head_angles_rad", "haltere_coriolis_uN"]` | Moderate (3D physics, ~1,280 steps/s CPU) |
+| **`mujoco_terrain`** | Free-moving `0.820 mg` `57-DOF` male fly on 3D ground with `LTM` tarsal adhesion & Dickinson wing aerodynamics | `forward`, `turn`, `leg_contacts`, `wing_left/right`, `body_pose["pos_mm", "aero_lift_uN"]` | Moderate (3D physics, ~1,240 steps/s CPU) |
+| **`vnc_motor`** | Headless Ventral Nerve Cord motor-pool decoder (`387` classified leg MNs across `S/I/F` tiers, wings, proboscis, jump) | `forward`, `turn`, `wing_left/right`, `proboscis_extension`, `escape_jump`, `leg_flexion` | Very Low |
+| **`dn_direct`** | Ultra-fast direct readout of intact Descending Neurons (`1,314` DNs) + user-registered custom channels | `forward`, `turn`, `escape`, `freeze_halt`, `groom`, `custom_channels` | Minimal |
+
+---
+
+## Multi-Modal Input Ports & Natural Reinforcement
+
+Every argument to `fly.step(...)` is optional (`None` / `0.0` falls back to natural ambient resting physiology). You can pass keyword arguments directly or construct a `SensoryInput` dataclass:
+
+```python
+res = fly.step(
+    vision=rgb_or_gray_frame,             # (H, W) or (H, W, 3) image, or (2, 721) hex array
+    ocelli=[0.7, 0.8, 0.7],               # Optional (3,) dorsal sky irradiance (auto-derived if omitted)
+    audio=stereo_or_mono_chunk,           # (K,) or (K, 2) float32 @ 16 kHz -> Hopf arista -> JO-A/B
+    odor={"apple_cider_vinegar": 0.8},    # Named odors/glomeruli dict OR (51,) glomerulus vector
+    wind_vec=(0.15, 0.0),                 # (wx, wy) m/s airflow -> antennal JO-C/E
+    temperature_c=23.0,                   # °C (>= 35°C naturally recruits TrpA1 heat nociceptors)
+    humidity_rel=0.55,                    # [0, 1] -> VP4/VP5 hygrosensors
+    tactile=[0, 0, 0, 0, 0, 0],           # (6,) per-leg touch / substrate vibration
+    sugar=0.0,                            # Natural appetitive RL -> sweet Gr5a/Gr64f GRNs -> SEZ -> PAM DA
+    water=0.0,                            # Thirst-quenching RL -> ppk28 water GRNs -> SEZ -> PAM DA
+    bitter=0.0,                           # Natural aversive RL -> bitter Gr66a GRNs -> SEZ -> PPL1 DA
+    heat_nociception=0.0,                 # Pain RL -> ppk/TrpA1 nociceptors -> SEZ/AN -> PPL1 DA
+)
+```
+
+**Why natural reinforcement?** Instead of injecting synthetic loss gradients, `sugar`, `water`, `bitter`, and `heat_nociception` excite the fly's actual peripheral gustatory and nociceptive sensory neurons, which propagate through the Subesophageal Zone (`SEZ`) to drive `PAM` (`316` reward DANs) and `PPL1` (`16` punishment DANs). Eligibility traces at the `33,496` `KC → MBON` synapses update online via biologically grounded three-factor plasticity.
+
+---
+
+## Custom Readout Channels & Virtual Optogenetics
+
+Map any descending or motor neuron population to a named game/robotic control signal, and run live optogenetic perturbation experiments without touching simulator internals:
+
+```python
+# Map Giant Fiber (DNp01) activity directly to a custom output channel
+fly.register_output_channel("fire_key", query="DNp01", gain=1.0)
+
+# Virtual Optogenetics Rig
+fly.opto.stimulate("PAM", intensity_mw_mm2=1.2, opsin="CsChrimson")  # Photostimulate reward DANs
+fly.opto.silence("MBON_avoid", opsin="GtACR1")                       # Silence avoidance MBONs
+fly.opto.record("compass", "EPG")                                    # Record live EPG compass traces
+
+res = fly.step(odor={"apple_cider_vinegar": 0.8})
+print(res.motor.custom_channels["fire_key"])
+print(res.telemetry.recorded_traces["compass"].shape)
+
+fly.opto.clear()                 # Turn off all opsins & clear probes
+fly.rest(seconds=5.0)            # Offline DPM (5-HT) + Orb2 LTM consolidation
+fly.freeze_plasticity(True)      # Lock MB weights for evaluation
+fly.save("my_trained_fly.npz")   # Save learned synaptic state
+fly.load("my_trained_fly.npz")   # Restore trained fly later
+```
+
+---
+
+## Documentation & Starter Examples
+
+### Guides
+- **[Architecture Deep Dive (`docs/ARCHITECTURE.md`)](docs/ARCHITECTURE.md)** — Single-specimen `MaleCNS v1.0` anatomy, neurotransmitter sign repairs & co-transmission, `FlyCellAtlas` graded/spiking biophysics, Hopf arista hearing, 5-zone Mushroom Body + `Orb2` prion LTM, Central Complex heading, and `0.820 mg` Froude-scaled `MuJoCo` + 10-channel `FeCO` biomechanics.
+- **[Adapters & Cookbook (`docs/ADAPTERS_GUIDE.md`)](docs/ADAPTERS_GUIDE.md)** — How to wire `FlyNet` to 2D arcade games, 3D first-person steering, audio/timing tasks, robotic sensors, `Gymnasium` via `FlyGymAdapter`, and optogenetic lesion experiments.
+
+### Runnable Examples
+
+All 5 examples default to `--preset lite_6k` so they run in seconds on any CPU, and accept `--preset fast_75k` or `--preset full_malecns` to scale up:
+
+| Example | What It Demonstrates | Run Command |
+| :--- | :--- | :--- |
+| [`examples/01_quickstart_5_lines.py`](examples/01_quickstart_5_lines.py) | Minimal multi-sensory step & neural telemetry printout | `python examples/01_quickstart_5_lines.py` |
+| [`examples/02_vr_treadmill_steering.py`](examples/02_vr_treadmill_steering.py) | Moving visual bar in a `240°` panorama → `mujoco_treadmill` tracking & `EPG` heading | `python examples/02_vr_treadmill_steering.py` |
+| [`examples/03_odor_sugar_tmaze_rl.py`](examples/03_odor_sugar_tmaze_rl.py) | Associative olfactory T-maze (`sugar` vs `bitter`), `fly.rest()` consolidation & naive vs trained `MBON` valence | `python examples/03_odor_sugar_tmaze_rl.py` |
+| [`examples/04_courtship_song_audio.py`](examples/04_courtship_song_audio.py) | Stereo `167 Hz` / `35 ms` IPI pulse song → Hopf arista → `JO-A/B` → `aPN1/pC1/pIP10` wing extension & turning | `python examples/04_courtship_song_audio.py` |
+| [`examples/05_custom_game_adapter.py`](examples/05_custom_game_adapter.py) | Complete playable mini-game ("Fly Dodger & Nectar Chaser") using `register_output_channel` and `FlyGymAdapter` | `python examples/05_custom_game_adapter.py` |
+
+---
+
+## Scientific Foundation & Citations
+
+`FlyNet` stands on decades of open *Drosophila* connectomics, transcriptomics, physiology, and neuromechanics research:
+
+| Component | Key Source |
+| :--- | :--- |
+| **Single-Specimen Whole-CNS Connectome (`164,587` neurons)** | Berg, S. et al. / Janelia FlyEM & Cambridge, *MaleCNS v1.0* (`male-cns:v1.0`) — complete intact adult male brain, optic lobes, neck connective, and VNC. |
+| **Cell-Type Channel Kinetics & Ion-Channel Families** | Li, H. et al., *Fly Cell Atlas: A single-nucleus transcriptomic atlas of the adult fruit fly*, **Science** 375, eabk2432 (2022). |
+| **Dense-Core Vesicle (DCV) Neuropeptide Mapping** | *BANC* (Brain And Nerve Cord connectome & neuropeptide atlas; Bates, A. S. et al., 2024–2025). |
+| **Descending & VNC Premotor Control** | Stürner, T. et al., *Comparative connectomics of Drosophila descending and ascending neurons*, **Nature** (2025). |
+| **Dopamine Timing & KC→MBON Three-Factor Plasticity** | Handler, A. et al., *Distinct dopamine receptor pathways underlie the temporal sensitivity of associative learning*, **Cell** 178, 60–75 (2019). |
+| **Active Nonlinear Hopf-Oscillator Hearing** | Nadrowski, B., Martin, P. & Jülicher, F., *Active hair-bundle motility harnesses noise to operate near an optimum of mechanosensitivity* / Göpfert & Robert, *Drosophila* arista mechanics, **PNAS / Curr. Biol.** (2004–2005). |
+| **51-Glomerulus Olfactory Encoding** | Nagel, K. I. & Wilson, R. I., *Biophysical mechanisms underlying olfactory receptor neuron dynamics*, **Nature Neuroscience** 14, 208–216 (2011). |
+| **Leg Motor Unit Recruitment Tiers (`S/I/F`)** | Azevedo, A. W. et al., *A size principle for recruitment of Drosophila leg motor neurons*, **eLife** 9, e56754 (2020). |
+| **3D Biomechanical Body & Physics Engine** | Lobato-Rios, V. et al., *NeuroMechFly*, **Nature Methods** 19, 620–627 (2022); Wang-Chen, S. et al., *NeuroMechFly 2.0*, **Nature Methods** (2024); Todorov, E. et al., *MuJoCo* (2012). |
+
+---
+
+## License
+
+MIT License. Connectome data tables are sourced from openly released Janelia FlyEM (`MaleCNS v1.0`) and community datasets under their respective open-science licenses.

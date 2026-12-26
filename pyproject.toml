@@ -1,0 +1,43 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "flynet"
+version = "1.0.0"
+description = "Biologically grounded whole-organism adult Drosophila melanogaster (MaleCNS v1.0) spiking & graded connectome simulator with plug-and-play sensory, RL, optogenetic, and 3D biomechanical ports."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [
+    { name = "Isaac (@cknisaac)" }
+]
+keywords = [
+    "drosophila",
+    "connectome",
+    "malecns",
+    "spiking-neural-networks",
+    "computational-neuroscience",
+    "mujoco",
+    "embodied-ai",
+    "mushroom-body",
+    "neuroplasticity",
+]
+dependencies = [
+    "numpy>=1.24",
+    "scipy>=1.10",
+    "torch>=2.1",
+    "mujoco>=3.1",
+    "pyarrow>=14.0",
+    "pandas>=2.0",
+]
+
+[project.optional-dependencies]
+gym = ["gymnasium>=0.29"]
+dev = ["pytest>=7.4"]
+
+[project.scripts]
+flynet-setup = "flynet.data.loader:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

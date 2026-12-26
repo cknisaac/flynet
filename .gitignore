@@ -1,0 +1,36 @@
+# Large connectome & compiled binary caches (auto-downloaded via `python -m flynet.data.loader`)
+data/**/*.feather
+data/**/*.npz
+data/**/*.npy
+data/**/*.tsv
+data/**/*.parquet
+data/**/*.json
+data/**/*.swc
+data/**/*.gz
+
+# Checkpoints & run outputs (root-anchored so `src/flynet/outputs/` is tracked!)
+/checkpoints/
+/runs/
+/outputs/
+*.pt
+*.ckpt
+
+# Python / Packaging / Virtual Environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pydeps/
+build/
+dist/
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

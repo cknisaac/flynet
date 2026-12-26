@@ -1,0 +1,640 @@
+"""Physics-Free Headless VNC Motor Integrator (`HeadlessVNCMotorPort`) for FlyNet v1.0.
+
+Fast `1 ms` Hill-muscle force integrator over all 387 MaleCNS 6-leg motor neurons
+(6 legs x 7 pools x 3 Henneman tiers), wing steering/pulse motor pools, proboscis
+`MN9`, and Giant-Fiber (`DNp01` / `TTMn`) escape bursts — with ZERO MuJoCo overhead.
+
+Also runs a lightweight closed-loop virtual leg mechanics ODE (damped joint angle +
+stance load per leg) to generate authentic 10-channel `NOMPC/Piezo` proprioceptive
+conductances fed back into `engine.get_leg_sn_channels()` through a 5 ms ascending
+axon FIFO, keeping rhythmic VNC stepping reflexes alive even without 3D contact physics.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import math
+from typing import Any, Sequence
+
+import numpy as np
+
+from flynet.types import MotorOutput
+
+LEG_NAMES_6: tuple[str, ...] = ("T1_L", "T2_L", "T1_R", "T2_R", "T3_L", "T3_R")
+MN_POOL_NAMES: tuple[str, ...] = ("Tr_dep", "Tr_lev", "Ti_flex", "Ti_ext", "Ta_dep", "Ta_lev", "LTM")
+TIER_NAMES: tuple[str, ...] = ("slow", "intermediate", "fast")
+SENSORY_CHANNELS_10: tuple[str, ...] = (
+    "claw_flex",
+    "claw_ext",
+    "hook_flex",
+    "hook_ext",
+    "club",
+    "hp_cx",
+    "hp_tr",
+    "cs_load",
+    "tactile_ta",
+    "bristle",
+)
+
+NMJ_DELAY_MS = 5
+ASCENDING_SN_DELAY_MS = 5
+
+# Azevedo et al. (2020) 3-tier glutamatergic NMJ constants (matched to MuJoCoFlyBodyPort)
+_TIER_W = np.array([0.055, 0.235, 0.710], dtype=np.float64)
+_U0 = np.array([0.16, 0.30, 0.50], dtype=np.float64)
+_TAU_FAC_MS = np.array([90.0, 50.0, 18.0], dtype=np.float64)
+_TAU_REC_MS = np.array([75.0, 75.0, 35.0], dtype=np.float64)
+_FRAC_IIA = np.array([0.85, 0.50, 0.15], dtype=np.float64)
+_FRAC_IIB = np.array([0.15, 0.50, 0.85], dtype=np.float64)
+_CA_GAIN = np.array([0.3138, 0.280, 0.305], dtype=np.float64)
+_TAU_CA_MS = np.array([18.0, 7.5, 5.5], dtype=np.float64)
+_K50_CUBED = np.array([0.44, 0.44, 0.41], dtype=np.float64) ** 3
+_TAU_RISE_MS = np.array([24.0, 9.0, 4.2], dtype=np.float64)
+_TAU_FALL_MS = np.array([32.0, 9.0, 5.5], dtype=np.float64)
+_POOL_NEFF = np.array([
+    [3.0, 2.0, 1.5],  # Tr_dep
+    [4.0, 2.5, 1.5],  # Tr_lev
+    [5.0, 3.0, 2.0],  # Ti_flex
+    [1.0, 1.0, 1.0],  # Ti_ext
+    [4.0, 2.5, 1.5],  # Ta_dep_LTM
+    [2.0, 1.5, 1.0],  # Ta_lev
+], dtype=np.float64)
+_MUSCLE_MAX_FORCE_UN = np.array([365.0, 270.0, 154.0, 138.0, 166.0, 122.0], dtype=np.float64)
+
+_LEFT_LEGS = np.array([0, 1, 4], dtype=np.int64)   # T1_L, T2_L, T3_L
+_RIGHT_LEGS = np.array([2, 3, 5], dtype=np.int64)  # T1_R, T2_R, T3_R
+
+
+def _as_numpy_1d(arr: Any) -> np.ndarray:
+    if arr is None:
+        return np.empty(0, dtype=np.float64)
+    if hasattr(arr, "detach"):
+        return arr.detach().cpu().numpy().ravel()
+    return np.asarray(arr).ravel()
+
+
+def _resolve_query_indices(
+    engine: Any | None,
+    query: int | str | Sequence[int | str],
+    side: str | None = None,
+) -> np.ndarray:
+    if engine is None or not hasattr(engine, "resolve_indices"):
+        return np.empty(0, dtype=np.int64)
+    items = [query] if isinstance(query, (int, np.integer, str)) else list(query)
+    parts: list[np.ndarray] = []
+    for item in items:
+        try:
+            res = engine.resolve_indices(item, side=side)
+        except TypeError:
+            try:
+                res = engine.resolve_indices(item)
+            except Exception:
+                continue
+        except Exception:
+            continue
+        idx = _as_numpy_1d(res).astype(np.int64, copy=False)
+        if idx.size > 0:
+            parts.append(idx)
+    if not parts:
+        return np.empty(0, dtype=np.int64)
+    return np.unique(np.concatenate(parts))
+
+
+@dataclass
+class _CustomChannel:
+    name: str
+    query: int | str | Sequence[int | str]
+    side: str | None
+    tau_ms: float
+    gain: float
+    threshold: float | None
+    indices: np.ndarray
+    rate_hz: float = 0.0
+
+
+class HeadlessVNCMotorPort:
+    """Fast, physics-free 1 ms Hill-muscle VNC motor output port for FlyNet."""
+
+    def __init__(
+        self,
+        engine: Any | None = None,
+        octopamine: float = 0.35,
+        enable_proprioception: bool = True,
+        dt_ms: float = 1.0,
+        seed: int = 42,
+    ) -> None:
+        self.octopamine = float(np.clip(octopamine, 0.0, 1.0))
+        self.enable_proprioception = bool(enable_proprioception)
+        self.dt_ms = float(dt_ms)
+        self._seed = int(seed)
+
+        dt = self.dt_ms
+        self._stp_fac_dec = np.exp(-dt / _TAU_FAC_MS)
+        self._stp_rec_dec = np.exp(-dt / _TAU_REC_MS)
+        self._iia_dec = math.exp(-dt / 7.0)
+        self._iib_dec = math.exp(-dt / 2.8)
+        self._des_dec = math.exp(-dt / 24.0)
+        self._ca_dec = np.exp(-dt / _TAU_CA_MS)
+
+        self._engine: Any | None = None
+        self._mn_flat_idx = np.empty(0, dtype=np.int64)
+        self._mn_flat_dst = np.empty(0, dtype=np.int64)
+        self._sn_flat_idx = np.empty(0, dtype=np.int64)
+        self._sn_flat_ch = np.empty(0, dtype=np.int64)
+        self._sn_has_dups = False
+        self._sn_uniq_idx = np.empty(0, dtype=np.int64)
+        self._sn_uniq_inv = np.empty(0, dtype=np.int64)
+        self._eff_indices: dict[str, np.ndarray] = {}
+        self._eff_rates_hz: dict[str, float] = {}
+        self._custom_channels: dict[str, _CustomChannel] = {}
+
+        self._mn_buf = np.zeros((6, 6, 3), dtype=np.float64)
+        self._last_output = MotorOutput()
+
+        if engine is not None:
+            self.bind_engine(engine)
+        self.reset()
+
+    def bind_engine(self, engine: Any) -> None:
+        """Bind duck-typed engine for 6-leg MN pools, non-leg effectors, and SN channels."""
+        self._engine = engine
+
+        mn_idx_parts: list[np.ndarray] = []
+        mn_dst_parts: list[np.ndarray] = []
+        mn_pools = engine.get_leg_mn_pools() if hasattr(engine, "get_leg_mn_pools") else {}
+        for leg_i, leg in enumerate(LEG_NAMES_6):
+            leg_dict = mn_pools.get(leg, {}) if isinstance(mn_pools, dict) else {}
+            for p_i, pool in enumerate(MN_POOL_NAMES):
+                pool_dict = leg_dict.get(pool, {}) if isinstance(leg_dict, dict) else {}
+                dst_m = p_i if p_i < 4 else (4 if p_i in (4, 6) else 5)
+                for t_i, tier in enumerate(TIER_NAMES):
+                    raw = pool_dict.get(tier, ()) if isinstance(pool_dict, dict) else ()
+                    idx = _as_numpy_1d(raw).astype(np.int64, copy=False)
+                    if idx.size == 0:
+                        continue
+                    mn_idx_parts.append(idx)
+                    mn_dst_parts.append(np.full(idx.size, leg_i * 18 + dst_m * 3 + t_i, dtype=np.int64))
+        self._mn_flat_idx = np.concatenate(mn_idx_parts) if mn_idx_parts else np.empty(0, dtype=np.int64)
+        self._mn_flat_dst = np.concatenate(mn_dst_parts) if mn_dst_parts else np.empty(0, dtype=np.int64)
+
+        sn_idx_parts: list[np.ndarray] = []
+        sn_ch_parts: list[np.ndarray] = []
+        sn_map = engine.get_leg_sn_channels() if hasattr(engine, "get_leg_sn_channels") else {}
+        for leg_i, leg in enumerate(LEG_NAMES_6):
+            leg_sn = sn_map.get(leg, {}) if isinstance(sn_map, dict) else {}
+            for ch_i, ch in enumerate(SENSORY_CHANNELS_10):
+                raw = leg_sn.get(ch, ()) if isinstance(leg_sn, dict) else ()
+                idx = _as_numpy_1d(raw).astype(np.int64, copy=False)
+                if idx.size == 0:
+                    continue
+                sn_idx_parts.append(idx)
+                sn_ch_parts.append(np.full(idx.size, leg_i * 10 + ch_i, dtype=np.int64))
+        if sn_idx_parts:
+            self._sn_flat_idx = np.concatenate(sn_idx_parts)
+            self._sn_flat_ch = np.concatenate(sn_ch_parts)
+            uniq, inv = np.unique(self._sn_flat_idx, return_inverse=True)
+            self._sn_has_dups = uniq.size != self._sn_flat_idx.size
+            self._sn_uniq_idx = uniq
+            self._sn_uniq_inv = inv
+        else:
+            self._sn_flat_idx = np.empty(0, dtype=np.int64)
+            self._sn_flat_ch = np.empty(0, dtype=np.int64)
+            self._sn_has_dups = False
+            self._sn_uniq_idx = np.empty(0, dtype=np.int64)
+            self._sn_uniq_inv = np.empty(0, dtype=np.int64)
+
+        def _union(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+            if a.size == 0:
+                return b
+            if b.size == 0:
+                return a
+            return np.unique(np.concatenate([a, b]))
+
+        self._eff_indices = {
+            "escape": _resolve_query_indices(engine, ("DN_escape", "DNp01_GF", "DNp01", "TTMn")),
+            "halt": _resolve_query_indices(engine, ("DN_halt", "DNp09")),
+            "groom": _resolve_query_indices(engine, ("DN_groom", "aDN1", "aDN2", "DNg11")),
+            "backward": _resolve_query_indices(engine, ("DN_backward", "MDN")),
+            "steer_L": _union(
+                _resolve_query_indices(engine, ("DN_turn_L",)),
+                _resolve_query_indices(engine, ("DNa02", "DNa01", "DNg13"), side="L"),
+            ),
+            "steer_R": _union(
+                _resolve_query_indices(engine, ("DN_turn_R",)),
+                _resolve_query_indices(engine, ("DNa02", "DNa01", "DNg13"), side="R"),
+            ),
+            "wing_L": _union(
+                _resolve_query_indices(engine, ("DN_wing_L",)),
+                _resolve_query_indices(engine, ("pIP10", "dPR1", "b1", "b2", "iii1", "i1", "hg1", "hg2", "hg3", "DLMn", "DVMn"), side="L"),
+            ),
+            "wing_R": _union(
+                _resolve_query_indices(engine, ("DN_wing_R",)),
+                _resolve_query_indices(engine, ("pIP10", "dPR1", "b1", "b2", "iii1", "i1", "hg1", "hg2", "hg3", "DLMn", "DVMn"), side="R"),
+            ),
+            "per": _resolve_query_indices(engine, ("MN_PER", "MN9")),
+        }
+        self._eff_rates_hz = {k: 0.0 for k in self._eff_indices}
+
+        for ch in self._custom_channels.values():
+            ch.indices = _resolve_query_indices(engine, ch.query, side=ch.side)
+
+    def register_channel(
+        self,
+        name: str,
+        query: int | str | Sequence[int | str],
+        tau_ms: float = 15.0,
+        gain: float = 1.0,
+        threshold: float | None = None,
+        side: str | None = None,
+    ) -> np.ndarray:
+        """Bind arbitrary neurons/populations to `out.custom_channels[name]`."""
+        idx = _resolve_query_indices(self._engine, query, side=side)
+        self._custom_channels[name] = _CustomChannel(
+            name=name,
+            query=query,
+            side=side,
+            tau_ms=max(0.5, float(tau_ms)),
+            gain=float(gain),
+            threshold=None if threshold is None else float(threshold),
+            indices=idx,
+            rate_hz=0.0,
+        )
+        return idx.copy()
+
+    register_custom_channel = register_channel
+
+    def unregister_channel(self, name: str) -> None:
+        self._custom_channels.pop(name, None)
+
+    def list_channels(self) -> list[str]:
+        return list(self._custom_channels.keys())
+
+    def reset(self) -> None:
+        """Reset Hill muscle ODEs, virtual proprioception, and motor filters."""
+        shape = (6, 6, 3)
+        self._nmj_delay = np.zeros((NMJ_DELAY_MS, 6, 6, 3), dtype=np.float64)
+        self.stp_u = np.broadcast_to(_U0, shape).copy()
+        self.stp_r = np.ones(shape, dtype=np.float64)
+        self.g_iia = np.zeros(shape, dtype=np.float64)
+        self.g_iib = np.zeros(shape, dtype=np.float64)
+        self.des_iia = np.ones(shape, dtype=np.float64)
+        self.des_iib = np.ones(shape, dtype=np.float64)
+        self.calcium = np.zeros(shape, dtype=np.float64)
+        self.activation = np.zeros(shape, dtype=np.float64)
+        self.muscle_force_uN = np.zeros((6, 6), dtype=np.float64)
+
+        # Lightweight virtual leg kinematics for closed-loop synthetic proprioception
+        self._q_ft = np.zeros(6, dtype=np.float64)      # rad relative to 90 deg neutral
+        self._v_ft = np.zeros(6, dtype=np.float64)      # rad/s
+        self._q_cxtr = np.zeros(6, dtype=np.float64)    # rad
+        self._claw_hyst_deg = np.zeros(6, dtype=np.float64)
+        self._virt_load_uN = np.full(6, 1.34, dtype=np.float64)  # 8.04 µN / 6 legs at rest
+        self._prev_load_uN = self._virt_load_uN.copy()
+        self._dfdt_uN_s = np.zeros(6, dtype=np.float64)
+        self.g_mech_6x10 = np.zeros((6, 10), dtype=np.float64)
+        self._sn_delay = np.zeros((ASCENDING_SN_DELAY_MS, 6, 10), dtype=np.float64)
+
+        self._contacts = np.ones(6, dtype=bool)
+        self._forward_filt = 0.0
+        self._turn_filt = 0.0
+        self._lateral_filt = 0.0
+
+        for k in self._eff_rates_hz:
+            self._eff_rates_hz[k] = 0.0
+        for ch in self._custom_channels.values():
+            ch.rate_hz = 0.0
+
+        self.t_ms = 0
+        self._update_virtual_proprioception()
+        self._sn_delay[:] = self.g_mech_6x10[None, :, :]
+        self._last_output = self._build_motor_output()
+
+    def _extract_mn_from_spikes(self, spikes_1d: np.ndarray) -> np.ndarray:
+        buf = self._mn_buf
+        buf.fill(0.0)
+        n = spikes_1d.size
+        if n == 0 or self._mn_flat_idx.size == 0:
+            return buf
+        idx = self._mn_flat_idx
+        dst = self._mn_flat_dst
+        if idx.max() >= n:
+            mask = idx < n
+            idx = idx[mask]
+            dst = dst[mask]
+        if idx.size > 0:
+            buf[:] = np.bincount(dst, weights=spikes_1d[idx], minlength=108).reshape(6, 6, 3)
+        return buf
+
+    def _unpack_explicit_mn(self, mn_spikes: Any) -> np.ndarray:
+        buf = self._mn_buf
+        buf.fill(0.0)
+        if isinstance(mn_spikes, dict):
+            src = mn_spikes["pools"] if "pools" in mn_spikes and isinstance(mn_spikes["pools"], dict) else mn_spikes
+            mapping = {
+                "Tr_dep": 0, "Tr_lev": 1, "Ti_flex": 2, "Ti_ext": 3,
+                "Ta_dep": 4, "LTM": 4, "Ta_dep_LTM": 4, "Ta_lev": 5,
+            }
+            for k, m_i in mapping.items():
+                if k in src and src[k] is not None:
+                    arr = np.asarray(src[k], dtype=np.float64)
+                    if arr.shape == (6, 3):
+                        buf[:, m_i, :] += arr
+                    elif arr.shape == (6,):
+                        buf[:, m_i, 0] += 0.50 * arr
+                        buf[:, m_i, 1] += 0.30 * arr
+                        buf[:, m_i, 2] += 0.20 * arr
+            return buf
+
+        arr = np.asarray(mn_spikes, dtype=np.float64)
+        if arr.shape == (6, 7, 3):
+            buf[:, 0:4, :] = arr[:, 0:4, :]
+            buf[:, 4, :] = arr[:, 4, :] + arr[:, 6, :]
+            buf[:, 5, :] = arr[:, 5, :]
+        elif arr.shape == (6, 6, 3):
+            buf[:] = arr
+        elif arr.shape == (6, 2, 3):
+            flx, ext = arr[:, 0, :], arr[:, 1, :]
+            buf[:, 0, :] = 0.90 * flx
+            buf[:, 1, :] = 0.75 * ext
+            buf[:, 2, :] = 1.00 * flx
+            buf[:, 3, :] = 1.00 * ext
+            buf[:, 4, :] = 0.80 * flx
+            buf[:, 5, :] = 0.65 * ext
+        else:
+            raise ValueError(f"Unsupported mn_spikes shape {arr.shape}")
+        return buf
+
+    def _step_hill_muscles(self, incoming_6x6x3: np.ndarray, oa: float) -> None:
+        """Advance vectorized 3-tier STP + GluRIIA/IIB + Hill muscle ODE."""
+        dt = self.dt_ms
+        self.stp_u = _U0 + (self.stp_u - _U0) * self._stp_fac_dec
+        self.stp_r = 1.0 - (1.0 - self.stp_r) * self._stp_rec_dec
+
+        oa_rel = 1.0 + 0.28 * oa
+        q_rel = self.stp_u * self.stp_r * incoming_6x6x3 * oa_rel
+
+        has_sp = incoming_6x6x3 > 0.0
+        if np.any(has_sp):
+            frac = np.minimum(1.0, incoming_6x6x3 / _POOL_NEFF[None, :, :])
+            u_next = self.stp_u + _U0 * (1.0 - self.stp_u) * frac
+            r_next = np.maximum(0.05, self.stp_r * (1.0 - self.stp_u * frac))
+            self.stp_u = np.where(has_sp, u_next, self.stp_u)
+            self.stp_r = np.where(has_sp, r_next, self.stp_r)
+
+        self.des_iia = 1.0 - (1.0 - self.des_iia) * self._des_dec
+        self.des_iib = 1.0 - (1.0 - self.des_iib) * self._des_dec
+        self.g_iia = self.g_iia * self._iia_dec + self.des_iia * q_rel
+        self.g_iib = self.g_iib * self._iib_dec + self.des_iib * q_rel
+        if np.any(has_sp):
+            q_eff = np.minimum(q_rel, 2.5)
+            self.des_iia = np.maximum(0.25, self.des_iia * (1.0 - 0.015 * q_eff))
+            self.des_iib = np.maximum(0.20, self.des_iib * (1.0 - 0.07 * q_eff))
+
+        g_nmj = _FRAC_IIA * self.g_iia + _FRAC_IIB * self.g_iib
+        self.calcium *= self._ca_dec
+        self.calcium += (1.0 - self.calcium) * (1.0 - np.exp(-_CA_GAIN * g_nmj))
+        ca3 = self.calcium * self.calcium * self.calcium
+        a_inf = ca3 / (_K50_CUBED + ca3)
+
+        tau_fall_eff = _TAU_FALL_MS / (1.0 + 0.60 * oa)
+        a_rise = 1.0 - np.exp(-dt / _TAU_RISE_MS)
+        a_fall = 1.0 - np.exp(-dt / tau_fall_eff)
+        alpha = np.where(a_inf > self.activation, a_rise, a_fall)
+        self.activation += (a_inf - self.activation) * alpha
+
+        act_w = (self.activation * _TIER_W[None, None, :]).sum(axis=2)
+        self.muscle_force_uN[:] = act_w * _MUSCLE_MAX_FORCE_UN[None, :]
+
+    def _update_virtual_proprioception(self) -> None:
+        """Advance lightweight virtual joint mechanics and compute 10-ch SN conductances."""
+        dt_s = self.dt_ms * 0.001
+        f = self.muscle_force_uN  # (6, 6): Tr_dep, Tr_lev, Ti_flex, Ti_ext, Ta_dep_LTM, Ta_lev
+
+        # Damped virtual FTi & CxTr joint angles driven by antagonist muscle forces
+        ft_target = np.clip((f[:, 2] - f[:, 3]) / 120.0, -0.95, 0.95)
+        a_q = 1.0 - math.exp(-self.dt_ms / 14.0)
+        q_ft_new = self._q_ft + a_q * (ft_target - self._q_ft)
+        self._v_ft[:] = (q_ft_new - self._q_ft) / dt_s
+        self._q_ft[:] = q_ft_new
+
+        cx_target = np.clip((f[:, 0] - f[:, 1]) / 180.0, -0.75, 0.75)
+        self._q_cxtr += a_q * (cx_target - self._q_cxtr)
+
+        # Virtual stance load (µN): resting body weight share (~1.34 µN/leg) + active depression - levation
+        raw_load = np.maximum(0.0, 1.34 + 0.35 * f[:, 0] + 0.25 * f[:, 4] - 0.55 * f[:, 1] - 0.30 * f[:, 5])
+        inst_dfdt = (raw_load - self._prev_load_uN) / dt_s
+        self._prev_load_uN[:] = raw_load
+        self._virt_load_uN[:] = raw_load
+        a_df = 1.0 - math.exp(-self.dt_ms / 3.0)
+        self._dfdt_uN_s += a_df * (inst_dfdt - self._dfdt_uN_s)
+
+        # Hysteretic stance contact state
+        for i in range(6):
+            if self._contacts[i]:
+                if raw_load[i] < 0.35:
+                    self._contacts[i] = False
+            else:
+                if raw_load[i] > 0.75:
+                    self._contacts[i] = True
+
+        # 10-channel NOMPC/Piezo receptor conductances (nS)
+        theta_fti_deg = 90.0 - np.degrees(self._q_ft)
+        a_h = 1.0 - math.exp(-self.dt_ms / 300.0)
+        self._claw_hyst_deg += a_h * (8.5 * np.tanh(self._v_ft / 1.8) - self._claw_hyst_deg)
+        theta_eff = theta_fti_deg - self._claw_hyst_deg
+
+        g = self.g_mech_6x10
+        g[:, 0] = 1.48 / (1.0 + np.exp((theta_eff - 76.5) / 14.5))
+        g[:, 1] = 1.48 / (1.0 + np.exp((103.5 - theta_eff) / 14.5))
+        v_flx = np.maximum(0.0, self._v_ft) ** 1.2
+        v_ext = np.maximum(0.0, -self._v_ft) ** 1.2
+        g[:, 2] = 1.85 * (v_flx / (3.2 ** 1.2 + v_flx))
+        g[:, 3] = 1.85 * (v_ext / (3.2 ** 1.2 + v_ext))
+        club_in = np.abs(self._v_ft) / 6.0 + np.abs(self._dfdt_uN_s) / 4000.0
+        club_p = club_in ** 1.1
+        g[:, 4] = 2.20 * (club_p / (0.45 ** 1.1 + club_p))
+        cx_deg = np.degrees(self._q_cxtr)
+        g[:, 5] = 1.75 / (1.0 + np.exp(-(np.abs(cx_deg) - 22.0) / 4.5))
+        g[:, 6] = 1.75 / (1.0 + np.exp(-(cx_deg - 24.0) / 5.5))
+        s_cs = np.maximum(0.0, raw_load + 0.012 * self._dfdt_uN_s)
+        g[:, 7] = 2.00 * (s_cs / (20.0 + s_cs))
+        s_ta = np.abs(self._dfdt_uN_s) / 2500.0 + 0.35 * (raw_load / (8.0 + raw_load))
+        g[:, 8] = 1.90 * (s_ta / (0.35 + s_ta))
+        s_br = 0.025 + np.abs(self._v_ft) / 15.0 + 0.08 * (raw_load / (20.0 + raw_load))
+        g[:, 9] = 1.40 * (s_br / (1.0 + s_br))
+
+    def _inject_delayed_proprioception(self, engine: Any | None) -> None:
+        slot = self.t_ms % ASCENDING_SN_DELAY_MS
+        delayed_g = self._sn_delay[slot].copy()
+        self._sn_delay[slot] = self.g_mech_6x10
+
+        eng = engine if engine is not None else self._engine
+        if not self.enable_proprioception or eng is None or not hasattr(eng, "add_external_conductance"):
+            return
+        if self._sn_flat_idx.size == 0:
+            return
+
+        g_vec = delayed_g.ravel()[self._sn_flat_ch].astype(np.float32, copy=False)
+        if not self._sn_has_dups:
+            eng.add_external_conductance(self._sn_flat_idx, g_exc_nS=g_vec)
+        else:
+            sum_g = np.zeros(self._sn_uniq_idx.size, dtype=np.float32)
+            np.add.at(sum_g, self._sn_uniq_inv, g_vec)
+            eng.add_external_conductance(self._sn_uniq_idx, g_exc_nS=sum_g)
+
+    def _update_effectors_and_custom(self, spikes_1d: np.ndarray) -> None:
+        alpha_eff = 1.0 - math.exp(-self.dt_ms / 15.0)
+        n = spikes_1d.size
+        for name, idx in self._eff_indices.items():
+            if idx.size == 0 or n == 0:
+                self._eff_rates_hz[name] *= (1.0 - alpha_eff)
+                continue
+            valid = idx[idx < n]
+            inst_hz = (float(np.sum(spikes_1d[valid])) / valid.size) * 1000.0 if valid.size > 0 else 0.0
+            self._eff_rates_hz[name] += alpha_eff * (inst_hz - self._eff_rates_hz[name])
+
+        for ch in self._custom_channels.values():
+            alpha = 1.0 - math.exp(-self.dt_ms / ch.tau_ms)
+            if ch.indices.size == 0 or n == 0:
+                ch.rate_hz *= (1.0 - alpha)
+            else:
+                valid = ch.indices[ch.indices < n]
+                inst_hz = (float(np.sum(spikes_1d[valid])) / valid.size) * 1000.0 if valid.size > 0 else 0.0
+                ch.rate_hz += alpha * (inst_hz - ch.rate_hz)
+
+    def _build_motor_output(self) -> MotorOutput:
+        f = self.muscle_force_uN
+        # Per-leg net downward/stance power-stroke drive normalized to [0, 1]
+        leg_power = np.maximum(
+            0.0,
+            0.45 * f[:, 0] + 0.35 * f[:, 2] + 0.25 * f[:, 4] - 0.35 * f[:, 1] - 0.15 * f[:, 5],
+        )
+        leg_flex_norm = np.tanh(leg_power / 65.0).astype(np.float32)
+
+        p_left = float(np.mean(leg_power[_LEFT_LEGS]))
+        p_right = float(np.mean(leg_power[_RIGHT_LEGS]))
+
+        def _norm_eff(key: str, scale_hz: float = 80.0) -> float:
+            r = self._eff_rates_hz.get(key, 0.0)
+            return float(np.clip(1.0 - math.exp(-r / scale_hz), 0.0, 1.0)) if r > 0.0 else 0.0
+
+        back_drive = _norm_eff("backward", 60.0)
+        halt_drive = _norm_eff("halt", 60.0)
+        steer_l = _norm_eff("steer_L", 70.0)
+        steer_r = _norm_eff("steer_R", 70.0)
+
+        # Forward: bilateral tripod power-stroke minus backward retreat, attenuated by halt
+        fwd_raw = math.tanh(0.5 * (p_left + p_right) / 55.0) - 0.65 * back_drive
+        fwd_raw *= (1.0 - 0.85 * halt_drive)
+        fwd_target = float(np.clip(fwd_raw, -0.5, 1.0))
+
+        # Turn in [-1, +1] (<0 left, >0 right):
+        # Left legs pushing harder (p_left > p_right) OR right steering DN (steer_r > steer_l) -> turn > 0 (right)
+        leg_asym = math.tanh((p_left - p_right) / 40.0)
+        dn_asym = steer_r - steer_l
+        turn_target = float(np.clip(0.70 * leg_asym + 0.55 * dn_asym, -1.0, 1.0))
+
+        # Lateral strafe in [-1, +1] from middle-leg (T2_L vs T2_R) depression asymmetry
+        lat_target = float(np.clip(math.tanh((f[1, 0] - f[3, 0]) / 70.0), -1.0, 1.0))
+
+        a_out = 1.0 - math.exp(-self.dt_ms / 12.0)
+        self._forward_filt += a_out * (fwd_target - self._forward_filt)
+        self._turn_filt += a_out * (turn_target - self._turn_filt)
+        self._lateral_filt += a_out * (lat_target - self._lateral_filt)
+
+        custom_out: dict[str, float] = {}
+        for name, ch in self._custom_channels.items():
+            val = ch.gain * (ch.rate_hz / 100.0)
+            if ch.threshold is not None:
+                val = 1.0 if val >= ch.threshold else 0.0
+            custom_out[name] = float(val)
+
+        return MotorOutput(
+            forward=float(self._forward_filt),
+            turn=float(self._turn_filt),
+            lateral=float(self._lateral_filt),
+            escape_jump=_norm_eff("escape", 50.0),
+            freeze_halt=halt_drive,
+            groom=_norm_eff("groom", 60.0),
+            wing_left=_norm_eff("wing_L", 80.0),
+            wing_right=_norm_eff("wing_R", 80.0),
+            proboscis_extension=_norm_eff("per", 60.0),
+            leg_flexion=leg_flex_norm,
+            leg_contacts=self._contacts.copy(),
+            joint_angles_rad=None,
+            body_pose={},
+            custom_channels=custom_out,
+        )
+
+    def step_1ms(
+        self,
+        spikes: Any | None = None,
+        *,
+        engine: Any | None = None,
+        octopamine: float | None = None,
+        mn_spikes: Any | None = None,
+        inject_proprioception: bool = True,
+    ) -> MotorOutput:
+        """Advance headless Hill-muscle VNC integrator and virtual proprioception by 1 ms."""
+        oa = self.octopamine if octopamine is None else float(np.clip(octopamine, 0.0, 1.0))
+
+        spikes_1d = np.empty(0, dtype=np.float64)
+        if mn_spikes is not None:
+            counts = self._unpack_explicit_mn(mn_spikes)
+        elif isinstance(spikes, dict) or (
+            isinstance(spikes, np.ndarray) and spikes.ndim == 3 and spikes.shape[0] == 6
+        ):
+            counts = self._unpack_explicit_mn(spikes)
+        else:
+            spikes_1d = _as_numpy_1d(spikes).astype(np.float64, copy=False)
+            counts = self._extract_mn_from_spikes(spikes_1d)
+
+        slot = self.t_ms % NMJ_DELAY_MS
+        incoming = self._nmj_delay[slot].copy()
+        self._nmj_delay[slot] = counts
+
+        self._step_hill_muscles(incoming, oa)
+        self.t_ms += 1
+        self._update_virtual_proprioception()
+        if inject_proprioception:
+            self._inject_delayed_proprioception(engine)
+        self._update_effectors_and_custom(spikes_1d)
+        self._last_output = self._build_motor_output()
+        return self._last_output
+
+    def step(
+        self,
+        spikes: Any | None = None,
+        *,
+        dt_ms: float = 1.0,
+        engine: Any | None = None,
+        octopamine: float | None = None,
+        mn_spikes: Any | None = None,
+        inject_proprioception: bool = True,
+    ) -> MotorOutput:
+        if isinstance(spikes, np.ndarray) and spikes.ndim == 2:
+            out = self._last_output
+            for t in range(spikes.shape[0]):
+                out = self.step_1ms(
+                    spikes[t],
+                    engine=engine,
+                    octopamine=octopamine,
+                    inject_proprioception=inject_proprioception,
+                )
+            return out
+        n_steps = max(1, int(round(dt_ms)))
+        out = self._last_output
+        for _ in range(n_steps):
+            out = self.step_1ms(
+                spikes,
+                engine=engine,
+                octopamine=octopamine,
+                mn_spikes=mn_spikes,
+                inject_proprioception=inject_proprioception,
+            )
+        return out
+
+    def read_output(self) -> MotorOutput:
+        return self._last_output
+
+    def get_sensory_conductances(self) -> np.ndarray:
+        return self.g_mech_6x10.copy()

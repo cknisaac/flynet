@@ -1,0 +1,2553 @@
+"""3D MuJoCo Biomechanical Fly Body Port (`MuJoCoFlyBodyPort`) for FlyNet v1.0.
+
+Implements an anatomically scaled **adult male `0.820 mg` 57-DOF whole-body
+*Drosophila melanogaster*** (42 leg DOFs + 15 articulated head/wing/haltere/
+proboscis/abdomen DOFs) in Froude-accurate physical units:
+  - Length : 1 mm  (1e-3 m)
+  - Mass   : 1 g   (1e-3 kg; 1 mg = 1e-3)
+  - Time   : 1 s   (dt = 0.0005 s; 2 substeps per 1 ms biological step)
+  - Gravity: (0, 0, -9810.0) mm/s^2 (exact 1.0 g)
+  - Force  : 1 g * mm / s^2 = 1 µN (exact native MuJoCo `<touch>` sensor output)
+  - Torque : 1 µN * mm
+
+Two swappable 3D physics arenas:
+  - ``"mujoco_treadmill"``: Tethered fly standing on an air-cushioned floating 3D
+    spherical foam ball (45 mg, R = 6.0 mm, 3-DOF ball joint). 6-leg stepping
+    physically spins the ball via tarsal friction to produce virtual ``forward``
+    (mm/s), ``turn`` (rad/s; <0 left, >0 right), and ``lateral`` (mm/s).
+  - ``"mujoco_terrain"``: Free-moving 6-legged 0.820 mg fly (6-DOF free root joint)
+    on a flat ground plane with switchable ``LTM``-driven tarsal claw/pulvillus
+    adhesion, Dickinson (1999) aerodynamic forces, 3D thorax pose, and ground forces.
+
+Includes:
+  - 7 anatomical DOFs & actuators per leg (42 total) across
+    ``("T1_L", "T2_L", "T1_R", "T2_R", "T3_L", "T3_R")``
+  - 15 non-leg articulated organ DOFs & actuators (57 articulated DOFs total):
+      * 3-DOF head & cervical neck (``neck_yaw``, ``neck_pitch``, ``neck_roll``)
+        with Prosternal Organ (PO) hair-plate proprioception & gaze stabilization
+      * 2 x 3-DOF wings (``wing_L/R`` stroke, deviation, pitch) with Dickinson,
+        Lehmann & Sane (1999 Science) quasi-steady translational + rotational
+        aerodynamics, 167 Hz courtship song, and wing campaniform sensilla (wCS)
+      * 2 vibrating ~195 Hz halteres (``haltere_L``, ``haltere_R``) computing 3D
+        Coriolis gyroscope forces, haltere campaniform sensilla (hCS) feedback,
+        and fast vestibulo-cervical neck gaze stabilization
+      * 2-DOF feeding proboscis (``proboscis_rostrum``, ``proboscis_haustellum``)
+        driven by ``MN9`` (``MN_PER``) & haustellum MNs
+      * 2-DOF male abdomen (``abdomen_pitch``, ``abdomen_yaw``) for counter-balance
+        and male courtship abdominal flexion
+  - Ache & Matheson (2013) nonlinear passive cuticular spring-damping recoil
+  - Azevedo et al. (2020) 3-tier (slow / intermediate / fast) ``GluRIIA/IIB``
+    Hill-type muscle force hierarchy (~57.9x fast:slow single-spike twitch ratio)
+  - Causal 5 ms efferent NMJ conduction FIFO & 5 ms ascending proprioceptive FIFO
+  - Closed-loop 10-channel leg + 6-channel organ (PO/wCS/hCS) mechanosensors
+    injected into ``MaleCNS`` every 1 ms
+  - Optional ``render_camera(...)`` via ``mujoco.Renderer`` and custom readout channels
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import math
+from typing import Any, Literal, Sequence
+
+import mujoco
+import numpy as np
+
+from flynet.types import MotorOutput
+
+# ---------------------------------------------------------------------------
+# Canonical Constants (MaleCNS v1.0 Adult Male 0.820 mg Biomechanical Standard)
+# ---------------------------------------------------------------------------
+
+LEG_NAMES_6: tuple[str, ...] = ("T1_L", "T2_L", "T1_R", "T2_R", "T3_L", "T3_R")
+MN_POOL_NAMES: tuple[str, ...] = ("Tr_dep", "Tr_lev", "Ti_flex", "Ti_ext", "Ta_dep", "Ta_lev", "LTM")
+MUSCLE_NAMES: tuple[str, ...] = ("Tr_dep", "Tr_lev", "Ti_flex", "Ti_ext", "Ta_dep_LTM", "Ta_lev")
+TIER_NAMES: tuple[str, ...] = ("slow", "intermediate", "fast")
+JOINT_PREFIXES_7: tuple[str, ...] = (
+    "thc_yaw_",
+    "thc_pitch_",
+    "thc_roll_",
+    "coxa_pitch_",
+    "cxtr_roll_",
+    "femur_tibia_",
+    "tibia_tarsus_",
+)
+SENSORY_CHANNELS_10: tuple[str, ...] = (
+    "claw_flex",   # 0: SNpp50 tonic flexion position + hysteresis
+    "claw_ext",    # 1: SNpp51 tonic extension position + hysteresis
+    "hook_flex",   # 2: SNpp41 half-wave rectified flexion velocity
+    "hook_ext",    # 3: SNpp39 half-wave rectified extension velocity
+    "club",        # 4: tonotopic Club vibration (100-400 Hz) + movement
+    "hp_cx",       # 5: SNpp45 coxal hair-plate joint limit
+    "hp_tr",       # 6: SNpp52 trochanteral hair-plate limit
+    "cs_load",     # 7: campaniform sensilla cuticular strain (F_n + dF/dt)
+    "tactile_ta",  # 8: tarsal touch onset/hold
+    "bristle",     # 9: leg bristle sweep/touch baseline
+)
+
+ORGAN_JOINT_NAMES_15: tuple[str, ...] = (
+    "neck_yaw",
+    "neck_pitch",
+    "neck_roll",
+    "wing_L_stroke",
+    "wing_L_dev",
+    "wing_L_pitch",
+    "wing_R_stroke",
+    "wing_R_dev",
+    "wing_R_pitch",
+    "haltere_L",
+    "haltere_R",
+    "proboscis_rostrum",
+    "proboscis_haustellum",
+    "abdomen_pitch",
+    "abdomen_yaw",
+)
+ORGAN_SENSORY_CHANNELS_6: tuple[str, ...] = (
+    "po_neck_L",   # 0: Left Prosternal Organ (PO/CO) neck hair-plate proprioceptor
+    "po_neck_R",   # 1: Right Prosternal Organ (PO/CO) neck hair-plate proprioceptor
+    "wcs_wing_L",  # 2: Left wing-base campaniform sensilla (wCS) aerodynamic strain
+    "wcs_wing_R",  # 3: Right wing-base campaniform sensilla (wCS) aerodynamic strain
+    "hcs_halt_L",  # 4: Left haltere campaniform sensilla (hCS) Coriolis gyroscope strain
+    "hcs_halt_R",  # 5: Right haltere campaniform sensilla (hCS) Coriolis gyroscope strain
+)
+_ORGAN_BODY_NAMES: tuple[str, ...] = (
+    "thorax",
+    "head",
+    "abdomen",
+    "wing_L",
+    "wing_R",
+    "haltere_L",
+    "haltere_R",
+    "proboscis_rostrum",
+    "proboscis_haustellum",
+)
+
+NMJ_DELAY_MS = 5
+ASCENDING_SN_DELAY_MS = 5
+FLY_MASS_TARGET_MG = 0.820
+
+# Adult male 0.8200 mg mass budget (0.7300 mg articulated non-leg body + 0.0900 mg 6 legs = exact 0.8200 mg)
+BODY_MASS_MG: dict[str, float] = {
+    "thorax": 0.3400,                # Indirect flight-muscle thorax (sums w/ organs to exact 0.7300 mg)
+    "head": 0.0950,                  # 3-DOF articulated head, compound eyes & antennae
+    "abdomen": 0.2850,               # 2-DOF articulated male abdomen
+    "wing_L": 0.0040,                # 3-DOF left wing
+    "wing_R": 0.0040,                # 3-DOF right wing
+    "haltere_L": 0.0004,             # 1-DOF left clubbed haltere gyroscope
+    "haltere_R": 0.0004,             # 1-DOF right clubbed haltere gyroscope
+    "proboscis_rostrum": 0.0007,     # 2-DOF proboscis rostrum (0.0007 + 0.0005 = 0.0012 mg)
+    "proboscis_haustellum": 0.0005,  # 2-DOF proboscis haustellum & labellum
+}
+
+# Dickinson, Lehmann & Sane (1999 Science) adult male Drosophila aerodynamic constants (mm / g / s -> µN)
+_RHO_AIR_G_MM3 = 1.225e-6          # 1.225 kg/m^3 == 1.225e-6 g/mm^3
+_WING_SPAN_MM = 2.35               # Adult male Drosophila wing length R
+_WING_CHORD_MM = 0.72              # Mean aerodynamic chord c_bar
+_WING_AREA_MM2 = _WING_SPAN_MM * _WING_CHORD_MM  # 1.692 mm^2 per wing
+_WING_R2_MM = 0.56 * _WING_SPAN_MM               # 2nd moment of area radius (1.316 mm)
+_WING_RCP_MM = 0.65 * _WING_SPAN_MM              # Center of pressure radius (1.5275 mm)
+_WING_C_ROT = 1.55                 # Dickinson (1999) Kramer rotational circulation coefficient
+_WING_STROKE_TILT_RAD = math.radians(14.0)
+
+# Haltere gyroscope geometry (30 deg posterior cant per Pringle 1948 / Nalbach 1993)
+_HALTERE_KNOB_MASS_G = 0.00034e-3  # 85% of 0.0004 mg haltere mass concentrated in distal club
+_HALTERE_KNOB_R_MM = 0.30          # Effective knob radius from metathoracic hinge
+_HALTERE_CANT_RAD = math.radians(30.0)
+_HALTERE_U_L = np.array([-math.sin(_HALTERE_CANT_RAD), math.cos(_HALTERE_CANT_RAD), 0.0], dtype=np.float64)
+_HALTERE_U_R = np.array([-math.sin(_HALTERE_CANT_RAD), -math.cos(_HALTERE_CANT_RAD), 0.0], dtype=np.float64)
+_Z_HAT = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+LEG_SEGMENT_MASS_MG: dict[str, dict[str, float]] = {
+    "T1": {"coxa": 0.0025, "femur": 0.0052, "tibia": 0.0034, "tarsus": 0.0019},  # 0.0130 mg/leg
+    "T2": {"coxa": 0.0029, "femur": 0.0060, "tibia": 0.0039, "tarsus": 0.0022},  # 0.0150 mg/leg
+    "T3": {"coxa": 0.0033, "femur": 0.0068, "tibia": 0.0045, "tarsus": 0.0024},  # 0.0170 mg/leg
+}
+# Adult male CT-scaled segment lengths (mm): strictly T1 < T2 < T3
+SEGMENT_LENGTHS_MM: dict[str, dict[str, float]] = {
+    "T1": {"coxa": 0.170, "femur": 0.610, "tibia": 0.515, "tarsus": 0.425, "total": 1.720},
+    "T2": {"coxa": 0.207, "femur": 0.677, "tibia": 0.640, "tarsus": 0.526, "total": 2.050},
+    "T3": {"coxa": 0.244, "femur": 0.790, "tibia": 0.827, "tarsus": 0.620, "total": 2.481},
+}
+
+# Kinematic resting posture per leg pair:
+#   - Exact 90.0 deg internal FTi angle (femur_deg - tibia_deg = 90 deg)
+#   - All 6 tarsus tips sit at identical z_rel (~ -0.795 mm below socket) on flat ground!
+_LEG_GEOM_SPEC: dict[str, dict[str, float]] = {
+    "T1": {
+        "coxa_deg": -75.0,
+        "femur_deg": 25.0,
+        "tibia_deg": -65.0,
+        "tarsus_deg": -78.0,
+        "r_coxa": 0.044,
+        "r_femur": 0.042,
+        "r_tibia": 0.031,
+        "r_tarsus": 0.022,
+        "r_tip": 0.042,
+    },
+    "T2": {
+        "coxa_deg": -72.0,
+        "femur_deg": 38.0,
+        "tibia_deg": -52.0,
+        "tarsus_deg": -76.0,
+        "r_coxa": 0.048,
+        "r_femur": 0.045,
+        "r_tibia": 0.033,
+        "r_tarsus": 0.024,
+        "r_tip": 0.042,
+    },
+    "T3": {
+        "coxa_deg": -65.0,
+        "femur_deg": 45.0,
+        "tibia_deg": -45.0,
+        "tarsus_deg": -63.0,
+        "r_coxa": 0.051,
+        "r_femur": 0.048,
+        "r_tibia": 0.035,
+        "r_tarsus": 0.026,
+        "r_tip": 0.044,
+    },
+}
+
+# (leg_name, seg_type, side_sign [+1 left / -1 right], socket_xyz_mm, yaw_deg, rgba)
+LEG_LAYOUT: tuple[tuple[str, str, float, tuple[float, float, float], float, str], ...] = (
+    ("T1_L", "T1", +1.0, (0.32, +0.22, -0.16), +45.0, "0.18 0.82 0.66 1"),
+    ("T2_L", "T2", +1.0, (-0.02, +0.26, -0.16), +90.0, "0.22 0.60 0.94 1"),
+    ("T1_R", "T1", -1.0, (0.32, -0.22, -0.16), -45.0, "0.94 0.72 0.20 1"),
+    ("T2_R", "T2", -1.0, (-0.02, -0.26, -0.16), -90.0, "0.92 0.34 0.50 1"),
+    ("T3_L", "T3", +1.0, (-0.34, +0.22, -0.16), +135.0, "0.52 0.76 0.36 1"),
+    ("T3_R", "T3", -1.0, (-0.34, -0.22, -0.16), -135.0, "0.78 0.50 0.28 1"),
+)
+
+DEFAULT_MUJOCO_CFG: dict[str, float] = {
+    "timestep_s": 0.0005,          # 2 x 0.5 ms substeps per 1 ms biological step
+    "substeps_per_ms": 2,
+    "ball_radius_mm": 6.0,         # Standard Janelia 12 mm diameter floating foam ball
+    "ball_mass_mg": 45.0,          # Standard 45 mg styrofoam sphere
+    "ball_damping_uNmms_rad": 12.0,  # Air-cushion bearing drag -> realistic 15-40 mm/s walking
+    "thorax_z_terrain_mm": 0.996,  # All 6 tarsus tips touch z=0 cleanly at t=0
+    "thorax_z_treadmill_mm": 0.870,  # Tethered height above ball apex z=0
+    # Passive socket & roll stabilization (tonic coxal/trochanteral musculature)
+    "thc_yaw_k": 30.0,
+    "thc_yaw_b": 1.80,
+    "thc_pitch_k": 140.0,
+    "thc_pitch_b": 1.80,
+    "thc_roll_k": 140.0,
+    "thc_roll_b": 1.80,
+    "cxtr_roll_k": 130.0,
+    "cxtr_roll_b": 1.70,
+}
+
+# ---------------------------------------------------------------------------
+# 3-Tier Glutamatergic NMJ Parameters (Calibrated to 57.9x Fast:Slow Ratio)
+# ---------------------------------------------------------------------------
+
+_NMJ_PARAMS: dict[str, Any] = {
+    # Relative tetanic force capacity per tier (sums to 1.0 across full muscle pool)
+    "tier_weights": np.array([0.055, 0.235, 0.710], dtype=np.float64),
+    # Tsodyks-Markram presynaptic STP: slow facilitates, fast depresses mildly
+    "u0": np.array([0.16, 0.30, 0.50], dtype=np.float64),
+    "tau_fac_ms": np.array([90.0, 50.0, 18.0], dtype=np.float64),
+    "tau_rec_ms": np.array([75.0, 75.0, 35.0], dtype=np.float64),
+    # Dual GluRIIA (slow, high-charge) vs GluRIIB (fast, desensitizing) receptor mix
+    "frac_iia": np.array([0.85, 0.50, 0.15], dtype=np.float64),
+    "frac_iib": np.array([0.15, 0.50, 0.85], dtype=np.float64),
+    "tau_iia_ms": 7.0,
+    "tau_iib_ms": 2.8,
+    "desens_iia": 0.015,
+    "desens_iib": 0.07,
+    "tau_des_ms": 24.0,
+    # Calibrated so single-spike fast:slow Ti_flex isometric peak ratio == 57.9x
+    "ca_gain": np.array([0.3138, 0.280, 0.305], dtype=np.float64),
+    "tau_ca_ms": np.array([18.0, 7.5, 5.5], dtype=np.float64),
+    # Cooperative troponin-C Hill (nH = 3) activation kinetics
+    "k50": np.array([0.44, 0.44, 0.41], dtype=np.float64),
+    "tau_rise_ms": np.array([24.0, 9.0, 4.2], dtype=np.float64),
+    "tau_fall_ms": np.array([32.0, 9.0, 5.5], dtype=np.float64),
+    # Hyperbolic Hill force-velocity max shortening speed (rad/s)
+    "vmax_rad_s": np.array([22.0, 42.0, 72.0], dtype=np.float64),
+    "hill_curvature": 1.4,
+    "tau_se_vel_ms": 3.5,
+    # Octopamine (OA in [0, 1]) modulation
+    "oa_release_gain": 0.28,
+    "oa_relax_accel": 0.60,
+}
+
+# Peak tetanic isometric torque per muscle (µN*mm) scaled for 0.820 mg adult male
+# Order: (Tr_dep, Tr_lev, Ti_flex, Ti_ext, Ta_dep_LTM, Ta_lev)
+_MUSCLE_MAX_TORQUE_UNMM = np.array([360.0, 390.0, 145.0, 130.0, 75.0, 65.0], dtype=np.float64)
+_MUSCLE_LEVER_MM = np.array([1.15, 1.15, 0.94, 0.94, 0.45, 0.45], dtype=np.float64)
+_POOL_NEFF = np.array([
+    [3.0, 2.0, 1.5],  # Tr_dep
+    [4.0, 2.5, 1.5],  # Tr_lev
+    [5.0, 3.0, 2.0],  # Ti_flex
+    [1.0, 1.0, 1.0],  # Ti_ext (SETi / FETi)
+    [4.0, 2.5, 1.5],  # Ta_dep_LTM
+    [2.0, 1.5, 1.0],  # Ta_lev
+], dtype=np.float64)
+
+# Ache & Matheson (2013 Curr Biol) nonlinear passive cuticular elasticity
+_PASSIVE_CUTICLE: dict[str, float] = {
+    "cxtr_k": 55.0,      # µN*mm/rad (compliant postural support carrying 8.04 µN cleanly)
+    "cxtr_alpha": 4.5,   # rad^-2 cubic stiffening
+    "cxtr_b": 0.65,      # µN*mm*s/rad
+    "ft_k": 42.0,        # µN*mm/rad
+    "ft_alpha": 4.5,
+    "ft_b": 0.48,
+    "ta_k": 24.0,
+    "ta_alpha": 3.5,
+    "ta_b": 0.26,
+    "kappa_hist": 0.08,
+    "tau_hist_ms": 250.0,
+}
+
+# 100-400 Hz substrate/stepping vibration modal oscillators (Club FeCO tonotopy)
+_VIB_MODES_HZ = np.array([140.0, 250.0, 370.0], dtype=np.float64)
+_VIB_MODES_TAU_MS = np.array([12.0, 9.0, 6.5], dtype=np.float64)
+_VIB_MODES_WEIGHT = np.array([0.45, 0.35, 0.20], dtype=np.float64)
+
+
+# ---------------------------------------------------------------------------
+# Geometry & Physics Helpers
+# ---------------------------------------------------------------------------
+
+def _seg_vec(length_mm: float, angle_deg: float) -> tuple[float, float]:
+    rad = math.radians(angle_deg)
+    return length_mm * math.cos(rad), length_mm * math.sin(rad)
+
+
+def _capsule_inertia_diag(mass_g: float, length_mm: float, radius_mm: float) -> tuple[float, float, float]:
+    i_axis = 0.5 * mass_g * (radius_mm ** 2)
+    i_perp = mass_g * ((length_mm ** 2) / 12.0 + 0.25 * (radius_mm ** 2))
+    floor = 1e-10
+    return (max(i_axis, floor), max(i_perp, floor), max(i_perp, floor))
+
+
+def _coba_lif_rate_hz(g_mech_ns: np.ndarray) -> np.ndarray:
+    """Analytical COBA-LIF firing rate (Hz) for primary *Drosophila* mechanosensors."""
+    g = np.maximum(0.0, g_mech_ns)
+    g_l, c_m, e_l, v_th, v_res, t_ref = 1.2, 15.0, -58.0, -45.0, -60.0, 3.0
+    g_tot = g_l + g
+    v_inf = (g_l * e_l) / g_tot
+    margin = v_inf - v_th
+    rates = np.zeros_like(g, dtype=np.float64)
+    supra = margin > 0.05
+    if np.any(supra):
+        tau_eff = c_m / g_tot[supra]
+        ratio = np.maximum(1.0 + 1e-6, (v_inf[supra] - v_res) / margin[supra])
+        rates[supra] = 1000.0 / (t_ref + tau_eff * np.log(ratio))
+    near = (~supra) & (g > 0.05) & (margin > -3.5)
+    if np.any(near):
+        rates[near] = 10.0 * np.exp(margin[near] / 1.1)
+    return rates
+
+
+def _as_numpy_1d(arr: Any) -> np.ndarray:
+    if arr is None:
+        return np.empty(0, dtype=np.float64)
+    if hasattr(arr, "detach"):
+        return arr.detach().cpu().numpy().ravel()
+    return np.asarray(arr).ravel()
+
+
+def _resolve_query_indices(
+    engine: Any | None,
+    query: int | str | Sequence[int | str],
+    side: str | None = None,
+) -> np.ndarray:
+    """Resolve an arbitrary query (int, str, or sequence) via duck-typed engine."""
+    if engine is None or not hasattr(engine, "resolve_indices"):
+        return np.empty(0, dtype=np.int64)
+    items: list[int | str]
+    if isinstance(query, (int, np.integer, str)):
+        items = [query]  # type: ignore[list-item]
+    else:
+        items = list(query)
+    parts: list[np.ndarray] = []
+    for item in items:
+        try:
+            res = engine.resolve_indices(item, side=side)
+        except TypeError:
+            try:
+                res = engine.resolve_indices(item)
+            except Exception:
+                continue
+        except Exception:
+            continue
+        idx = _as_numpy_1d(res).astype(np.int64, copy=False)
+        if idx.size > 0:
+            parts.append(idx)
+    if not parts:
+        return np.empty(0, dtype=np.int64)
+    return np.unique(np.concatenate(parts))
+
+
+def _compute_treadmill_rest_pitch_deg(
+    seg_type: str,
+    socket_xyz: tuple[float, float, float],
+    yaw_deg: float,
+    thorax_z: float,
+    ball_radius: float,
+) -> float:
+    """Compute resting Coxa-Trochanter pitch offset (deg) so tarsus tip kisses sphere."""
+    lens = SEGMENT_LENGTHS_MM[seg_type]
+    gs = _LEG_GEOM_SPEC[seg_type]
+    cx_x, cx_z = _seg_vec(lens["coxa"], gs["coxa_deg"])
+    fe_x, fe_z = _seg_vec(lens["femur"], gs["femur_deg"])
+    ti_x, ti_z = _seg_vec(lens["tibia"], gs["tibia_deg"])
+    ta_x, ta_z = _seg_vec(lens["tarsus"], gs["tarsus_deg"])
+
+    r_leg_x = fe_x + ti_x + ta_x
+    r_leg_z = fe_z + ti_z + ta_z
+    sx, sy, sz = socket_xyz
+    yaw_rad = math.radians(yaw_deg)
+
+    # Search small pitch angle theta (deg) around +Y axis (positive pitches downward)
+    # so distance from ball center (0, 0, -R) equals R + r_tip
+    target_dist = ball_radius + gs["r_tip"] - 0.001
+    best_deg = 0.0
+    best_err = 1e9
+    for step in range(-300, 451):
+        deg = step * 0.1
+        rad = math.radians(deg)
+        c, s = math.cos(rad), math.sin(rad)
+        # Rotation around local +Y axis: x' = x*c + z*s, z' = -x*s + z*c
+        rx = cx_x + r_leg_x * c + r_leg_z * s
+        rz = cx_z - r_leg_x * s + r_leg_z * c
+        wx = sx + rx * math.cos(yaw_rad)
+        wy = sy + rx * math.sin(yaw_rad)
+        wz = thorax_z + sz + rz
+        dist = math.sqrt(wx * wx + wy * wy + (wz + ball_radius) ** 2)
+        err = abs(dist - target_dist)
+        if err < best_err:
+            best_err = err
+            best_deg = deg
+    return best_deg
+
+
+# ---------------------------------------------------------------------------
+# Procedural Adult Male 0.820 mg 57-DOF Whole-Body MJCF Builder
+# ---------------------------------------------------------------------------
+
+def build_male_fly_mjcf_xml(
+    mode: Literal["mujoco_treadmill", "mujoco_terrain"] = "mujoco_treadmill",
+    cfg: dict[str, Any] | None = None,
+) -> tuple[str, np.ndarray]:
+    """Build procedural MJCF XML for the 0.820 mg 57-DOF adult male *Drosophila*.
+
+    Articulates all 42 leg DOFs (6 legs x 7 joints) plus 15 whole-body organ DOFs:
+      - 3-DOF head & cervical neck (``neck_yaw``, ``neck_pitch``, ``neck_roll``)
+      - 2 x 3-DOF wings (``wing_L/R_{stroke,dev,pitch}``)
+      - 2 x 1-DOF vibrating halteres (``haltere_L``, ``haltere_R``)
+      - 2-DOF proboscis (``proboscis_rostrum``, ``proboscis_haustellum``)
+      - 2-DOF male abdomen (``abdomen_pitch``, ``abdomen_yaw``)
+
+    Returns:
+        ``(xml_string, rest_cxtr_rad_6)`` where ``rest_cxtr_rad_6`` holds the
+        calibrated neutral resting Coxa-Trochanter pitch angles for the 6 legs.
+    """
+    if mode not in ("mujoco_treadmill", "mujoco_terrain"):
+        raise ValueError(f"Unsupported MuJoCo mode {mode!r}; expected 'mujoco_treadmill' or 'mujoco_terrain'")
+
+    p = dict(DEFAULT_MUJOCO_CFG)
+    if cfg:
+        p.update(cfg)
+
+    ball_r = float(p["ball_radius_mm"])
+    ball_m_g = float(p["ball_mass_mg"]) * 1e-3
+    ball_i = 0.4 * ball_m_g * (ball_r ** 2)  # Solid/uniform foam sphere inertia (g*mm^2)
+    ball_damp = float(p["ball_damping_uNmms_rad"])
+
+    thorax_z = float(p["thorax_z_treadmill_mm"] if mode == "mujoco_treadmill" else p["thorax_z_terrain_mm"])
+
+    # Exact articulated non-leg body masses (g; sum == 0.7300 mg -> total fly == exact 0.8200 mg)
+    m_th = BODY_MASS_MG["thorax"] * 1e-3
+    m_hd = BODY_MASS_MG["head"] * 1e-3
+    m_ab = BODY_MASS_MG["abdomen"] * 1e-3
+    m_wg = BODY_MASS_MG["wing_L"] * 1e-3
+    m_hl = BODY_MASS_MG["haltere_L"] * 1e-3
+    m_pr = BODY_MASS_MG["proboscis_rostrum"] * 1e-3
+    m_ph = BODY_MASS_MG["proboscis_haustellum"] * 1e-3
+
+    # Principal ellipsoid / capsule inertias (g*mm^2) per articulated body
+    i_th = (
+        max(1e-10, 0.2 * m_th * (0.31**2 + 0.30**2)),
+        max(1e-10, 0.2 * m_th * (0.49**2 + 0.30**2)),
+        max(1e-10, 0.2 * m_th * (0.49**2 + 0.31**2)),
+    )
+    i_hd = (
+        max(1e-10, 0.2 * m_hd * (0.26**2 + 0.21**2)),
+        max(1e-10, 0.2 * m_hd * (0.21**2 + 0.21**2)),
+        max(1e-10, 0.2 * m_hd * (0.21**2 + 0.26**2)),
+    )
+    i_ab = (
+        max(1e-10, 0.2 * m_ab * (0.31**2 + 0.29**2)),
+        max(1e-10, 0.2 * m_ab * (0.56**2 + 0.29**2)),
+        max(1e-10, 0.2 * m_ab * (0.56**2 + 0.31**2)),
+    )
+    i_wg = (
+        max(1e-10, 0.2 * m_wg * (0.34**2 + 0.015**2)),
+        max(1e-10, 0.2 * m_wg * (1.15**2 + 0.015**2)),
+        max(1e-10, 0.2 * m_wg * (1.15**2 + 0.34**2)),
+    )
+    i_hl = _capsule_inertia_diag(m_hl, 0.30, 0.042)
+    i_pr = _capsule_inertia_diag(m_pr, 0.149, 0.032)
+    i_ph = _capsule_inertia_diag(m_ph, 0.132, 0.028)
+
+    if mode == "mujoco_treadmill":
+        # Vertical pin tether with dorsal collar: x, y, roll, pitch, yaw fixed;
+        # free downward Z compliance transfers the fly's full ~8.0442 µN body weight
+        # onto the floating ball while the dorsal collar prevents upward launch.
+        thorax_joints = """
+      <joint name="thorax_z" type="slide" pos="0 0 0" axis="0 0 1"
+             limited="true" range="-0.25 0.015"
+             stiffness="0.0" damping="1.20"
+             solreflimit="0.002 1.0" solimplimit="0.96 0.995 0.001"/>
+"""
+        arena_xml = f"""
+    <geom name="tether_pin" type="cylinder" fromto="-0.08 0 2.25 -0.08 0 1.15" size="0.038"
+          density="0" contype="0" conaffinity="0" rgba="0.65 0.72 0.80 1"/>
+    <geom name="tether_collar" type="cylinder" fromto="-0.08 0 1.22 -0.08 0 1.12" size="0.072"
+          density="0" contype="0" conaffinity="0" rgba="0.32 0.38 0.48 1"/>
+    <geom name="ball_cup" type="cylinder" pos="0 0 {-ball_r * 2.0 - 0.35:.4f}" size="{ball_r * 0.75:.4f} 0.35"
+          density="0" contype="0" conaffinity="0" rgba="0.14 0.17 0.22 1"/>
+    <body name="treadmill_ball" pos="0 0 {-ball_r:.4f}">
+      <inertial pos="0 0 0" mass="{ball_m_g:.8e}" diaginertia="{ball_i:.6e} {ball_i:.6e} {ball_i:.6e}"/>
+      <joint name="ball_rot" type="ball" pos="0 0 0" damping="{ball_damp:.4f}" armature="2.0e-3"/>
+      <geom name="ball_geom" type="sphere" size="{ball_r:.4f}" material="ball_mat"
+            contype="2" conaffinity="1" friction="2.2 0.02 0.002"
+            solref="0.0012 1.0" solimp="0.98 0.998 0.0005"/>
+    </body>
+"""
+        arena_sensors = """
+    <ballquat name="s_ball_quat" joint="ball_rot"/>
+    <ballangvel name="s_ball_angvel" joint="ball_rot"/>
+    <jointpos name="s_thorax_z" joint="thorax_z"/>
+    <frameangvel name="s_thorax_angvel" objtype="body" objname="thorax"/>
+"""
+        cam_block = """
+    <camera name="side" pos="0.0 -8.5 1.2" xyaxes="1 0 0 0 0.15 0.99" fovy="44"/>
+    <camera name="top" pos="0.0 0.0 8.5" xyaxes="0 1 0 -1 0 0" fovy="44"/>
+    <camera name="front" pos="8.5 0.0 1.5" xyaxes="0 1 0 -0.20 0 0.98" fovy="44"/>
+    <camera name="hero" pos="6.2 -5.8 3.6" xyaxes="0.68 0.73 0.0 -0.32 0.30 0.90" fovy="44"/>
+"""
+    else:
+        # Free-moving 6-DOF root joint on flat ground plane!
+        thorax_joints = """
+      <joint name="root_free" type="free"/>
+"""
+        arena_xml = """
+    <geom name="ground" type="plane" size="250.0 250.0 1.0" material="stage_mat"
+          contype="2" conaffinity="1" friction="2.2 0.02 0.002"
+          solref="0.0012 1.0" solimp="0.98 0.998 0.0005"/>
+"""
+        arena_sensors = """
+    <framepos name="s_thorax_pos" objtype="body" objname="thorax"/>
+    <framequat name="s_thorax_quat" objtype="body" objname="thorax"/>
+    <framelinvel name="s_thorax_linvel" objtype="body" objname="thorax"/>
+    <frameangvel name="s_thorax_angvel" objtype="body" objname="thorax"/>
+"""
+        cam_block = """
+    <camera name="side" mode="trackcom" target="thorax" pos="0.0 -6.0 1.5" xyaxes="1 0 0 0 0.25 0.97" fovy="44"/>
+    <camera name="top" mode="trackcom" target="thorax" pos="0.0 0.0 7.0" xyaxes="0 1 0 -1 0 0" fovy="44"/>
+    <camera name="front" mode="trackcom" target="thorax" pos="6.0 0.0 1.8" xyaxes="0 1 0 -0.25 0 0.97" fovy="44"/>
+    <camera name="hero" mode="trackcom" target="thorax" pos="4.5 -4.2 3.2" xyaxes="0.68 0.73 0.0 -0.35 0.32 0.88" fovy="44"/>
+"""
+
+    legs_xml: list[str] = []
+    actuators_xml: list[str] = []
+    sensors_xml: list[str] = []
+    rest_cxtr_deg = np.zeros(6, dtype=np.float64)
+
+    thc_yk, thc_yb = float(p["thc_yaw_k"]), float(p["thc_yaw_b"])
+    thc_pk, thc_pb = float(p["thc_pitch_k"]), float(p["thc_pitch_b"])
+    thc_rk, thc_rb = float(p["thc_roll_k"]), float(p["thc_roll_b"])
+    cxtr_rk, cxtr_rb = float(p["cxtr_roll_k"]), float(p["cxtr_roll_b"])
+    cx_k, cx_b = _PASSIVE_CUTICLE["cxtr_k"], _PASSIVE_CUTICLE["cxtr_b"]
+    ft_k, ft_b = _PASSIVE_CUTICLE["ft_k"], _PASSIVE_CUTICLE["ft_b"]
+    ta_k, ta_b = _PASSIVE_CUTICLE["ta_k"], _PASSIVE_CUTICLE["ta_b"]
+
+    for idx, (leg_name, seg_type, _side_sign, (sx, sy, sz), yaw_deg, rgba) in enumerate(LEG_LAYOUT):
+        lens = SEGMENT_LENGTHS_MM[seg_type]
+        gs = _LEG_GEOM_SPEC[seg_type]
+        ms = LEG_SEGMENT_MASS_MG[seg_type]
+
+        cx_x, cx_z = _seg_vec(lens["coxa"], gs["coxa_deg"])
+        fe_x, fe_z = _seg_vec(lens["femur"], gs["femur_deg"])
+        ti_x, ti_z = _seg_vec(lens["tibia"], gs["tibia_deg"])
+        ta_x, ta_z = _seg_vec(lens["tarsus"], gs["tarsus_deg"])
+
+        m_cx = ms["coxa"] * 1e-3
+        m_fe = ms["femur"] * 1e-3
+        m_ti = ms["tibia"] * 1e-3
+        m_ta = ms["tarsus"] * 1e-3
+        icx = _capsule_inertia_diag(m_cx, lens["coxa"], gs["r_coxa"])
+        ife = _capsule_inertia_diag(m_fe, lens["femur"], gs["r_femur"])
+        iti = _capsule_inertia_diag(m_ti, lens["tibia"], gs["r_tibia"])
+        ita = _capsule_inertia_diag(m_ta, lens["tarsus"], gs["r_tarsus"])
+
+        if mode == "mujoco_treadmill":
+            cx_ref_deg = _compute_treadmill_rest_pitch_deg(
+                seg_type, (sx, sy, sz), yaw_deg, thorax_z, ball_r
+            )
+        else:
+            cx_ref_deg = 0.8  # Light positive rest posture onto flat plane
+        rest_cxtr_deg[idx] = cx_ref_deg
+
+        r_tip = gs["r_tip"]
+        r_site = r_tip + 0.015
+
+        # Male T1 sex comb visual highlight
+        sex_comb_xml = ""
+        if seg_type == "T1":
+            sex_comb_xml = (
+                f'<geom name="sex_comb_{leg_name}" type="box" '
+                f'pos="{0.35 * ta_x:.4f} 0.022 {0.35 * ta_z:.4f}" size="0.035 0.008 0.012" '
+                f'density="0" contype="0" conaffinity="0" rgba="0.10 0.07 0.05 1"/>'
+            )
+
+        legs_xml.append(f"""
+      <body name="coxa_{leg_name}" pos="{sx:.4f} {sy:.4f} {sz:.4f}" euler="0 0 {yaw_deg:.1f}">
+        <inertial pos="{0.5 * cx_x:.4f} 0 {0.5 * cx_z:.4f}" mass="{m_cx:.8e}" diaginertia="{icx[0]:.4e} {icx[1]:.4e} {icx[2]:.4e}"/>
+        <joint name="thc_yaw_{leg_name}" type="hinge" axis="0 0 1" limited="true" range="-42.0 42.0"
+               stiffness="{thc_yk:.3f}" damping="{thc_yb:.4f}" armature="4.5e-3" solreflimit="0.002 1.0" solimplimit="0.97 0.998 0.001"/>
+        <joint name="thc_pitch_{leg_name}" type="hinge" axis="0 1 0" limited="true" range="-35.0 45.0"
+               stiffness="{thc_pk:.3f}" damping="{thc_pb:.4f}" armature="5.0e-3" solreflimit="0.002 1.0" solimplimit="0.97 0.998 0.001"/>
+        <joint name="thc_roll_{leg_name}" type="hinge" axis="1 0 0" limited="true" range="-25.0 25.0"
+               stiffness="{thc_rk:.3f}" damping="{thc_rb:.4f}" armature="5.0e-3" solreflimit="0.002 1.0" solimplimit="0.97 0.998 0.001"/>
+        <geom name="coxa_geom_{leg_name}" type="capsule" fromto="0 0 0 {cx_x:.4f} 0 {cx_z:.4f}" size="{gs['r_coxa']:.4f}"
+              density="0" contype="0" conaffinity="0" rgba="0.30 0.19 0.11 1"/>
+        <body name="femur_{leg_name}" pos="{cx_x:.4f} 0 {cx_z:.4f}">
+          <inertial pos="{0.5 * fe_x:.4f} 0 {0.5 * fe_z:.4f}" mass="{m_fe:.8e}" diaginertia="{ife[0]:.4e} {ife[1]:.4e} {ife[2]:.4e}"/>
+          <joint name="coxa_pitch_{leg_name}" type="hinge" axis="0 1 0" limited="true" range="-55.0 65.0"
+                 springref="{cx_ref_deg:.2f}" stiffness="{cx_k:.3f}" damping="{cx_b:.4f}" armature="3.5e-3"
+                 solreflimit="0.002 1.0" solimplimit="0.97 0.998 0.001"/>
+          <joint name="cxtr_roll_{leg_name}" type="hinge" axis="1 0 0" limited="true" range="-30.0 30.0"
+                 stiffness="{cxtr_rk:.3f}" damping="{cxtr_rb:.4f}" armature="5.0e-3"
+                 solreflimit="0.002 1.0" solimplimit="0.97 0.998 0.001"/>
+          <geom name="femur_geom_{leg_name}" type="capsule" fromto="0 0 0 {fe_x:.4f} 0 {fe_z:.4f}" size="{gs['r_femur']:.4f}"
+                density="0" contype="0" conaffinity="0" rgba="0.54 0.35 0.16 1"/>
+          <geom name="knee_joint_{leg_name}" type="sphere" pos="{fe_x:.4f} 0 {fe_z:.4f}" size="{gs['r_femur'] * 1.05:.4f}"
+                density="0" contype="0" conaffinity="0" rgba="0.24 0.15 0.09 1"/>
+          <body name="tibia_{leg_name}" pos="{fe_x:.4f} 0 {fe_z:.4f}">
+            <inertial pos="{0.5 * ti_x:.4f} 0 {0.5 * ti_z:.4f}" mass="{m_ti:.8e}" diaginertia="{iti[0]:.4e} {iti[1]:.4e} {iti[2]:.4e}"/>
+            <joint name="femur_tibia_{leg_name}" type="hinge" axis="0 1 0" limited="true" range="-75.0 75.0"
+                   springref="0.0" stiffness="{ft_k:.3f}" damping="{ft_b:.4f}" armature="2.5e-3"
+                   solreflimit="0.002 1.0" solimplimit="0.97 0.998 0.001"/>
+            <geom name="tibia_geom_{leg_name}" type="capsule" fromto="0 0 0 {ti_x:.4f} 0 {ti_z:.4f}" size="{gs['r_tibia']:.4f}"
+                  density="0" contype="0" conaffinity="0" rgba="0.64 0.43 0.20 1"/>
+            <body name="tarsus_{leg_name}" pos="{ti_x:.4f} 0 {ti_z:.4f}">
+              <inertial pos="{0.5 * ta_x:.4f} 0 {0.5 * ta_z:.4f}" mass="{m_ta:.8e}" diaginertia="{ita[0]:.4e} {ita[1]:.4e} {ita[2]:.4e}"/>
+              <joint name="tibia_tarsus_{leg_name}" type="hinge" axis="0 1 0" limited="true" range="-60.0 60.0"
+                     springref="0.0" stiffness="{ta_k:.3f}" damping="{ta_b:.4f}" armature="1.5e-3"
+                     solreflimit="0.002 1.0" solimplimit="0.97 0.998 0.001"/>
+              <geom name="tarsus_geom_{leg_name}" type="capsule" fromto="0 0 0 {ta_x:.4f} 0 {ta_z:.4f}" size="{gs['r_tarsus']:.4f}"
+                    density="0" contype="0" conaffinity="0" rgba="0.72 0.50 0.25 1"/>
+              {sex_comb_xml}
+              <geom name="tarsus_tip_{leg_name}" type="sphere" pos="{ta_x:.4f} 0 {ta_z:.4f}" size="{r_tip:.4f}" density="0"
+                    contype="1" conaffinity="2" friction="2.2 0.02 0.002"
+                    solref="0.0012 1.0" solimp="0.98 0.998 0.0005" rgba="{rgba}"/>
+              <site name="tarsus_site_{leg_name}" pos="{ta_x:.4f} 0 {ta_z:.4f}" size="{r_site:.4f}" rgba="1 1 1 0"/>
+            </body>
+          </body>
+        </body>
+      </body>
+""")
+
+        # 7 independent torque actuators per leg (42 total, torque in µN*mm)
+        actuators_xml.append(f"""
+    <motor name="act_thc_yaw_{leg_name}" joint="thc_yaw_{leg_name}" gear="1.0" ctrllimited="true" ctrlrange="-280.0 280.0"/>
+    <motor name="act_thc_pitch_{leg_name}" joint="thc_pitch_{leg_name}" gear="1.0" ctrllimited="true" ctrlrange="-220.0 220.0"/>
+    <motor name="act_thc_roll_{leg_name}" joint="thc_roll_{leg_name}" gear="1.0" ctrllimited="true" ctrlrange="-160.0 160.0"/>
+    <motor name="act_cxtr_{leg_name}" joint="coxa_pitch_{leg_name}" gear="1.0" ctrllimited="true" ctrlrange="-350.0 350.0"/>
+    <motor name="act_cxtr_roll_{leg_name}" joint="cxtr_roll_{leg_name}" gear="1.0" ctrllimited="true" ctrlrange="-160.0 160.0"/>
+    <motor name="act_ft_{leg_name}" joint="femur_tibia_{leg_name}" gear="1.0" ctrllimited="true" ctrlrange="-250.0 250.0"/>
+    <motor name="act_ta_{leg_name}" joint="tibia_tarsus_{leg_name}" gear="1.0" ctrllimited="true" ctrlrange="-120.0 120.0"/>
+""")
+
+        sensors_xml.append(f"""
+    <touch name="s_load_{leg_name}" site="tarsus_site_{leg_name}"/>
+    <velocimeter name="s_tip_vel_{leg_name}" site="tarsus_site_{leg_name}"/>
+""")
+
+    body_col = 'contype="1" conaffinity="2"' if mode == "mujoco_terrain" else 'contype="0" conaffinity="0"'
+
+    # 15 non-leg articulated organ bodies (Head+Neck 3, Proboscis 2, Wings 6, Halteres 2, Abdomen 2)
+    organs_xml = f"""
+      <!-- 1. 3-DOF Articulated Head & Cervical Neck + 2-DOF Proboscis -->
+      <body name="head" pos="0.46 0 0.03">
+        <inertial pos="0.18 0 0.01" mass="{m_hd:.8e}" diaginertia="{i_hd[0]:.5e} {i_hd[1]:.5e} {i_hd[2]:.5e}"/>
+        <joint name="neck_yaw" type="hinge" axis="0 0 1" limited="true" range="-35.0 35.0"
+               springref="0.0" stiffness="45.0" damping="0.85" armature="5.0e-4"
+               solreflimit="0.002 1.0" solimplimit="0.97 0.998 0.001"/>
+        <joint name="neck_pitch" type="hinge" axis="0 1 0" limited="true" range="-30.0 30.0"
+               springref="0.0" stiffness="45.0" damping="0.85" armature="5.0e-4"
+               solreflimit="0.002 1.0" solimplimit="0.97 0.998 0.001"/>
+        <joint name="neck_roll" type="hinge" axis="1 0 0" limited="true" range="-35.0 35.0"
+               springref="0.0" stiffness="45.0" damping="0.85" armature="5.0e-4"
+               solreflimit="0.002 1.0" solimplimit="0.97 0.998 0.001"/>
+        <geom name="head_geom" type="ellipsoid" pos="0.18 0 0.01" size="0.21 0.26 0.21" density="0" {body_col} rgba="0.56 0.36 0.14 1"/>
+        <geom name="eye_left" type="ellipsoid" pos="0.22 0.20 0.05" size="0.15 0.13 0.17" density="0" contype="0" conaffinity="0" rgba="0.82 0.12 0.09 1"/>
+        <geom name="eye_right" type="ellipsoid" pos="0.22 -0.20 0.05" size="0.15 0.13 0.17" density="0" contype="0" conaffinity="0" rgba="0.82 0.12 0.09 1"/>
+        <geom name="ant_left" type="capsule" fromto="0.36 0.08 0.00 0.53 0.15 -0.06" size="0.022" density="0" contype="0" conaffinity="0" rgba="0.22 0.14 0.09 1"/>
+        <geom name="ant_right" type="capsule" fromto="0.36 -0.08 0.00 0.53 -0.15 -0.06" size="0.022" density="0" contype="0" conaffinity="0" rgba="0.22 0.14 0.09 1"/>
+        <body name="proboscis_rostrum" pos="0.20 0 -0.17">
+          <inertial pos="-0.07 0 -0.025" mass="{m_pr:.8e}" diaginertia="{i_pr[0]:.4e} {i_pr[1]:.4e} {i_pr[2]:.4e}"/>
+          <joint name="proboscis_rostrum" type="hinge" axis="0 -1 0" limited="true" range="0.0 80.0"
+                 springref="0.0" stiffness="2.5" damping="0.08" armature="1.5e-4"
+                 solreflimit="0.002 1.0" solimplimit="0.97 0.998 0.001"/>
+          <geom name="rostrum_geom" type="capsule" fromto="0 0 0 -0.14 0 -0.05" size="0.032"
+                density="0" contype="0" conaffinity="0" rgba="0.44 0.27 0.13 1"/>
+          <body name="proboscis_haustellum" pos="-0.14 0 -0.05">
+            <inertial pos="0.065 0 -0.01" mass="{m_ph:.8e}" diaginertia="{i_ph[0]:.4e} {i_ph[1]:.4e} {i_ph[2]:.4e}"/>
+            <joint name="proboscis_haustellum" type="hinge" axis="0 1 0" limited="true" range="0.0 95.0"
+                   springref="0.0" stiffness="1.8" damping="0.06" armature="1.0e-4"
+                   solreflimit="0.002 1.0" solimplimit="0.97 0.998 0.001"/>
+            <geom name="haustellum_geom" type="capsule" fromto="0 0 0 0.13 0 -0.02" size="0.026"
+                  density="0" contype="0" conaffinity="0" rgba="0.52 0.34 0.16 1"/>
+            <geom name="labellum_geom" type="ellipsoid" pos="0.145 0 -0.025" size="0.042 0.048 0.030"
+                  density="0" contype="0" conaffinity="0" rgba="0.62 0.42 0.22 1"/>
+          </body>
+        </body>
+      </body>
+
+      <!-- 2. 2 x 3-DOF Articulated Wings (stroke, deviation, pitch) -->
+      <body name="wing_L" pos="-0.06 0.26 0.22">
+        <inertial pos="-1.05 0.12 0.02" mass="{m_wg:.8e}" diaginertia="{i_wg[0]:.4e} {i_wg[1]:.4e} {i_wg[2]:.4e}"/>
+        <joint name="wing_L_stroke" type="hinge" axis="0 0 -1" limited="true" range="-10.0 160.0"
+               springref="0.0" stiffness="2.0" damping="0.030" armature="6.0e-5"
+               solreflimit="0.002 1.0" solimplimit="0.97 0.998 0.001"/>
+        <joint name="wing_L_dev" type="hinge" axis="0 1 0" limited="true" range="-45.0 55.0"
+               springref="5.0" stiffness="3.0" damping="0.030" armature="5.0e-5"
+               solreflimit="0.002 1.0" solimplimit="0.97 0.998 0.001"/>
+        <joint name="wing_L_pitch" type="hinge" axis="1 0 0" limited="true" range="-75.0 75.0"
+               springref="0.0" stiffness="1.8" damping="0.020" armature="3.5e-5"
+               solreflimit="0.002 1.0" solimplimit="0.97 0.998 0.001"/>
+        <geom name="wing_left" type="ellipsoid" pos="-1.05 0.12 0.02" size="1.15 0.34 0.015"
+              density="0" contype="0" conaffinity="0" rgba="0.80 0.89 0.98 0.34"/>
+      </body>
+      <body name="wing_R" pos="-0.06 -0.26 0.22">
+        <inertial pos="-1.05 -0.12 0.02" mass="{m_wg:.8e}" diaginertia="{i_wg[0]:.4e} {i_wg[1]:.4e} {i_wg[2]:.4e}"/>
+        <joint name="wing_R_stroke" type="hinge" axis="0 0 1" limited="true" range="-10.0 160.0"
+               springref="0.0" stiffness="2.0" damping="0.030" armature="6.0e-5"
+               solreflimit="0.002 1.0" solimplimit="0.97 0.998 0.001"/>
+        <joint name="wing_R_dev" type="hinge" axis="0 1 0" limited="true" range="-45.0 55.0"
+               springref="5.0" stiffness="3.0" damping="0.030" armature="5.0e-5"
+               solreflimit="0.002 1.0" solimplimit="0.97 0.998 0.001"/>
+        <joint name="wing_R_pitch" type="hinge" axis="-1 0 0" limited="true" range="-75.0 75.0"
+               springref="0.0" stiffness="1.8" damping="0.020" armature="3.5e-5"
+               solreflimit="0.002 1.0" solimplimit="0.97 0.998 0.001"/>
+        <geom name="wing_right" type="ellipsoid" pos="-1.05 -0.12 0.02" size="1.15 0.34 0.015"
+              density="0" contype="0" conaffinity="0" rgba="0.80 0.89 0.98 0.34"/>
+      </body>
+
+      <!-- 3. 2 x 1-DOF Vibrating Metathoracic Halteres (30 deg posterior cant) -->
+      <body name="haltere_L" pos="-0.26 0.23 0.14" euler="0 0 30">
+        <inertial pos="0 0.26 0" mass="{m_hl:.8e}" diaginertia="{i_hl[0]:.4e} {i_hl[1]:.4e} {i_hl[2]:.4e}"/>
+        <joint name="haltere_L" type="hinge" axis="1 0 0" limited="true" range="-80.0 80.0"
+               springref="0.0" stiffness="0.08" damping="0.0015" armature="1.5e-5"
+               solreflimit="0.002 1.0" solimplimit="0.97 0.998 0.001"/>
+        <geom name="haltere_stalk_L" type="capsule" fromto="0 0 0 0 0.28 0" size="0.014"
+              density="0" contype="0" conaffinity="0" rgba="0.88 0.78 0.42 1"/>
+        <geom name="haltere_knob_L" type="sphere" pos="0 0.30 0" size="0.042"
+              density="0" contype="0" conaffinity="0" rgba="0.95 0.86 0.48 1"/>
+      </body>
+      <body name="haltere_R" pos="-0.26 -0.23 0.14" euler="0 0 -30">
+        <inertial pos="0 -0.26 0" mass="{m_hl:.8e}" diaginertia="{i_hl[0]:.4e} {i_hl[1]:.4e} {i_hl[2]:.4e}"/>
+        <joint name="haltere_R" type="hinge" axis="-1 0 0" limited="true" range="-80.0 80.0"
+               springref="0.0" stiffness="0.08" damping="0.0015" armature="1.5e-5"
+               solreflimit="0.002 1.0" solimplimit="0.97 0.998 0.001"/>
+        <geom name="haltere_stalk_R" type="capsule" fromto="0 0 0 0 -0.28 0" size="0.014"
+              density="0" contype="0" conaffinity="0" rgba="0.88 0.78 0.42 1"/>
+        <geom name="haltere_knob_R" type="sphere" pos="0 -0.30 0" size="0.042"
+              density="0" contype="0" conaffinity="0" rgba="0.95 0.86 0.48 1"/>
+      </body>
+
+      <!-- 4. 2-DOF Articulated Male Abdomen (pitch, yaw) -->
+      <body name="abdomen" pos="-0.42 0 -0.02">
+        <inertial pos="-0.44 0 -0.03" mass="{m_ab:.8e}" diaginertia="{i_ab[0]:.5e} {i_ab[1]:.5e} {i_ab[2]:.5e}"/>
+        <joint name="abdomen_pitch" type="hinge" axis="0 1 0" limited="true" range="-65.0 30.0"
+               springref="0.0" stiffness="80.0" damping="1.60" armature="1.5e-3"
+               solreflimit="0.002 1.0" solimplimit="0.97 0.998 0.001"/>
+        <joint name="abdomen_yaw" type="hinge" axis="0 0 1" limited="true" range="-35.0 35.0"
+               springref="0.0" stiffness="65.0" damping="1.40" armature="1.5e-3"
+               solreflimit="0.002 1.0" solimplimit="0.97 0.998 0.001"/>
+        <geom name="abdomen_geom" type="ellipsoid" pos="-0.44 0 -0.03" size="0.56 0.31 0.29" density="0" {body_col} rgba="0.72 0.50 0.20 1"/>
+        <geom name="abd_tip_male" type="ellipsoid" pos="-0.86 0 -0.05" size="0.16 0.22 0.21" density="0" contype="0" conaffinity="0" rgba="0.12 0.08 0.05 1"/>
+      </body>
+"""
+
+    organ_actuators_xml = """
+    <motor name="act_neck_yaw" joint="neck_yaw" gear="1.0" ctrllimited="true" ctrlrange="-80.0 80.0"/>
+    <motor name="act_neck_pitch" joint="neck_pitch" gear="1.0" ctrllimited="true" ctrlrange="-80.0 80.0"/>
+    <motor name="act_neck_roll" joint="neck_roll" gear="1.0" ctrllimited="true" ctrlrange="-80.0 80.0"/>
+    <motor name="act_wing_L_stroke" joint="wing_L_stroke" gear="1.0" ctrllimited="true" ctrlrange="-300.0 300.0"/>
+    <motor name="act_wing_L_dev" joint="wing_L_dev" gear="1.0" ctrllimited="true" ctrlrange="-160.0 160.0"/>
+    <motor name="act_wing_L_pitch" joint="wing_L_pitch" gear="1.0" ctrllimited="true" ctrlrange="-160.0 160.0"/>
+    <motor name="act_wing_R_stroke" joint="wing_R_stroke" gear="1.0" ctrllimited="true" ctrlrange="-300.0 300.0"/>
+    <motor name="act_wing_R_dev" joint="wing_R_dev" gear="1.0" ctrllimited="true" ctrlrange="-160.0 160.0"/>
+    <motor name="act_wing_R_pitch" joint="wing_R_pitch" gear="1.0" ctrllimited="true" ctrlrange="-160.0 160.0"/>
+    <motor name="act_haltere_L" joint="haltere_L" gear="1.0" ctrllimited="true" ctrlrange="-45.0 45.0"/>
+    <motor name="act_haltere_R" joint="haltere_R" gear="1.0" ctrllimited="true" ctrlrange="-45.0 45.0"/>
+    <motor name="act_proboscis_rostrum" joint="proboscis_rostrum" gear="1.0" ctrllimited="true" ctrlrange="-25.0 25.0"/>
+    <motor name="act_proboscis_haustellum" joint="proboscis_haustellum" gear="1.0" ctrllimited="true" ctrlrange="-25.0 25.0"/>
+    <motor name="act_abdomen_pitch" joint="abdomen_pitch" gear="1.0" ctrllimited="true" ctrlrange="-120.0 120.0"/>
+    <motor name="act_abdomen_yaw" joint="abdomen_yaw" gear="1.0" ctrllimited="true" ctrlrange="-120.0 120.0"/>
+"""
+
+    xml = f"""
+<mujoco model="flynet_male_082mg_57dof_{mode}">
+  <compiler angle="degree" coordinate="local"/>
+  <option timestep="{float(p['timestep_s']):.5f}" gravity="0 0 -9810.0" integrator="implicitfast" iterations="30" tolerance="1e-9"/>
+  <visual>
+    <global offwidth="1280" offheight="720"/>
+    <headlight diffuse="0.38 0.40 0.46" ambient="0.30 0.32 0.38" specular="0.35 0.35 0.38"/>
+    <rgba haze="0.05 0.07 0.11 1"/>
+  </visual>
+  <asset>
+    <texture name="stage_grid" type="2d" builtin="checker" width="512" height="512"
+             rgb1="0.09 0.11 0.15" rgb2="0.13 0.16 0.22"/>
+    <material name="stage_mat" texture="stage_grid" texrepeat="40 40" texuniform="true" reflectance="0.10" specular="0.20"/>
+    <texture name="ball_grid" type="2d" builtin="checker" width="512" height="512"
+             rgb1="0.86 0.88 0.90" rgb2="0.24 0.32 0.44"/>
+    <material name="ball_mat" texture="ball_grid" texrepeat="6 6" reflectance="0.08" specular="0.18"/>
+  </asset>
+  <worldbody>
+    <light name="key_light" pos="5.0 4.0 9.0" dir="-0.45 -0.35 -0.88" diffuse="0.92 0.90 0.86" specular="0.40 0.40 0.40" castshadow="true"/>
+    <light name="rim_light" pos="-5.0 -4.0 6.0" dir="0.55 0.48 -0.70" diffuse="0.36 0.46 0.62" specular="0.22 0.28 0.36" castshadow="false"/>
+    {cam_block}
+    {arena_xml}
+    <body name="thorax" pos="0 0 {thorax_z:.4f}">
+      <inertial pos="0 0 0" mass="{m_th:.8e}" diaginertia="{i_th[0]:.5e} {i_th[1]:.5e} {i_th[2]:.5e}"/>
+      {thorax_joints}
+      <geom name="thorax_geom" type="ellipsoid" size="0.49 0.31 0.30" density="0" {body_col} rgba="0.68 0.45 0.18 1"/>
+      <geom name="scutellum_geom" type="ellipsoid" pos="-0.41 0 0.14" size="0.17 0.19 0.13" density="0" contype="0" conaffinity="0" rgba="0.58 0.36 0.14 1"/>
+      {organs_xml}
+      {''.join(legs_xml)}
+    </body>
+  </worldbody>
+  <actuator>
+    {''.join(actuators_xml)}
+    {organ_actuators_xml}
+  </actuator>
+  <sensor>
+    {arena_sensors}
+    {''.join(sensors_xml)}
+  </sensor>
+</mujoco>
+"""
+    return xml, np.radians(rest_cxtr_deg)
+
+
+@dataclass
+class _CustomChannel:
+    name: str
+    query: int | str | Sequence[int | str]
+    side: str | None
+    tau_ms: float
+    gain: float
+    threshold: float | None
+    indices: np.ndarray
+    rate_hz: float = 0.0
+
+
+# ---------------------------------------------------------------------------
+# MuJoCoFlyBodyPort
+# ---------------------------------------------------------------------------
+
+class MuJoCoFlyBodyPort:
+    """3D MuJoCo biomechanical embodiment adapter for FlyNet.
+
+    Supports both ``"mujoco_treadmill"`` (tethered floating 3D foam ball) and
+    ``"mujoco_terrain"`` (free-moving 6-legged fly with ``LTM`` adhesion).
+    """
+
+    def __init__(
+        self,
+        engine: Any | None = None,
+        mode: Literal["mujoco_treadmill", "mujoco_terrain"] = "mujoco_treadmill",
+        octopamine: float = 0.35,
+        stochastic_receptors: bool = False,
+        adhesion_max_uN: float = 12.0,
+        seed: int = 42,
+        cfg: dict[str, Any] | None = None,
+    ) -> None:
+        self.mode: Literal["mujoco_treadmill", "mujoco_terrain"] = mode
+        self.cfg = dict(DEFAULT_MUJOCO_CFG)
+        if cfg:
+            self.cfg.update(cfg)
+        self._substeps = int(self.cfg["substeps_per_ms"])
+        self._ball_radius_mm = float(self.cfg["ball_radius_mm"])
+        self.octopamine = float(np.clip(octopamine, 0.0, 1.0))
+        self.stochastic_receptors = bool(stochastic_receptors)
+        self.adhesion_max_uN = float(max(0.0, adhesion_max_uN))
+        self._seed = int(seed)
+        self._rng = np.random.default_rng(self._seed)
+
+        xml, rest_cxtr_rad = build_male_fly_mjcf_xml(mode=mode, cfg=self.cfg)
+        self.mjcf_xml = xml
+        self.model = mujoco.MjModel.from_xml_string(xml)
+        self.data = mujoco.MjData(self.model)
+
+        # 42 leg joint addresses (6 legs x 7 joints)
+        self._all_42_q = np.array(
+            [
+                self.model.jnt_qposadr[self._id(mujoco.mjtObj.mjOBJ_JOINT, f"{pref}{leg}")]
+                for leg in LEG_NAMES_6
+                for pref in JOINT_PREFIXES_7
+            ],
+            dtype=np.int64,
+        )
+        self._thc_yaw_q = self._joint_qpos_arr("thc_yaw_")
+        self._thc_yaw_v = self._joint_dof_arr("thc_yaw_")
+        self._thc_pitch_q = self._joint_qpos_arr("thc_pitch_")
+        self._cxtr_q = self._joint_qpos_arr("coxa_pitch_")
+        self._cxtr_v = self._joint_dof_arr("coxa_pitch_")
+        self._ft_q = self._joint_qpos_arr("femur_tibia_")
+        self._ft_v = self._joint_dof_arr("femur_tibia_")
+        self._ta_q = self._joint_qpos_arr("tibia_tarsus_")
+        self._ta_v = self._joint_dof_arr("tibia_tarsus_")
+
+        # 42 actuator indices (7 per leg)
+        self._act_thc_yaw = self._act_arr("act_thc_yaw_")
+        self._act_thc_pitch = self._act_arr("act_thc_pitch_")
+        self._act_thc_roll = self._act_arr("act_thc_roll_")
+        self._act_cxtr = self._act_arr("act_cxtr_")
+        self._act_cxtr_roll = self._act_arr("act_cxtr_roll_")
+        self._act_ft = self._act_arr("act_ft_")
+        self._act_ta = self._act_arr("act_ta_")
+
+        # 15 non-leg articulated organ joint addresses & actuators (57 articulated DOFs total)
+        self._organ_15_q = np.array(
+            [self.model.jnt_qposadr[self._id(mujoco.mjtObj.mjOBJ_JOINT, name)] for name in ORGAN_JOINT_NAMES_15],
+            dtype=np.int64,
+        )
+        self._organ_15_v = np.array(
+            [self.model.jnt_dofadr[self._id(mujoco.mjtObj.mjOBJ_JOINT, name)] for name in ORGAN_JOINT_NAMES_15],
+            dtype=np.int64,
+        )
+        self._all_57_q = np.concatenate([self._all_42_q, self._organ_15_q])
+
+        self._neck_q = self._organ_15_q[0:3]
+        self._neck_v = self._organ_15_v[0:3]
+        self._wing_q = self._organ_15_q[3:9]        # [L_stroke, L_dev, L_pitch, R_stroke, R_dev, R_pitch]
+        self._wing_v = self._organ_15_v[3:9]
+        self._haltere_q = self._organ_15_q[9:11]    # [haltere_L, haltere_R]
+        self._haltere_v = self._organ_15_v[9:11]
+        self._prob_q = self._organ_15_q[11:13]      # [proboscis_rostrum, proboscis_haustellum]
+        self._prob_v = self._organ_15_v[11:13]
+        self._abd_q = self._organ_15_q[13:15]       # [abdomen_pitch, abdomen_yaw]
+        self._abd_v = self._organ_15_v[13:15]
+
+        self._organ_act_ids = np.array(
+            [self._id(mujoco.mjtObj.mjOBJ_ACTUATOR, f"act_{name}") for name in ORGAN_JOINT_NAMES_15],
+            dtype=np.int64,
+        )
+        self._act_neck = self._organ_act_ids[0:3]
+        self._act_wing = self._organ_act_ids[3:9]
+        self._act_haltere = self._organ_act_ids[9:11]
+        self._act_prob = self._organ_act_ids[11:13]
+        self._act_abd = self._organ_act_ids[13:15]
+
+        # Tarsus & organ body IDs
+        self._tarsus_body_ids = np.array(
+            [self._id(mujoco.mjtObj.mjOBJ_BODY, f"tarsus_{leg}") for leg in LEG_NAMES_6],
+            dtype=np.int64,
+        )
+        self._thorax_body_id = self._id(mujoco.mjtObj.mjOBJ_BODY, "thorax")
+        self._organ_body_ids: dict[str, int] = {
+            name: self._id(mujoco.mjtObj.mjOBJ_BODY, name) for name in _ORGAN_BODY_NAMES
+        }
+
+        # Sensor addresses
+        self._load_adr = np.array(
+            [self.model.sensor_adr[self._id(mujoco.mjtObj.mjOBJ_SENSOR, f"s_load_{leg}")] for leg in LEG_NAMES_6],
+            dtype=np.int64,
+        )
+        self._tip_vel_adr = np.array(
+            [self.model.sensor_adr[self._id(mujoco.mjtObj.mjOBJ_SENSOR, f"s_tip_vel_{leg}")] for leg in LEG_NAMES_6],
+            dtype=np.int64,
+        )
+        self._thorax_angvel_adr = int(self.model.sensor_adr[self._id(mujoco.mjtObj.mjOBJ_SENSOR, "s_thorax_angvel")])
+        if mode == "mujoco_treadmill":
+            self._ball_quat_adr = int(self.model.sensor_adr[self._id(mujoco.mjtObj.mjOBJ_SENSOR, "s_ball_quat")])
+            self._ball_angvel_adr = int(self.model.sensor_adr[self._id(mujoco.mjtObj.mjOBJ_SENSOR, "s_ball_angvel")])
+        else:
+            self._thorax_pos_adr = int(self.model.sensor_adr[self._id(mujoco.mjtObj.mjOBJ_SENSOR, "s_thorax_pos")])
+            self._thorax_quat_adr = int(self.model.sensor_adr[self._id(mujoco.mjtObj.mjOBJ_SENSOR, "s_thorax_quat")])
+            self._thorax_linvel_adr = int(self.model.sensor_adr[self._id(mujoco.mjtObj.mjOBJ_SENSOR, "s_thorax_linvel")])
+
+        # Left (+1) vs Right (-1) leg side signs and anatomical yaw retraction signs:
+        # Fly faces +X (0 deg), left is +Y (+90 deg), rear is -X (+/-180 deg).
+        # Therefore posterior retraction sweeps +45 -> +135 (+Z, +1) on Left legs,
+        # and -45 -> -135 (-Z, -1) on Right legs!
+        self._side_sign = np.array([row[2] for row in LEG_LAYOUT], dtype=np.float64)
+        self._retract_yaw_sign = self._side_sign.copy()
+
+        # NMJ precomputed 1 ms discrete-time constants
+        self._u0 = _NMJ_PARAMS["u0"].copy()
+        self._stp_fac_dec = np.exp(-1.0 / _NMJ_PARAMS["tau_fac_ms"])
+        self._stp_rec_dec = np.exp(-1.0 / _NMJ_PARAMS["tau_rec_ms"])
+        self._iia_dec = math.exp(-1.0 / _NMJ_PARAMS["tau_iia_ms"])
+        self._iib_dec = math.exp(-1.0 / _NMJ_PARAMS["tau_iib_ms"])
+        self._des_dec = math.exp(-1.0 / _NMJ_PARAMS["tau_des_ms"])
+        self._frac_iia = _NMJ_PARAMS["frac_iia"].copy()
+        self._frac_iib = _NMJ_PARAMS["frac_iib"].copy()
+        self._ca_dec = np.exp(-1.0 / _NMJ_PARAMS["tau_ca_ms"])
+        self._ca_gain = _NMJ_PARAMS["ca_gain"].copy()
+        self._k50_cubed = _NMJ_PARAMS["k50"] ** 3
+        self._tau_rise = _NMJ_PARAMS["tau_rise_ms"].copy()
+        self._tau_fall = _NMJ_PARAMS["tau_fall_ms"].copy()
+        self._tier_w = _NMJ_PARAMS["tier_weights"].copy()
+        self._vmax = _NMJ_PARAMS["vmax_rad_s"].copy()
+
+        # Vibration complex phasors (100-400 Hz)
+        self._vib_step_z = np.exp(-1.0 / _VIB_MODES_TAU_MS + 1j * 2.0 * math.pi * _VIB_MODES_HZ * 0.001)
+
+        # Ache-Matheson passive cuticular spring parameters
+        self._cxtr_k = np.full(6, _PASSIVE_CUTICLE["cxtr_k"], dtype=np.float64)
+        self._ft_k = np.full(6, _PASSIVE_CUTICLE["ft_k"], dtype=np.float64)
+        self._ta_k = np.full(6, _PASSIVE_CUTICLE["ta_k"], dtype=np.float64)
+        self._rest0_cxtr = rest_cxtr_rad.copy()
+        self._rest0_ft = np.zeros(6, dtype=np.float64)
+        self._rest0_ta = np.zeros(6, dtype=np.float64)
+        self._hist_alpha = 1.0 - math.exp(-1.0 / (_PASSIVE_CUTICLE["tau_hist_ms"] * self._substeps))
+
+        # Engine bindings, vectorized index maps, auxiliary readouts, and custom channels
+        self._engine: Any | None = None
+        self._mn_flat_idx = np.empty(0, dtype=np.int64)
+        self._mn_flat_dst = np.empty(0, dtype=np.int64)
+        self._ltm_flat_idx = np.empty(0, dtype=np.int64)
+        self._ltm_flat_dst = np.empty(0, dtype=np.int64)
+        self._sn_flat_idx = np.empty(0, dtype=np.int64)
+        self._sn_flat_ch = np.empty(0, dtype=np.int64)
+        self._sn_has_dups = False
+        self._sn_uniq_idx = np.empty(0, dtype=np.int64)
+        self._sn_uniq_inv = np.empty(0, dtype=np.int64)
+
+        # Non-leg 18-pool neural motor bindings & 6-ch organ sensory bindings (PO / wCS / hCS)
+        self._org_flat_idx = np.empty(0, dtype=np.int64)
+        self._org_flat_dst = np.empty(0, dtype=np.int64)
+        self._org_pool_sizes = np.ones(18, dtype=np.float64)
+        self._org_sn_flat_idx = np.empty(0, dtype=np.int64)
+        self._org_sn_flat_ch = np.empty(0, dtype=np.int64)
+        self._org_sn_has_dups = False
+        self._org_sn_uniq_idx = np.empty(0, dtype=np.int64)
+        self._org_sn_uniq_inv = np.empty(0, dtype=np.int64)
+
+        self._aux_indices: dict[str, np.ndarray] = {}
+        self._aux_rates_hz: dict[str, float] = {}
+        self._custom_channels: dict[str, _CustomChannel] = {}
+
+        # Optional renderer cache
+        self._renderer: Any | None = None
+        self._renderer_size: tuple[int, int] = (0, 0)
+        self.last_render_error: str | None = None
+
+        self._mn_buf = np.zeros((6, 6, 3), dtype=np.float64)
+        self._ltm_buf = np.zeros((6, 3), dtype=np.float64)
+        self._last_output = MotorOutput()
+
+        if engine is not None:
+            self.bind_engine(engine)
+        self.reset()
+
+    def _id(self, kind: int, name: str) -> int:
+        idx = mujoco.mj_name2id(self.model, kind, name)
+        if idx < 0:
+            raise ValueError(f"Missing MuJoCo object {name!r}")
+        return idx
+
+    def _joint_qpos_arr(self, prefix: str) -> np.ndarray:
+        return np.array(
+            [self.model.jnt_qposadr[self._id(mujoco.mjtObj.mjOBJ_JOINT, f"{prefix}{leg}")] for leg in LEG_NAMES_6],
+            dtype=np.int64,
+        )
+
+    def _joint_dof_arr(self, prefix: str) -> np.ndarray:
+        return np.array(
+            [self.model.jnt_dofadr[self._id(mujoco.mjtObj.mjOBJ_JOINT, f"{prefix}{leg}")] for leg in LEG_NAMES_6],
+            dtype=np.int64,
+        )
+
+    def _act_arr(self, prefix: str) -> np.ndarray:
+        return np.array(
+            [self._id(mujoco.mjtObj.mjOBJ_ACTUATOR, f"{prefix}{leg}") for leg in LEG_NAMES_6],
+            dtype=np.int64,
+        )
+
+    # -----------------------------------------------------------------------
+    # Engine Binding & Custom Channels
+    # -----------------------------------------------------------------------
+
+    def bind_engine(self, engine: Any) -> None:
+        """Bind a duck-typed FlyNet engine for MN readouts and SN proprioception."""
+        self._engine = engine
+
+        mn_idx_parts: list[np.ndarray] = []
+        mn_dst_parts: list[np.ndarray] = []
+        ltm_idx_parts: list[np.ndarray] = []
+        ltm_dst_parts: list[np.ndarray] = []
+        mn_pools = engine.get_leg_mn_pools() if hasattr(engine, "get_leg_mn_pools") else {}
+        for leg_i, leg in enumerate(LEG_NAMES_6):
+            leg_dict = mn_pools.get(leg, {}) if isinstance(mn_pools, dict) else {}
+            for p_i, pool in enumerate(MN_POOL_NAMES):
+                pool_dict = leg_dict.get(pool, {}) if isinstance(leg_dict, dict) else {}
+                dst_m = p_i if p_i < 4 else (4 if p_i in (4, 6) else 5)
+                for t_i, tier in enumerate(TIER_NAMES):
+                    raw = pool_dict.get(tier, ()) if isinstance(pool_dict, dict) else ()
+                    idx = _as_numpy_1d(raw).astype(np.int64, copy=False)
+                    if idx.size == 0:
+                        continue
+                    mn_idx_parts.append(idx)
+                    mn_dst_parts.append(np.full(idx.size, leg_i * 18 + dst_m * 3 + t_i, dtype=np.int64))
+                    if p_i == 6:  # LTM
+                        ltm_idx_parts.append(idx)
+                        ltm_dst_parts.append(np.full(idx.size, leg_i * 3 + t_i, dtype=np.int64))
+        self._mn_flat_idx = np.concatenate(mn_idx_parts) if mn_idx_parts else np.empty(0, dtype=np.int64)
+        self._mn_flat_dst = np.concatenate(mn_dst_parts) if mn_dst_parts else np.empty(0, dtype=np.int64)
+        self._ltm_flat_idx = np.concatenate(ltm_idx_parts) if ltm_idx_parts else np.empty(0, dtype=np.int64)
+        self._ltm_flat_dst = np.concatenate(ltm_dst_parts) if ltm_dst_parts else np.empty(0, dtype=np.int64)
+
+        sn_idx_parts: list[np.ndarray] = []
+        sn_ch_parts: list[np.ndarray] = []
+        sn_map = engine.get_leg_sn_channels() if hasattr(engine, "get_leg_sn_channels") else {}
+        for leg_i, leg in enumerate(LEG_NAMES_6):
+            leg_sn = sn_map.get(leg, {}) if isinstance(sn_map, dict) else {}
+            for ch_i, ch in enumerate(SENSORY_CHANNELS_10):
+                raw = leg_sn.get(ch, ()) if isinstance(leg_sn, dict) else ()
+                idx = _as_numpy_1d(raw).astype(np.int64, copy=False)
+                if idx.size == 0:
+                    continue
+                sn_idx_parts.append(idx)
+                sn_ch_parts.append(np.full(idx.size, leg_i * 10 + ch_i, dtype=np.int64))
+        if sn_idx_parts:
+            self._sn_flat_idx = np.concatenate(sn_idx_parts)
+            self._sn_flat_ch = np.concatenate(sn_ch_parts)
+            uniq, inv = np.unique(self._sn_flat_idx, return_inverse=True)
+            self._sn_has_dups = uniq.size != self._sn_flat_idx.size
+            self._sn_uniq_idx = uniq
+            self._sn_uniq_inv = inv
+        else:
+            self._sn_flat_idx = np.empty(0, dtype=np.int64)
+            self._sn_flat_ch = np.empty(0, dtype=np.int64)
+            self._sn_has_dups = False
+            self._sn_uniq_idx = np.empty(0, dtype=np.int64)
+            self._sn_uniq_inv = np.empty(0, dtype=np.int64)
+
+        # Auxiliary non-leg effectors for complete MotorOutput population
+        wing_pwr_L = _resolve_query_indices(engine, ("DLMn a, b", "DLMn c-f", "DVMn 1a-c", "DVMn 2a, b", "DVMn 3a, b", "DLM", "DVM"), side="L")
+        wing_pwr_R = _resolve_query_indices(engine, ("DLMn a, b", "DLMn c-f", "DVMn 1a-c", "DVMn 2a, b", "DVMn 3a, b", "DLM", "DVM"), side="R")
+        wing_str_L = _resolve_query_indices(
+            engine,
+            ("b1 MN", "b2 MN", "b3 MN", "i1 MN", "i2 MN", "iii1 MN", "iii3 MN",
+             "hg1 MN", "hg2 MN", "hg3 MN", "hg4 MN", "ps1 MN", "ps2 MN",
+             "tp1 MN", "tp2 MN", "tpn MN", "MNwm35", "MNwm36"),
+            side="L",
+        )
+        wing_str_R = _resolve_query_indices(
+            engine,
+            ("b1 MN", "b2 MN", "b3 MN", "i1 MN", "i2 MN", "iii1 MN", "iii3 MN",
+             "hg1 MN", "hg2 MN", "hg3 MN", "hg4 MN", "ps1 MN", "ps2 MN",
+             "tp1 MN", "tp2 MN", "tpn MN", "MNwm35", "MNwm36"),
+            side="R",
+        )
+        wing_dn_L = _resolve_query_indices(engine, ("DN_wing_L",))
+        wing_dn_R = _resolve_query_indices(engine, ("DN_wing_R",))
+        wing_song_L = _resolve_query_indices(engine, ("pIP10", "dPR1"), side="L")
+        wing_song_R = _resolve_query_indices(engine, ("pIP10", "dPR1"), side="R")
+
+        neck_queries = (
+            "neck_motor", "NMN", "ADNM1 MN", "ADNM2 MN", "FNM2",
+            "MNnm03", "MNnm07,MNnm12", "MNnm08", "MNnm09", "MNnm10", "MNnm11", "MNnm13", "MNnm14",
+            "CvN4", "CvN5", "CvN6", "CvN7", "DNg02", "DNg01",
+        )
+        neck_L = _resolve_query_indices(engine, neck_queries, side="L")
+        neck_R = _resolve_query_indices(engine, neck_queries, side="R")
+        if neck_L.size == 0 and neck_R.size == 0:
+            # Fallback for mock engines that return unsided indices for "neck_motor"
+            neck_all = _resolve_query_indices(engine, ("neck_motor", "NMN", "DNg"))
+            if neck_all.size > 0:
+                mid = max(1, neck_all.size // 2)
+                neck_L = neck_all[:mid]
+                neck_R = neck_all[mid:] if neck_all.size > 1 else neck_all
+
+        lptc_L = _resolve_query_indices(engine, ("LPTC",), side="L")
+        lptc_R = _resolve_query_indices(engine, ("LPTC",), side="R")
+        halt_L = _resolve_query_indices(engine, ("hDVM MN", "hi1 MN", "hi2 MN", "hiii2 MN", "MNhm03", "MNhm42", "MNhm43"), side="L")
+        halt_R = _resolve_query_indices(engine, ("hDVM MN", "hi1 MN", "hi2 MN", "hiii2 MN", "MNhm03", "MNhm42", "MNhm43"), side="R")
+        prob_ros = _resolve_query_indices(engine, ("MN_PER", "MN9"))
+        prob_hau = _resolve_query_indices(engine, ("MN_PER", "MN9", "MN11D", "MN11V", "MN12D", "MN6", "MN7", "MN8"))
+        abd_L = _resolve_query_indices(engine, ("MNad", "abdomen_motor", "fruDsx"), side="L")
+        abd_R = _resolve_query_indices(engine, ("MNad", "abdomen_motor", "fruDsx"), side="R")
+
+        org_pools: tuple[np.ndarray, ...] = (
+            neck_L,       # 0
+            neck_R,       # 1
+            lptc_L,       # 2
+            lptc_R,       # 3
+            wing_pwr_L,   # 4
+            wing_pwr_R,   # 5
+            wing_str_L,   # 6
+            wing_str_R,   # 7
+            wing_dn_L,    # 8
+            wing_dn_R,    # 9
+            wing_song_L,  # 10
+            wing_song_R,  # 11
+            halt_L,       # 12
+            halt_R,       # 13
+            prob_ros,     # 14
+            prob_hau,     # 15
+            abd_L,        # 16
+            abd_R,        # 17
+        )
+        org_idx_parts: list[np.ndarray] = []
+        org_dst_parts: list[np.ndarray] = []
+        org_sizes = np.ones(len(org_pools), dtype=np.float64)
+        for p_i, arr in enumerate(org_pools):
+            if arr.size > 0:
+                org_idx_parts.append(arr)
+                org_dst_parts.append(np.full(arr.size, p_i, dtype=np.int64))
+                org_sizes[p_i] = float(arr.size)
+        self._org_flat_idx = np.concatenate(org_idx_parts) if org_idx_parts else np.empty(0, dtype=np.int64)
+        self._org_flat_dst = np.concatenate(org_dst_parts) if org_dst_parts else np.empty(0, dtype=np.int64)
+        self._org_pool_sizes = org_sizes
+
+        # Non-leg ascending sensory targets: PO neck hair-plates, wCS wing CS, hCS haltere CS
+        po_L = _resolve_query_indices(
+            engine, ("prosternal_sn", "neck_sn", "SNcv", "SNpp01", "SNpp02", "SNpp03", "SNpp04", "SNpp05", "SApp01", "SApp04", "SAxx02"), side="L"
+        )
+        po_R = _resolve_query_indices(
+            engine, ("prosternal_sn", "neck_sn", "SNcv", "SNpp01", "SNpp02", "SNpp03", "SNpp04", "SNpp05", "SApp01", "SApp04", "SAxx02"), side="R"
+        )
+        wcs_L = _resolve_query_indices(
+            engine, ("wing_cs", "wCS", "SNwi", "SNpp16", "SNpp19", "SNpp20", "SNpp21", "SNpp23", "SNpp24", "SApp06,SApp15", "SApp07", "SApp08", "SApp23"), side="L"
+        )
+        wcs_R = _resolve_query_indices(
+            engine, ("wing_cs", "wCS", "SNwi", "SNpp16", "SNpp19", "SNpp20", "SNpp21", "SNpp23", "SNpp24", "SApp06,SApp15", "SApp07", "SApp08", "SApp23"), side="R"
+        )
+        hcs_L = _resolve_query_indices(
+            engine, ("haltere_cs", "hCS", "SNha", "SNpp28", "SNpp30", "SNpp31", "SNpp32", "SNpp33", "SNpp34", "SNpp35", "SNpp36", "SNpp37", "SNpp38", "SApp13", "SApp14", "SApp19", "SApp20", "SApp21", "SApp23"), side="L"
+        )
+        hcs_R = _resolve_query_indices(
+            engine, ("haltere_cs", "hCS", "SNha", "SNpp28", "SNpp30", "SNpp31", "SNpp32", "SNpp33", "SNpp34", "SNpp35", "SNpp36", "SNpp37", "SNpp38", "SApp13", "SApp14", "SApp19", "SApp20", "SApp21", "SApp23"), side="R"
+        )
+        org_sn_parts: list[np.ndarray] = []
+        org_sn_ch_parts: list[np.ndarray] = []
+        for ch_i, arr in enumerate((po_L, po_R, wcs_L, wcs_R, hcs_L, hcs_R)):
+            if arr.size > 0:
+                org_sn_parts.append(arr)
+                org_sn_ch_parts.append(np.full(arr.size, ch_i, dtype=np.int64))
+        if org_sn_parts:
+            self._org_sn_flat_idx = np.concatenate(org_sn_parts)
+            self._org_sn_flat_ch = np.concatenate(org_sn_ch_parts)
+            u_o, inv_o = np.unique(self._org_sn_flat_idx, return_inverse=True)
+            self._org_sn_has_dups = u_o.size != self._org_sn_flat_idx.size
+            self._org_sn_uniq_idx = u_o
+            self._org_sn_uniq_inv = inv_o
+        else:
+            self._org_sn_flat_idx = np.empty(0, dtype=np.int64)
+            self._org_sn_flat_ch = np.empty(0, dtype=np.int64)
+            self._org_sn_has_dups = False
+            self._org_sn_uniq_idx = np.empty(0, dtype=np.int64)
+            self._org_sn_uniq_inv = np.empty(0, dtype=np.int64)
+
+        self._aux_indices = {
+            "escape": _resolve_query_indices(engine, ("DN_escape", "DNp01_GF", "DNp01", "TTMn")),
+            "halt": _resolve_query_indices(engine, ("DN_halt", "DNp09")),
+            "groom": _resolve_query_indices(engine, ("DN_groom", "aDN1", "aDN2", "DNg11")),
+            "wing_L": np.unique(np.concatenate([wing_dn_L, wing_pwr_L, wing_str_L, wing_song_L])),
+            "wing_R": np.unique(np.concatenate([wing_dn_R, wing_pwr_R, wing_str_R, wing_song_R])),
+            "per": prob_ros,
+        }
+        self._aux_rates_hz = {k: 0.0 for k in self._aux_indices}
+
+        # Re-resolve any previously registered custom channels
+        for ch in self._custom_channels.values():
+            ch.indices = _resolve_query_indices(engine, ch.query, side=ch.side)
+
+    def register_channel(
+        self,
+        name: str,
+        query: int | str | Sequence[int | str],
+        tau_ms: float = 15.0,
+        gain: float = 1.0,
+        threshold: float | None = None,
+        side: str | None = None,
+    ) -> np.ndarray:
+        """Bind arbitrary neurons/populations to `out.custom_channels[name]`."""
+        idx = _resolve_query_indices(self._engine, query, side=side)
+        self._custom_channels[name] = _CustomChannel(
+            name=name,
+            query=query,
+            side=side,
+            tau_ms=max(0.5, float(tau_ms)),
+            gain=float(gain),
+            threshold=None if threshold is None else float(threshold),
+            indices=idx,
+            rate_hz=0.0,
+        )
+        return idx.copy()
+
+    # Alias matching both naming conventions
+    register_custom_channel = register_channel
+
+    def unregister_channel(self, name: str) -> None:
+        self._custom_channels.pop(name, None)
+
+    def list_channels(self) -> list[str]:
+        return list(self._custom_channels.keys())
+
+    # -----------------------------------------------------------------------
+    # Audit & Reset
+    # -----------------------------------------------------------------------
+
+    def mass_audit(self) -> dict[str, Any]:
+        """Return exact compiled MuJoCo masses (mg), organ breakdown, and 57-DOF audit."""
+        per_organ_mg: dict[str, float] = {
+            name: float(self.model.body_mass[bid]) * 1e3
+            for name, bid in self._organ_body_ids.items()
+        }
+        body_mg = sum(per_organ_mg.values())
+        leg_masses_mg: dict[str, float] = {}
+        for leg in LEG_NAMES_6:
+            m_leg = 0.0
+            for part in ("coxa", "femur", "tibia", "tarsus"):
+                bid = self._id(mujoco.mjtObj.mjOBJ_BODY, f"{part}_{leg}")
+                m_leg += float(self.model.body_mass[bid]) * 1e3
+            leg_masses_mg[leg] = m_leg
+        legs_total_mg = sum(leg_masses_mg.values())
+        total_fly_mg = body_mg + legs_total_mg
+        leg_dofs = int(self._all_42_q.size)
+        organ_dofs = int(self._organ_15_q.size)
+        return {
+            "total_fly_mg": total_fly_mg,
+            "central_body_mg": body_mg,
+            "all_legs_mg": legs_total_mg,
+            "leg_mass_fraction": legs_total_mg / total_fly_mg,
+            "per_organ_mg": per_organ_mg,
+            "per_leg_mg": leg_masses_mg,
+            "fly_weight_uN": total_fly_mg * 9.81,
+            "leg_dofs": leg_dofs,
+            "organ_dofs": organ_dofs,
+            "total_dofs": leg_dofs + organ_dofs,
+            "leg_actuators": leg_dofs,
+            "organ_actuators": organ_dofs,
+            "total_actuators": int(self.model.nu),
+        }
+
+    def reset(self) -> None:
+        """Reset MuJoCo physics, NMJ states, FIFOs, and mechanosensory channels."""
+        mujoco.mj_resetData(self.model, self.data)
+        self._rng = np.random.default_rng(self._seed)
+
+        # Place legs in calibrated standing posture & wings at neutral folded deviation
+        self.data.qpos[self._cxtr_q] = self._rest0_cxtr
+        self.data.qpos[self._ft_q] = self._rest0_ft
+        self.data.qpos[self._ta_q] = self._rest0_ta
+        self.data.qpos[self._wing_q[1]] = math.radians(5.0)
+        self.data.qpos[self._wing_q[4]] = math.radians(5.0)
+        mujoco.mj_forward(self.model, self.data)
+
+        # 3-tier NMJ & muscle state tensors: shape (6 legs, 6 muscles, 3 tiers)
+        shape = (6, 6, 3)
+        self._nmj_delay = np.zeros((NMJ_DELAY_MS, 6, 6, 3), dtype=np.float64)
+        self._ltm_delay = np.zeros((NMJ_DELAY_MS, 6, 3), dtype=np.float64)
+        self.stp_u = np.broadcast_to(self._u0, shape).copy()
+        self.stp_r = np.ones(shape, dtype=np.float64)
+        self.g_iia = np.zeros(shape, dtype=np.float64)
+        self.g_iib = np.zeros(shape, dtype=np.float64)
+        self.des_iia = np.ones(shape, dtype=np.float64)
+        self.des_iib = np.ones(shape, dtype=np.float64)
+        self.calcium = np.zeros(shape, dtype=np.float64)
+        self.activation = np.zeros(shape, dtype=np.float64)
+        self.ltm_activation = np.zeros(6, dtype=np.float64)
+        self.muscle_torque_uNmm = np.zeros((6, 6), dtype=np.float64)
+        self.muscle_force_uN = np.zeros((6, 6), dtype=np.float64)
+        self._v_short_filt = np.zeros((6, 6), dtype=np.float64)
+
+        # Ache-Matheson history-dependent resting angles (rad)
+        self.rest_cxtr = self._rest0_cxtr.copy()
+        self.rest_ft = self._rest0_ft.copy()
+        self.rest_ta = self._rest0_ta.copy()
+
+        # Forces, vibrations, and 10-ch mechanosensory states
+        self.ground_forces_uN = np.zeros(6, dtype=np.float64)
+        self._prev_forces_uN = np.zeros(6, dtype=np.float64)
+        self._dfdt_uN_s = np.zeros(6, dtype=np.float64)
+        self._vib_z = np.zeros((6, len(_VIB_MODES_HZ)), dtype=np.complex128)
+        self.club_vibration_env = np.zeros(6, dtype=np.float64)
+
+        self.g_mech_6x10 = np.zeros((6, 10), dtype=np.float64)
+        self.receptor_rates_hz_6x10 = np.zeros((6, 10), dtype=np.float64)
+        self._claw_hyst_deg = np.zeros(6, dtype=np.float64)
+        self._prev_ft_qdot = np.zeros(6, dtype=np.float64)
+        self.fti_angle_deg = np.full(6, 90.0, dtype=np.float64)
+        self._sn_delay = np.zeros((ASCENDING_SN_DELAY_MS, 6, 10), dtype=np.float64)
+
+        # Non-leg 15-DOF organ neural, phase, aerodynamic, Coriolis, and sensory states
+        self._org_delay = np.zeros((NMJ_DELAY_MS, 18), dtype=np.float64)
+        self._org_rates_hz = np.zeros(18, dtype=np.float64)
+        self._wing_phase_rad = 0.0
+        self._haltere_phase_rad = 0.0
+        self._wing_env = np.zeros(2, dtype=np.float64)
+        self._prev_wing_v = np.zeros(6, dtype=np.float64)
+        self.aero_lift_uN = 0.0
+        self.aero_thrust_uN = 0.0
+        self.aero_yaw_torque_uN_mm = 0.0
+        self.aero_roll_torque_uN_mm = 0.0
+        self._aero_body_wrench = np.zeros(6, dtype=np.float64)
+        self.haltere_coriolis_uN = np.zeros(3, dtype=np.float64)
+        self.haltere_coriolis_LR_uN = np.zeros((2, 3), dtype=np.float64)
+        self._haltere_omega_hat = np.zeros(3, dtype=np.float64)
+        self.organ_g_mech_6 = np.zeros(6, dtype=np.float64)
+        self._organ_sn_delay = np.zeros((ASCENDING_SN_DELAY_MS, 6), dtype=np.float64)
+        self._wing_drive_L = 0.0
+        self._wing_drive_R = 0.0
+        self._wing_is_courtship = False
+        self._wing_freq_hz = 200.0
+        self._haltere_amp_rad = 0.55
+        self._neck_mn_tau = np.zeros(3, dtype=np.float64)
+        self._prob_tgt_rad = np.zeros(2, dtype=np.float64)
+        self._abd_tau = np.zeros(2, dtype=np.float64)
+
+        # Virtual locomotion accumulators
+        self._virtual_pos_mm = np.zeros(2, dtype=np.float64)
+        self._virtual_yaw_rad = 0.0
+        self._ball_rot_rad = np.zeros(3, dtype=np.float64)
+        self._forward_filt = 0.0
+        self._turn_filt = 0.0
+        self._lateral_filt = 0.0
+
+        for k in self._aux_rates_hz:
+            self._aux_rates_hz[k] = 0.0
+        for ch in self._custom_channels.values():
+            ch.rate_hz = 0.0
+
+        self.t_ms = 0
+
+        # Settle gently for 60 ms so all 6 legs seat evenly onto the ball or ground
+        for _ in range(60):
+            self._apply_passive_cuticular_recoil()
+            self.data.ctrl[:] = 0.0
+            self.data.xfrc_applied[:] = 0.0
+            for _s in range(self._substeps):
+                mujoco.mj_step(self.model, self.data)
+
+        # Zero residual settling velocity on the floating ball / thorax
+        if self.mode == "mujoco_treadmill":
+            ball_jnt = self._id(mujoco.mjtObj.mjOBJ_JOINT, "ball_rot")
+            ball_dof = int(self.model.jnt_dofadr[ball_jnt])
+            self.data.qvel[ball_dof : ball_dof + 3] = 0.0
+            mujoco.mj_forward(self.model, self.data)
+
+        self._prev_forces_uN[:] = np.maximum(0.0, self.data.sensordata[self._load_adr])
+        self._prev_ft_qdot[:] = self.data.qvel[self._ft_v]
+        self._prev_wing_v[:] = self.data.qvel[self._wing_v]
+        self._vib_z.fill(0.0j)
+        self._dfdt_uN_s.fill(0.0)
+        self._claw_hyst_deg.fill(0.0)
+        self._sense_1ms()
+        # Pre-fill 5 ms ascending proprioceptive FIFOs with natural resting posture feedback
+        self._sn_delay[:] = self.g_mech_6x10[None, :, :]
+        self._organ_sn_delay[:] = self.organ_g_mech_6[None, :]
+        self._last_output = self._build_motor_output()
+
+    # -----------------------------------------------------------------------
+    # MN Spike Decoding & 3-Tier Hill Muscle Physics
+    # -----------------------------------------------------------------------
+
+    def _extract_mn_from_spikes(self, spikes_1d: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Extract (6, 6, 3) muscle spikes + (6, 3) LTM spikes from CNS spike vector."""
+        buf = self._mn_buf
+        ltm = self._ltm_buf
+        buf.fill(0.0)
+        ltm.fill(0.0)
+        n = spikes_1d.size
+        if n == 0 or self._mn_flat_idx.size == 0:
+            return buf, ltm
+
+        idx = self._mn_flat_idx
+        dst = self._mn_flat_dst
+        if idx.max() >= n:
+            mask = idx < n
+            idx = idx[mask]
+            dst = dst[mask]
+        if idx.size > 0:
+            buf[:] = np.bincount(dst, weights=spikes_1d[idx], minlength=108).reshape(6, 6, 3)
+
+        if self._ltm_flat_idx.size > 0:
+            l_idx = self._ltm_flat_idx
+            l_dst = self._ltm_flat_dst
+            if l_idx.max() >= n:
+                mask = l_idx < n
+                l_idx = l_idx[mask]
+                l_dst = l_dst[mask]
+            if l_idx.size > 0:
+                ltm[:] = np.bincount(l_dst, weights=spikes_1d[l_idx], minlength=18).reshape(6, 3)
+        return buf, ltm
+
+    def _unpack_explicit_mn(self, mn_spikes: Any) -> tuple[np.ndarray, np.ndarray]:
+        """Accept dict or ndarray (6, 7, 3) / (6, 6, 3) / (6, 2, 3) MN spike counts."""
+        buf = self._mn_buf
+        ltm = self._ltm_buf
+        buf.fill(0.0)
+        ltm.fill(0.0)
+
+        if isinstance(mn_spikes, dict):
+            src = mn_spikes["pools"] if "pools" in mn_spikes and isinstance(mn_spikes["pools"], dict) else mn_spikes
+
+            def _add(key: str, dst_m: int, is_ltm: bool = False) -> None:
+                if key not in src or src[key] is None:
+                    return
+                arr = np.asarray(src[key], dtype=np.float64)
+                if arr.shape == (6, 3):
+                    buf[:, dst_m, :] += arr
+                    if is_ltm:
+                        ltm[:] += arr
+                elif arr.shape == (6,):
+                    buf[:, dst_m, 0] += 0.50 * arr
+                    buf[:, dst_m, 1] += 0.30 * arr
+                    buf[:, dst_m, 2] += 0.20 * arr
+                    if is_ltm:
+                        ltm[:, 0] += 0.50 * arr
+                        ltm[:, 1] += 0.30 * arr
+                        ltm[:, 2] += 0.20 * arr
+                else:
+                    raise ValueError(f"Pool {key!r} has invalid shape {arr.shape}; expected (6, 3) or (6,)")
+
+            _add("Tr_dep", 0)
+            _add("Tr_lev", 1)
+            _add("Ti_flex", 2)
+            _add("Ti_ext", 3)
+            _add("Ta_dep", 4)
+            _add("LTM", 4, is_ltm=True)
+            _add("Ta_dep_LTM", 4, is_ltm=True)
+            _add("Ta_lev", 5)
+            return buf, ltm
+
+        arr = np.asarray(mn_spikes, dtype=np.float64)
+        if arr.shape == (6, 7, 3):
+            buf[:, 0:4, :] = arr[:, 0:4, :]
+            buf[:, 4, :] = arr[:, 4, :] + arr[:, 6, :]
+            buf[:, 5, :] = arr[:, 5, :]
+            ltm[:] = arr[:, 6, :]
+        elif arr.shape == (6, 6, 3):
+            buf[:] = arr
+            ltm[:] = 0.5 * arr[:, 4, :]
+        elif arr.shape == (6, 2, 3):
+            flx, ext = arr[:, 0, :], arr[:, 1, :]
+            buf[:, 0, :] = 0.90 * flx
+            buf[:, 1, :] = 0.75 * ext
+            buf[:, 2, :] = 1.00 * flx
+            buf[:, 3, :] = 1.00 * ext
+            buf[:, 4, :] = 0.80 * flx
+            buf[:, 5, :] = 0.65 * ext
+            ltm[:] = 0.50 * flx
+        else:
+            raise ValueError(f"Unsupported explicit mn_spikes shape {arr.shape}")
+        return buf, ltm
+
+    def _step_nmj_and_muscles(
+        self,
+        incoming_6x6x3: np.ndarray,
+        incoming_ltm_6x3: np.ndarray,
+        oa: float,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Advance 3-tier Azevedo (2020) STP + GluRIIA/IIB + Hill muscle ODE by 1 ms."""
+        self.stp_u = self._u0 + (self.stp_u - self._u0) * self._stp_fac_dec
+        self.stp_r = 1.0 - (1.0 - self.stp_r) * self._stp_rec_dec
+
+        oa_rel = 1.0 + _NMJ_PARAMS["oa_release_gain"] * oa
+        q_rel = self.stp_u * self.stp_r * incoming_6x6x3 * oa_rel
+
+        has_sp = incoming_6x6x3 > 0.0
+        if np.any(has_sp):
+            frac = np.minimum(1.0, incoming_6x6x3 / _POOL_NEFF[None, :, :])
+            u_next = self.stp_u + self._u0 * (1.0 - self.stp_u) * frac
+            r_next = np.maximum(0.05, self.stp_r * (1.0 - self.stp_u * frac))
+            self.stp_u = np.where(has_sp, u_next, self.stp_u)
+            self.stp_r = np.where(has_sp, r_next, self.stp_r)
+
+        self.des_iia = 1.0 - (1.0 - self.des_iia) * self._des_dec
+        self.des_iib = 1.0 - (1.0 - self.des_iib) * self._des_dec
+        self.g_iia = self.g_iia * self._iia_dec + self.des_iia * q_rel
+        self.g_iib = self.g_iib * self._iib_dec + self.des_iib * q_rel
+        if np.any(has_sp):
+            q_eff = np.minimum(q_rel, 2.5)
+            self.des_iia = np.maximum(0.25, self.des_iia * (1.0 - _NMJ_PARAMS["desens_iia"] * q_eff))
+            self.des_iib = np.maximum(0.20, self.des_iib * (1.0 - _NMJ_PARAMS["desens_iib"] * q_eff))
+
+        g_nmj = self._frac_iia * self.g_iia + self._frac_iib * self.g_iib
+
+        self.calcium *= self._ca_dec
+        self.calcium += (1.0 - self.calcium) * (1.0 - np.exp(-self._ca_gain * g_nmj))
+        ca3 = self.calcium * self.calcium * self.calcium
+        a_inf = ca3 / (self._k50_cubed + ca3)
+
+        tau_fall_eff = self._tau_fall / (1.0 + _NMJ_PARAMS["oa_relax_accel"] * oa)
+        a_rise = 1.0 - np.exp(-1.0 / self._tau_rise)
+        a_fall = 1.0 - np.exp(-1.0 / tau_fall_eff)
+        alpha = np.where(a_inf > self.activation, a_rise, a_fall)
+        self.activation += (a_inf - self.activation) * alpha
+
+        # Track smooth LTM claw/pulvillus adhesion engagement in [0, 1]
+        ltm_drive = np.clip((incoming_ltm_6x3 * self._tier_w[None, :]).sum(axis=1) * 1.5, 0.0, 1.0)
+        self.ltm_activation += (ltm_drive - self.ltm_activation) * (1.0 - math.exp(-1.0 / 12.0))
+
+        # Hill force-length and hyperbolic force-velocity
+        q_cxtr = self.data.qpos[self._cxtr_q]
+        v_cxtr = self.data.qvel[self._cxtr_v]
+        q_ft = self.data.qpos[self._ft_q]
+        v_ft = self.data.qvel[self._ft_v]
+        q_ta = self.data.qpos[self._ta_q]
+        v_ta = self.data.qvel[self._ta_v]
+
+        q_m = np.stack([q_cxtr, -q_cxtr, q_ft, -q_ft, q_ta, -q_ta], axis=1)
+        v_raw = np.stack([v_cxtr, -v_cxtr, v_ft, -v_ft, v_ta, -v_ta], axis=1)
+        a_se = 1.0 - math.exp(-1.0 / _NMJ_PARAMS["tau_se_vel_ms"])
+        self._v_short_filt += a_se * (v_raw - self._v_short_filt)
+        v_short = self._v_short_filt
+
+        f_len = np.exp(-((q_m / 0.85) ** 2))[:, :, None]
+        c_h = _NMJ_PARAMS["hill_curvature"]
+        v_norm = v_short[:, :, None] / self._vmax[None, None, :]
+        f_vel_conc = np.maximum(0.15, (1.0 - v_norm) / (1.0 + c_h * np.maximum(0.0, v_norm)))
+        f_vel_ecc = 1.0 + 0.35 * np.tanh(-2.0 * np.minimum(0.0, v_norm))
+        f_vel = np.where(v_norm >= 0.0, f_vel_conc, f_vel_ecc)
+
+        act_weighted = (self.activation * self._tier_w[None, None, :] * f_len * f_vel).sum(axis=2)
+        self.muscle_torque_uNmm[:] = act_weighted * _MUSCLE_MAX_TORQUE_UNMM[None, :]
+        self.muscle_force_uN[:] = self.muscle_torque_uNmm / _MUSCLE_LEVER_MM[None, :]
+
+        # Anatomical joint torques (µN*mm):
+        #   - CxTr: Tr_dep - Tr_lev (stance depression vs swing levation)
+        #   - FTi : Ti_flex - Ti_ext (tibia flexion vs extension)
+        #   - TiTa: Ta_dep_LTM - Ta_lev (tarsal grip vs lift)
+        #   - ThC yaw: stance power-stroke retraction (coupled to Tr_dep + Ti_flex + Ta_dep_LTM)
+        #              vs swing recovery protraction (coupled to Tr_lev + Ta_lev)
+        tau_cxtr = self.muscle_torque_uNmm[:, 0] - self.muscle_torque_uNmm[:, 1]
+        tau_ft = self.muscle_torque_uNmm[:, 2] - self.muscle_torque_uNmm[:, 3]
+        tau_ta = self.muscle_torque_uNmm[:, 4] - self.muscle_torque_uNmm[:, 5]
+
+        stance_sweep = 0.72 * self.muscle_torque_uNmm[:, 0] + 0.40 * self.muscle_torque_uNmm[:, 4]
+        swing_protract = 0.78 * self.muscle_torque_uNmm[:, 1] + 0.35 * self.muscle_torque_uNmm[:, 5]
+        tau_thc_yaw = self._retract_yaw_sign * (stance_sweep - swing_protract)
+        return tau_thc_yaw, tau_cxtr, tau_ft, tau_ta
+
+    def _apply_passive_cuticular_recoil(self) -> None:
+        """Ache & Matheson (2013) cubic cuticular stiffening + viscoelastic resting creep."""
+        q_cxtr = self.data.qpos[self._cxtr_q]
+        q_ft = self.data.qpos[self._ft_q]
+        q_ta = self.data.qpos[self._ta_q]
+
+        kh = _PASSIVE_CUTICLE["kappa_hist"]
+        ha = self._hist_alpha
+        self.rest_cxtr += ha * ((self._rest0_cxtr + kh * (q_cxtr - self._rest0_cxtr)) - self.rest_cxtr)
+        self.rest_ft += ha * ((self._rest0_ft + kh * (q_ft - self._rest0_ft)) - self.rest_ft)
+        self.rest_ta += ha * ((self._rest0_ta + kh * (q_ta - self._rest0_ta)) - self.rest_ta)
+
+        d_cxtr = np.clip(q_cxtr - self.rest_cxtr, -0.8, 0.8)
+        d_ft = np.clip(q_ft - self.rest_ft, -0.8, 0.8)
+        d_ta = np.clip(q_ta - self.rest_ta, -0.8, 0.8)
+
+        tau_nl_cxtr = self._cxtr_k * ((self.rest_cxtr - self._rest0_cxtr) - _PASSIVE_CUTICLE["cxtr_alpha"] * (d_cxtr ** 3))
+        tau_nl_ft = self._ft_k * ((self.rest_ft - self._rest0_ft) - _PASSIVE_CUTICLE["ft_alpha"] * (d_ft ** 3))
+        tau_nl_ta = self._ta_k * ((self.rest_ta - self._rest0_ta) - _PASSIVE_CUTICLE["ta_alpha"] * (d_ta ** 3))
+
+        self.data.qfrc_applied[:] = 0.0
+        self.data.qfrc_applied[self._cxtr_v] = tau_nl_cxtr
+        self.data.qfrc_applied[self._ft_v] = tau_nl_ft
+        self.data.qfrc_applied[self._ta_v] = tau_nl_ta
+
+    def _apply_tarsal_adhesion(self) -> None:
+        """Apply LTM-driven tarsal claw/pulvillus downward micro-adhesion in terrain mode."""
+        self.data.xfrc_applied[:] = 0.0
+        if self.mode != "mujoco_terrain" or self.adhesion_max_uN <= 0.0:
+            return
+        for i in range(6):
+            if self.ground_forces_uN[i] > 0.1 and self.ltm_activation[i] > 0.02:
+                f_adh = self.adhesion_max_uN * float(self.ltm_activation[i])
+                self.data.xfrc_applied[self._tarsus_body_ids[i], 2] = -f_adh
+
+    # -----------------------------------------------------------------------
+    # 15-DOF Non-Leg Organ Biomechanics, Dickinson Aerodynamics & Coriolis Gyro
+    # -----------------------------------------------------------------------
+
+    def _extract_organ_rates_1ms(self, spikes_1d: np.ndarray) -> None:
+        """Decode 18 non-leg MaleCNS motor/DN pools through causal 5 ms efferent FIFO."""
+        slot = self.t_ms % NMJ_DELAY_MS
+        delayed_hz = self._org_delay[slot].copy()
+
+        n = spikes_1d.size
+        if n > 0 and self._org_flat_idx.size > 0:
+            idx = self._org_flat_idx
+            dst = self._org_flat_dst
+            if idx.max() >= n:
+                mask = idx < n
+                idx = idx[mask]
+                dst = dst[mask]
+            if idx.size > 0:
+                cnts = np.bincount(dst, weights=spikes_1d[idx], minlength=18)
+                self._org_delay[slot] = (cnts / self._org_pool_sizes) * 1000.0
+            else:
+                self._org_delay[slot].fill(0.0)
+        else:
+            self._org_delay[slot].fill(0.0)
+
+        alpha_org = 1.0 - math.exp(-1.0 / 12.0)
+        self._org_rates_hz += alpha_org * (delayed_hz - self._org_rates_hz)
+
+        # Unpack filtered neural activations in [0, 1]
+        r = self._org_rates_hz
+        a_nL = 1.0 - math.exp(-r[0] / 60.0) if r[0] > 0.0 else 0.0
+        a_nR = 1.0 - math.exp(-r[1] / 60.0) if r[1] > 0.0 else 0.0
+        a_lptc_L = 1.0 - math.exp(-r[2] / 80.0) if r[2] > 0.0 else 0.0
+        a_lptc_R = 1.0 - math.exp(-r[3] / 80.0) if r[3] > 0.0 else 0.0
+
+        a_wpL = 1.0 - math.exp(-r[4] / 50.0) if r[4] > 0.0 else 0.0
+        a_wpR = 1.0 - math.exp(-r[5] / 50.0) if r[5] > 0.0 else 0.0
+        a_wsL = 1.0 - math.exp(-r[6] / 50.0) if r[6] > 0.0 else 0.0
+        a_wsR = 1.0 - math.exp(-r[7] / 50.0) if r[7] > 0.0 else 0.0
+        a_wdL = 1.0 - math.exp(-r[8] / 40.0) if r[8] > 0.0 else 0.0
+        a_wdR = 1.0 - math.exp(-r[9] / 40.0) if r[9] > 0.0 else 0.0
+        a_sgL = 1.0 - math.exp(-r[10] / 35.0) if r[10] > 0.0 else 0.0
+        a_sgR = 1.0 - math.exp(-r[11] / 35.0) if r[11] > 0.0 else 0.0
+
+        a_hL = 1.0 - math.exp(-r[12] / 50.0) if r[12] > 0.0 else 0.0
+        a_hR = 1.0 - math.exp(-r[13] / 50.0) if r[13] > 0.0 else 0.0
+        a_pr = 1.0 - math.exp(-r[14] / 42.0) if r[14] > 0.0 else 0.0
+        a_ph = 1.0 - math.exp(-max(r[14], r[15]) / 42.0) if max(r[14], r[15]) > 0.0 else 0.0
+        a_abL = 1.0 - math.exp(-r[16] / 50.0) if r[16] > 0.0 else 0.0
+        a_abR = 1.0 - math.exp(-r[17] / 50.0) if r[17] > 0.0 else 0.0
+
+        # 1. Neck motor + optokinetic baseline torques (µN*mm; vestibular reflex added per substep)
+        self._neck_mn_tau[0] = 28.0 * (a_nL - a_nR) + 10.0 * (a_lptc_L - a_lptc_R)  # yaw
+        self._neck_mn_tau[1] = 16.0 * (0.5 * (a_nL + a_nR))                          # pitch
+        self._neck_mn_tau[2] = 20.0 * (a_nR - a_nL)                                  # roll
+
+        # 2. Wing bilateral flight (200 Hz) vs unilateral 167 Hz male courtship pulse song drive
+        dL = min(1.0, max(a_wpL, a_wdL, a_sgL, 0.85 * a_wsL))
+        dR = min(1.0, max(a_wpR, a_wdR, a_sgR, 0.85 * a_wsR))
+        self._wing_drive_L = dL
+        self._wing_drive_R = dR
+        asym = abs(dL - dR) / max(1e-6, dL + dR)
+        bilateral_flight = (max(a_wpL, a_wpR) > 0.10) or (min(a_wdL, a_wdR) > 0.25 and asym < 0.30)
+        self._wing_is_courtship = (not bilateral_flight) and (max(a_sgL, a_sgR) > 0.05 or asym > 0.30)
+        self._wing_freq_hz = 167.0 if self._wing_is_courtship else 200.0
+
+        # 3. Haltere oscillation amplitude (active baseline gyro + full flight amplitude)
+        flight_act = max(dL, dR, a_hL, a_hR)
+        self._haltere_amp_rad = 0.55 + 0.55 * flight_act
+
+        # 4. Proboscis target unfolding angles (0 folded -> extended when MN9/MN_PER fires)
+        self._prob_tgt_rad[0] = a_pr * math.radians(74.0)
+        self._prob_tgt_rad[1] = a_ph * math.radians(88.0)
+
+        # 5. Male abdomen pitch (ventral courtship flexion + flight trim) & yaw counter-balance
+        court_flex = max(a_sgL, a_sgR)
+        abd_sym = 0.5 * (a_abL + a_abR)
+        flight_trim = 8.0 if self.aero_lift_uN > 2.0 else 0.0
+        self._abd_tau[0] = -55.0 * (abd_sym + 0.70 * court_flex) + flight_trim
+        self._abd_tau[1] = 35.0 * (a_abL - a_abR) - 6.0 * float(np.clip(self._turn_filt, -3.0, 3.0))
+
+    def _compute_haltere_coriolis_and_gyro(self, dt_s: float) -> None:
+        """Compute exact 3D Coriolis force F_cor = -2 m_knob (Omega_th x v_haltere) and hCS gyro estimate."""
+        adr = self._thorax_angvel_adr
+        sd = self.data.sensordata
+        owx = float(sd[adr])
+        owy = float(sd[adr + 1])
+        owz = float(sd[adr + 2])
+        a_gyro = 1.0 - math.exp(-dt_s / 0.004)
+
+        if abs(owx) < 1e-9 and abs(owy) < 1e-9 and abs(owz) < 1e-9:
+            self.haltere_coriolis_LR_uN.fill(0.0)
+            self.haltere_coriolis_uN.fill(0.0)
+            self._haltere_omega_hat *= (1.0 - a_gyro)
+            return
+
+        # Rotate world angular velocity into thorax body frame: omega_body = R_th^T @ omega_world
+        xm = self.data.xmat[self._thorax_body_id]
+        obx = float(xm[0]) * owx + float(xm[3]) * owy + float(xm[6]) * owz
+        oby = float(xm[1]) * owx + float(xm[4]) * owy + float(xm[7]) * owz
+        obz = float(xm[2]) * owx + float(xm[5]) * owy + float(xm[8]) * owz
+
+        q_hL = float(self.data.qpos[self._haltere_q[0]])
+        q_hR = float(self.data.qpos[self._haltere_q[1]])
+        v_hL = float(self.data.qvel[self._haltere_v[0]])
+        v_hR = float(self.data.qvel[self._haltere_v[1]])
+
+        # Haltere knob velocities in thorax local frame (mm/s); u_L=(-0.5,+0.866,0), u_R=(-0.5,-0.866,0)
+        cL, sL = math.cos(q_hL), math.sin(q_hL)
+        cR, sR = math.cos(q_hR), math.sin(q_hR)
+        rk_vL = _HALTERE_KNOB_R_MM * v_hL
+        rk_vR = _HALTERE_KNOB_R_MM * v_hR
+        u_x = -0.5
+        u_y = 0.8660254037844386
+        vLx = rk_vL * (-sL * u_x)
+        vLy = rk_vL * (-sL * u_y)
+        vLz = rk_vL * cL
+        vRx = rk_vR * (-sR * u_x)
+        vRy = rk_vR * (sR * u_y)
+        vRz = rk_vR * cR
+
+        # Exact 3D Coriolis forces F_cor = -2 * m_knob * (omega_body x v) in µN
+        c_fac = -2.0 * _HALTERE_KNOB_MASS_G
+        fLx = c_fac * (oby * vLz - obz * vLy)
+        fLy = c_fac * (obz * vLx - obx * vLz)
+        fLz = c_fac * (obx * vLy - oby * vLx)
+        fRx = c_fac * (oby * vRz - obz * vRy)
+        fRy = c_fac * (obz * vRx - obx * vRz)
+        fRz = c_fac * (obx * vRy - oby * vRx)
+
+        self.haltere_coriolis_LR_uN[0, 0] = fLx
+        self.haltere_coriolis_LR_uN[0, 1] = fLy
+        self.haltere_coriolis_LR_uN[0, 2] = fLz
+        self.haltere_coriolis_LR_uN[1, 0] = fRx
+        self.haltere_coriolis_LR_uN[1, 1] = fRy
+        self.haltere_coriolis_LR_uN[1, 2] = fRz
+        self.haltere_coriolis_uN[0] = fLx + fRx
+        self.haltere_coriolis_uN[1] = fLy + fRy
+        self.haltere_coriolis_uN[2] = fLz + fRz
+
+        # Synchronous phase demodulation strictly from (F_cor_L, F_cor_R, v_L, v_R) via analytic 3x3 solve:
+        #   (v_L x F_cor_L + v_R x F_cor_R) / (-2 m_k) = [ (|v_L|^2 + |v_R|^2) I - v_L v_L^T - v_R v_R^T ] Omega
+        v_sq = vLx * vLx + vLy * vLy + vLz * vLz + vRx * vRx + vRy * vRy + vRz * vRz
+        if v_sq > 1.0:
+            inv_c = 1.0 / c_fac
+            bx = ((vLy * fLz - vLz * fLy) + (vRy * fRz - vRz * fRy)) * inv_c
+            by = ((vLz * fLx - vLx * fLz) + (vRz * fRx - vRx * fRz)) * inv_c
+            bz = ((vLx * fLy - vLy * fLx) + (vRx * fRy - vRy * fRx)) * inv_c
+
+            d_reg = v_sq + max(10.0, 0.04 * v_sq)
+            a00 = d_reg - vLx * vLx - vRx * vRx
+            a11 = d_reg - vLy * vLy - vRy * vRy
+            a22 = d_reg - vLz * vLz - vRz * vRz
+            a01 = -(vLx * vLy + vRx * vRy)
+            a02 = -(vLx * vLz + vRx * vRz)
+            a12 = -(vLy * vLz + vRy * vRz)
+
+            c00 = a11 * a22 - a12 * a12
+            c01 = a02 * a12 - a01 * a22
+            c02 = a01 * a12 - a02 * a11
+            c11 = a00 * a22 - a02 * a02
+            c12 = a01 * a02 - a00 * a12
+            c22 = a00 * a11 - a01 * a01
+            det = a00 * c00 + a01 * c01 + a02 * c02
+            if abs(det) > 1e-12:
+                inv_det = 1.0 / det
+                ox = max(-40.0, min(40.0, (c00 * bx + c01 * by + c02 * bz) * inv_det))
+                oy = max(-40.0, min(40.0, (c01 * bx + c11 * by + c12 * bz) * inv_det))
+                oz = max(-40.0, min(40.0, (c02 * bx + c12 * by + c22 * bz) * inv_det))
+            else:
+                ox = oy = oz = 0.0
+        else:
+            ox = oy = oz = 0.0
+
+        self._haltere_omega_hat[0] += a_gyro * (ox - self._haltere_omega_hat[0])
+        self._haltere_omega_hat[1] += a_gyro * (oy - self._haltere_omega_hat[1])
+        self._haltere_omega_hat[2] += a_gyro * (oz - self._haltere_omega_hat[2])
+
+    def _compute_wing_aerodynamics(self) -> tuple[float, float]:
+        """Dickinson, Lehmann & Sane (1999 Science) quasi-steady translational + rotational wing aerodynamics."""
+        q_w = self.data.qpos[self._wing_q]
+        v_w = self.data.qvel[self._wing_v]
+
+        f_z_tot = 0.0
+        f_x_tot = 0.0
+        tau_z_tot = 0.0
+        tau_x_tot = 0.0
+        strain_lr = [0.0, 0.0]
+
+        sin_tilt = math.sin(_WING_STROKE_TILT_RAD)
+        deg72 = math.radians(7.2)
+        deg982 = math.radians(9.82)
+        half_rho_s = 0.5 * _RHO_AIR_G_MM3 * _WING_AREA_MM2
+        rot_coeff = 0.5 * _WING_C_ROT * _RHO_AIR_G_MM3 * (_WING_CHORD_MM ** 2) * _WING_SPAN_MM
+
+        for s_i, side_sign in ((0, +1.0), (1, -1.0)):
+            off = s_i * 3
+            phi = float(q_w[off])
+            pitch = float(q_w[off + 2])
+            phi_dot = float(v_w[off])
+            dev_dot = float(v_w[off + 1])
+            pitch_dot = float(v_w[off + 2])
+
+            u_t = _WING_R2_MM * math.hypot(phi_dot, dev_dot)
+            if u_t <= 5.0:
+                continue
+
+            alpha = min(0.5 * math.pi, abs(pitch))
+            cl = max(0.0, 0.225 + 1.58 * math.sin(2.13 * alpha - deg72))
+            cd = max(0.05, 1.92 - 1.55 * math.cos(2.04 * alpha - deg982))
+
+            q_dyn = half_rho_s * (u_t * u_t)
+            f_lift_t = q_dyn * cl
+            f_drag_t = q_dyn * cd
+            f_rot = rot_coeff * u_t * abs(pitch_dot)
+
+            f_z = f_lift_t + 0.65 * f_rot
+            f_x = f_z * sin_tilt + 0.18 * f_drag_t * math.sin(max(0.0, phi))
+
+            # Center of pressure lateral arm (y_cp > 0 left, < 0 right)
+            y_cp = side_sign * (0.26 + _WING_RCP_MM * math.sin(max(0.0, phi)))
+            # Right-hand Z yaw torque: r x F -> -y_cp * f_x, plus sweep drag reaction
+            tau_z = -y_cp * f_x - side_sign * math.copysign(1.0, phi_dot) * f_drag_t * _WING_RCP_MM * 0.25
+            tau_x = y_cp * f_z
+
+            f_z_tot += f_z
+            f_x_tot += f_x
+            tau_z_tot += tau_z
+            tau_x_tot += tau_x
+            strain_lr[s_i] = f_z + f_drag_t
+
+        self.aero_lift_uN = f_z_tot
+        self.aero_thrust_uN = f_x_tot
+        self.aero_yaw_torque_uN_mm = tau_z_tot
+        self.aero_roll_torque_uN_mm = tau_x_tot
+        self._aero_body_wrench[0] = f_x_tot
+        self._aero_body_wrench[1] = 0.0
+        self._aero_body_wrench[2] = f_z_tot
+        self._aero_body_wrench[3] = tau_x_tot
+        self._aero_body_wrench[4] = 0.0
+        self._aero_body_wrench[5] = tau_z_tot
+        return strain_lr[0], strain_lr[1]
+
+    def _apply_aerodynamic_wrench(self) -> None:
+        """Apply Dickinson aerodynamic lift/thrust/torques to thorax in free-body terrain mode."""
+        if self.mode != "mujoco_terrain":
+            return
+        if self.aero_lift_uN <= 1e-3 and abs(self.aero_yaw_torque_uN_mm) <= 1e-3:
+            return
+        r_th = self.data.xmat[self._thorax_body_id].reshape(3, 3)
+        f_world = np.clip(r_th @ self._aero_body_wrench[0:3], -40.0, 40.0)
+        t_world = np.clip(r_th @ self._aero_body_wrench[3:6], -40.0, 40.0)
+        self.data.xfrc_applied[self._thorax_body_id, 0:3] += f_world
+        self.data.xfrc_applied[self._thorax_body_id, 3:6] += t_world
+
+    def _drive_organ_actuators_substep(self, dt_s: float) -> None:
+        """Drive all 15 non-leg organ actuators (neck, wings, halteres, proboscis, abdomen)."""
+        # 1. Advance wing & anti-phase haltere oscillators
+        dL, dR = self._wing_drive_L, self._wing_drive_R
+        wings_active = max(dL, dR) > 0.02
+        if wings_active:
+            w_omega = 2.0 * math.pi * self._wing_freq_hz
+            self._wing_phase_rad = (self._wing_phase_rad + w_omega * dt_s) % (2.0 * math.pi)
+            if not self._wing_is_courtship:
+                # Halteres lock strictly anti-phase to bilateral wingbeat in flight
+                self._haltere_phase_rad = (self._wing_phase_rad + math.pi) % (2.0 * math.pi)
+                h_omega = w_omega
+            else:
+                h_omega = 2.0 * math.pi * 195.0
+                self._haltere_phase_rad = (self._haltere_phase_rad + h_omega * dt_s) % (2.0 * math.pi)
+        else:
+            w_omega = 0.0
+            self._wing_phase_rad = 0.0
+            h_omega = 2.0 * math.pi * 195.0
+            self._haltere_phase_rad = (self._haltere_phase_rad + h_omega * dt_s) % (2.0 * math.pi)
+
+        # 2. Vibrating halteres (L & R in-phase with each other, anti-phase to wings)
+        s_h = math.sin(self._haltere_phase_rad)
+        c_h = math.cos(self._haltere_phase_rad)
+        qh_tgt = self._haltere_amp_rad * s_h
+        vh_tgt = self._haltere_amp_rad * h_omega * c_h
+        ah_ff = -1.5e-5 * (h_omega * h_omega) * qh_tgt
+        q_hL, q_hR = float(self.data.qpos[self._haltere_q[0]]), float(self.data.qpos[self._haltere_q[1]])
+        v_hL, v_hR = float(self.data.qvel[self._haltere_v[0]]), float(self.data.qvel[self._haltere_v[1]])
+        self.data.ctrl[self._act_haltere[0]] = ah_ff + 15.0 * (qh_tgt - q_hL) + 0.018 * (vh_tgt - v_hL)
+        self.data.ctrl[self._act_haltere[1]] = ah_ff + 15.0 * (qh_tgt - q_hR) + 0.018 * (vh_tgt - v_hR)
+
+        # 3. 3-DOF Head & Neck: MaleCNS neck MNs + optokinetic + fast haltere vestibulo-cervical reflex
+        oh = self._haltere_omega_hat
+        tau_vest_yaw = -6.0 * float(np.clip(oh[2], -8.0, 8.0))
+        tau_vest_pitch = -6.0 * float(np.clip(oh[1], -8.0, 8.0))
+        tau_vest_roll = -6.0 * float(np.clip(oh[0], -8.0, 8.0))
+        self.data.ctrl[self._act_neck[0]] = self._neck_mn_tau[0] + tau_vest_yaw
+        self.data.ctrl[self._act_neck[1]] = self._neck_mn_tau[1] + tau_vest_pitch
+        self.data.ctrl[self._act_neck[2]] = self._neck_mn_tau[2] + tau_vest_roll
+
+        # 4. 2 x 3-DOF Wings (bilateral flight or unilateral 167 Hz male courtship song)
+        dev_rest = math.radians(5.0)
+        q_w = self.data.qpos[self._wing_q]
+        v_w = self.data.qvel[self._wing_v]
+        s_w = math.sin(self._wing_phase_rad)
+        c_w = math.cos(self._wing_phase_rad)
+        s_2w = math.sin(2.0 * self._wing_phase_rad)
+        c_2w = math.cos(2.0 * self._wing_phase_rad)
+        # Authentic 35 ms IPI male courtship pulse envelope
+        pulse_env = 0.60 + 0.40 * (math.sin(math.pi * (self.t_ms % 35) / 35.0) ** 2)
+
+        for s_i, drv in ((0, dL), (1, dR)):
+            off = s_i * 3
+            if drv > 0.02:
+                if self._wing_is_courtship:
+                    center = 1.30 * drv
+                    amp_phi = 0.30 * drv * pulse_env
+                    amp_dev = 0.10 * drv
+                    dev_off = 0.14 * drv
+                    amp_pit = 0.55 * drv
+                else:
+                    center = 1.35 * drv
+                    amp_phi = 0.95 * drv
+                    amp_dev = 0.18 * drv
+                    dev_off = 0.0
+                    amp_pit = 0.785 * drv
+
+                phi_osc = amp_phi * s_w
+                phi_tgt = center + phi_osc
+                v_phi_tgt = amp_phi * w_omega * c_w
+                a_phi_ff = -6.7e-5 * (w_omega * w_omega) * phi_osc
+
+                dev_osc = amp_dev * s_2w
+                dev_tgt = dev_rest + dev_off + dev_osc
+                v_dev_tgt = 2.0 * amp_dev * w_omega * c_2w
+                a_dev_ff = -5.5e-5 * (4.0 * w_omega * w_omega) * dev_osc
+
+                pit_osc = amp_pit * c_w
+                pit_tgt = pit_osc
+                v_pit_tgt = -amp_pit * w_omega * s_w
+                a_pit_ff = -3.8e-5 * (w_omega * w_omega) * pit_osc
+
+                self.data.ctrl[self._act_wing[off]] = (
+                    a_phi_ff + 2.0 * phi_tgt + 0.030 * v_phi_tgt
+                    + 50.0 * (phi_tgt - float(q_w[off])) + 0.055 * (v_phi_tgt - float(v_w[off]))
+                )
+                self.data.ctrl[self._act_wing[off + 1]] = (
+                    a_dev_ff + 3.0 * (dev_tgt - dev_rest) + 0.030 * v_dev_tgt
+                    + 32.0 * (dev_tgt - float(q_w[off + 1])) + 0.040 * (v_dev_tgt - float(v_w[off + 1]))
+                )
+                self.data.ctrl[self._act_wing[off + 2]] = (
+                    a_pit_ff + 1.8 * pit_tgt + 0.020 * v_pit_tgt
+                    + 28.0 * (pit_tgt - float(q_w[off + 2])) + 0.030 * (v_pit_tgt - float(v_w[off + 2]))
+                )
+            else:
+                self.data.ctrl[self._act_wing[off]] = 0.0
+                self.data.ctrl[self._act_wing[off + 1]] = 0.0
+                self.data.ctrl[self._act_wing[off + 2]] = 0.0
+
+        # 5. 2-DOF Feeding Proboscis (rostrum + haustellum)
+        q_pr, q_ph = float(self.data.qpos[self._prob_q[0]]), float(self.data.qpos[self._prob_q[1]])
+        v_pr, v_ph = float(self.data.qvel[self._prob_v[0]]), float(self.data.qvel[self._prob_v[1]])
+        t_pr, t_ph = float(self._prob_tgt_rad[0]), float(self._prob_tgt_rad[1])
+        self.data.ctrl[self._act_prob[0]] = (2.5 * t_pr + 10.0 * (t_pr - q_pr) - 0.12 * v_pr) if t_pr > 1e-4 else 0.0
+        self.data.ctrl[self._act_prob[1]] = (1.8 * t_ph + 10.0 * (t_ph - q_ph) - 0.10 * v_ph) if t_ph > 1e-4 else 0.0
+
+        # 6. 2-DOF Male Abdomen (pitch + yaw)
+        self.data.ctrl[self._act_abd[0]] = self._abd_tau[0]
+        self.data.ctrl[self._act_abd[1]] = self._abd_tau[1]
+
+    def _sense_organs_1ms(self, wcs_strain_L: float, wcs_strain_R: float) -> None:
+        """Compute 6-ch non-leg organ mechanosensory conductances (PO neck, wCS wing, hCS haltere)."""
+        # Prosternal Organ (PO/CO) cervical hair-plate receptors encoding neck angles & rates
+        q_ny, q_np, q_nr = (
+            float(self.data.qpos[self._neck_q[0]]),
+            float(self.data.qpos[self._neck_q[1]]),
+            float(self.data.qpos[self._neck_q[2]]),
+        )
+        v_n_mag = (
+            abs(float(self.data.qvel[self._neck_v[0]]))
+            + abs(float(self.data.qvel[self._neck_v[1]]))
+            + abs(float(self.data.qvel[self._neck_v[2]]))
+        )
+        def_L = max(0.0, q_ny) + 0.5 * max(0.0, -q_nr) + 0.5 * abs(q_np) + 0.08 * v_n_mag
+        def_R = max(0.0, -q_ny) + 0.5 * max(0.0, q_nr) + 0.5 * abs(q_np) + 0.08 * v_n_mag
+        self.organ_g_mech_6[0] = 1.90 * (def_L / (0.25 + def_L))
+        self.organ_g_mech_6[1] = 1.90 * (def_R / (0.25 + def_R))
+
+        # Wing-base campaniform sensilla (wCS) aerodynamic + inertial strain
+        v_w = self.data.qvel[self._wing_v]
+        a_w = (v_w - self._prev_wing_v) * 1000.0
+        self._prev_wing_v[:] = v_w
+        sw_L = wcs_strain_L / 3.0 + abs(float(a_w[0])) / 1.5e6
+        sw_R = wcs_strain_R / 3.0 + abs(float(a_w[3])) / 1.5e6
+        self.organ_g_mech_6[2] = 2.00 * (sw_L / (0.50 + sw_L))
+        self.organ_g_mech_6[3] = 2.00 * (sw_R / (0.50 + sw_R))
+
+        # Haltere campaniform sensilla (hCS) 3D Coriolis + beat-phase strain
+        f_cL = float(np.linalg.norm(self.haltere_coriolis_LR_uN[0]))
+        f_cR = float(np.linalg.norm(self.haltere_coriolis_LR_uN[1]))
+        sh_L = f_cL / 0.0015 + 0.05 * min(1.0, abs(float(self.data.qvel[self._haltere_v[0]])) / 500.0)
+        sh_R = f_cR / 0.0015 + 0.05 * min(1.0, abs(float(self.data.qvel[self._haltere_v[1]])) / 500.0)
+        self.organ_g_mech_6[4] = 2.20 * (sh_L / (0.60 + sh_L))
+        self.organ_g_mech_6[5] = 2.20 * (sh_R / (0.60 + sh_R))
+
+        # Update physical wing stroke/extension envelopes in [0, 1] for MotorOutput
+        q_w = self.data.qpos[self._wing_q]
+        for s_i in range(2):
+            q_str = max(0.0, float(q_w[s_i * 3]))
+            v_str = abs(float(v_w[s_i * 3]))
+            raw_env = float(np.clip(q_str / 1.30 + 0.15 * min(1.0, v_str / 450.0), 0.0, 1.0))
+            tau_w = 12.0 if raw_env > self._wing_env[s_i] else 22.0
+            self._wing_env[s_i] += (1.0 - math.exp(-1.0 / tau_w)) * (raw_env - self._wing_env[s_i])
+
+    # -----------------------------------------------------------------------
+    # 10-Channel Closed-Loop NOMPC/Piezo Proprioception
+    # -----------------------------------------------------------------------
+
+    def _sense_1ms(self) -> None:
+        """Compute 10-channel biophysical NOMPC/Piezo receptor conductances (nS)."""
+        q_thc_p = self.data.qpos[self._thc_pitch_q]
+        q_thc_y = self.data.qpos[self._thc_yaw_q]
+        q_cxtr = self.data.qpos[self._cxtr_q]
+        q_ft = self.data.qpos[self._ft_q]
+        qdot_ft = self.data.qvel[self._ft_v]
+        qddot_ft = (qdot_ft - self._prev_ft_qdot) * 1000.0
+        self._prev_ft_qdot[:] = qdot_ft
+
+        forces_uN = np.maximum(0.0, self.data.sensordata[self._load_adr])
+        self.ground_forces_uN[:] = forces_uN
+
+        # 100-400 Hz substrate/contact impact vibration modal oscillators
+        self._vib_z *= self._vib_step_z[None, :]
+        raw_df = forces_uN - self._prev_forces_uN
+        for i in range(6):
+            if abs(raw_df[i]) > 0.8:
+                amp = min(1.2, abs(raw_df[i]) / 18.0)
+                self._vib_z[i] += amp * np.array([0.85, 0.95, 0.75])
+        self.club_vibration_env[:] = (np.abs(self._vib_z) * _VIB_MODES_WEIGHT[None, :]).sum(axis=1)
+
+        inst_dfdt = raw_df * 1000.0
+        self._prev_forces_uN[:] = forces_uN
+        a_df = 1.0 - math.exp(-1.0 / 3.0)
+        self._dfdt_uN_s += a_df * (inst_dfdt - self._dfdt_uN_s)
+
+        # True internal FTi angle (90 deg neutral; <90 flexed; >90 extended)
+        theta_fti_deg = 90.0 - np.degrees(q_ft)
+        self.fti_angle_deg[:] = theta_fti_deg
+
+        # Directional claw hysteresis (Mamiya et al. 2018)
+        a_h = 1.0 - math.exp(-1.0 / 300.0)
+        self._claw_hyst_deg += a_h * (8.5 * np.tanh(qdot_ft / 1.8) - self._claw_hyst_deg)
+        theta_eff = theta_fti_deg - self._claw_hyst_deg
+
+        g = self.g_mech_6x10
+
+        # Ch 0: claw_flex (SNpp50)
+        g[:, 0] = 1.48 / (1.0 + np.exp((theta_eff - 76.5) / 14.5))
+        # Ch 1: claw_ext (SNpp51)
+        g[:, 1] = 1.48 / (1.0 + np.exp((103.5 - theta_eff) / 14.5))
+        # Ch 2: hook_flex (SNpp41)
+        v_flx = np.maximum(0.0, qdot_ft) ** 1.2
+        g[:, 2] = 1.85 * (v_flx / (3.2 ** 1.2 + v_flx))
+        # Ch 3: hook_ext (SNpp39)
+        v_ext = np.maximum(0.0, -qdot_ft) ** 1.2
+        g[:, 3] = 1.85 * (v_ext / (3.2 ** 1.2 + v_ext))
+        # Ch 4: club (100-400 Hz vibration + bidirectional joint movement)
+        club_in = np.abs(qdot_ft) / 6.0 + np.abs(qddot_ft) / 300.0 + 1.35 * self.club_vibration_env
+        club_p = club_in ** 1.1
+        g[:, 4] = 2.20 * (club_p / (0.45 ** 1.1 + club_p))
+        # Ch 5: hp_cx (coxal hair-plate limit)
+        thc_deg = np.degrees(q_thc_p) + 0.5 * np.abs(np.degrees(q_thc_y))
+        g[:, 5] = 1.75 / (1.0 + np.exp(-(thc_deg - 22.0) / 4.5))
+        # Ch 6: hp_tr (trochanteral hair-plate limit)
+        cxtr_deg = np.degrees(q_cxtr - self._rest0_cxtr)
+        g[:, 6] = 1.75 / (1.0 + np.exp(-(cxtr_deg - 24.0) / 5.5))
+        # Ch 7: cs_load (campaniform sensilla cuticular strain from contact force µN + dF/dt)
+        s_cs = np.maximum(0.0, forces_uN + 0.012 * self._dfdt_uN_s)
+        g[:, 7] = 2.00 * (s_cs / (20.0 + s_cs))
+        # Ch 8: tactile_ta (tarsal touch onset/hold)
+        s_ta = np.abs(self._dfdt_uN_s) / 2500.0 + 0.35 * (forces_uN / (8.0 + forces_uN))
+        g[:, 8] = 1.90 * (s_ta / (0.35 + s_ta))
+        # Ch 9: bristle (tarsal tip sweep/airflow + light touch)
+        tip_speeds = np.array(
+            [float(np.linalg.norm(self.data.sensordata[a : a + 3])) for a in self._tip_vel_adr],
+            dtype=np.float64,
+        )
+        s_br = 0.025 + tip_speeds / 40.0 + 0.08 * (forces_uN / (20.0 + forces_uN))
+        g[:, 9] = 1.40 * (s_br / (1.0 + s_br))
+
+        self.receptor_rates_hz_6x10[:] = _coba_lif_rate_hz(g)
+        wcs_L, wcs_R = self._compute_wing_aerodynamics()
+        self._sense_organs_1ms(wcs_L, wcs_R)
+
+    def _inject_delayed_proprioception(self, engine: Any | None) -> None:
+        """Push 10-ch leg + 6-ch organ (PO/wCS/hCS) conductances through 5 ms FIFOs into engine."""
+        slot = self.t_ms % ASCENDING_SN_DELAY_MS
+        delayed_g = self._sn_delay[slot].copy()
+        self._sn_delay[slot] = self.g_mech_6x10
+        delayed_org_g = self._organ_sn_delay[slot].copy()
+        self._organ_sn_delay[slot] = self.organ_g_mech_6
+
+        eng = engine if engine is not None else self._engine
+        if eng is None or not hasattr(eng, "add_external_conductance"):
+            return
+
+        if self._sn_flat_idx.size > 0:
+            g_vec = delayed_g.ravel()[self._sn_flat_ch].astype(np.float32, copy=False)
+            if not self._sn_has_dups:
+                eng.add_external_conductance(self._sn_flat_idx, g_exc_nS=g_vec)
+            else:
+                sum_g = np.zeros(self._sn_uniq_idx.size, dtype=np.float32)
+                np.add.at(sum_g, self._sn_uniq_inv, g_vec)
+                eng.add_external_conductance(self._sn_uniq_idx, g_exc_nS=sum_g)
+
+        if self._org_sn_flat_idx.size > 0:
+            go_vec = delayed_org_g[self._org_sn_flat_ch].astype(np.float32, copy=False)
+            if not self._org_sn_has_dups:
+                eng.add_external_conductance(self._org_sn_flat_idx, g_exc_nS=go_vec)
+            else:
+                sum_go = np.zeros(self._org_sn_uniq_idx.size, dtype=np.float32)
+                np.add.at(sum_go, self._org_sn_uniq_inv, go_vec)
+                eng.add_external_conductance(self._org_sn_uniq_idx, g_exc_nS=sum_go)
+
+    def _update_aux_and_custom_channels(self, spikes_1d: np.ndarray) -> None:
+        """Update auxiliary non-leg readouts and user-registered custom channels."""
+        alpha_aux = 1.0 - math.exp(-1.0 / 15.0)
+        n = spikes_1d.size
+        for name, idx in self._aux_indices.items():
+            if idx.size == 0 or n == 0:
+                self._aux_rates_hz[name] *= (1.0 - alpha_aux)
+                continue
+            valid = idx[idx < n]
+            inst_hz = (float(np.sum(spikes_1d[valid])) / valid.size) * 1000.0 if valid.size > 0 else 0.0
+            self._aux_rates_hz[name] += alpha_aux * (inst_hz - self._aux_rates_hz[name])
+
+        for ch in self._custom_channels.values():
+            alpha = 1.0 - math.exp(-1.0 / ch.tau_ms)
+            if ch.indices.size == 0 or n == 0:
+                ch.rate_hz *= (1.0 - alpha)
+            else:
+                valid = ch.indices[ch.indices < n]
+                inst_hz = (float(np.sum(spikes_1d[valid])) / valid.size) * 1000.0 if valid.size > 0 else 0.0
+                ch.rate_hz += alpha * (inst_hz - ch.rate_hz)
+
+    def _build_motor_output(self) -> MotorOutput:
+        """Assemble canonical `MotorOutput` from live 3D MuJoCo physics + aux channels."""
+        if self.mode == "mujoco_treadmill":
+            omega = self.data.sensordata[self._ball_angvel_adr : self._ball_angvel_adr + 3]
+            wx, wy, wz = float(omega[0]), float(omega[1]), float(omega[2])
+            # Ball physics sign conventions (fly faces +X, left is +Y, dorsal is +Z):
+            #   - Walking forward (+X) pushes ball top backward (-X) -> wy < 0 -> forward = -wy * R
+            #   - Turning right (CW) pushes left feet backward at +Y -> wz > 0 -> turn = +wz (>0 right, <0 left)
+            #   - Sidestepping right (-Y) pushes ball top left (+Y) -> wx < 0 -> lateral = -wx * R
+            inst_fwd = -wy * self._ball_radius_mm
+            inst_turn = wz
+            inst_lat = -wx * self._ball_radius_mm
+
+            a_loc = 1.0 - math.exp(-1.0 / 6.0)
+            self._forward_filt += a_loc * (inst_fwd - self._forward_filt)
+            self._turn_filt += a_loc * (inst_turn - self._turn_filt)
+            self._lateral_filt += a_loc * (inst_lat - self._lateral_filt)
+
+            self._ball_rot_rad += omega * 0.001
+            self._virtual_yaw_rad += -inst_turn * 0.001  # standard +CCW yaw heading
+            c, s = math.cos(self._virtual_yaw_rad), math.sin(self._virtual_yaw_rad)
+            self._virtual_pos_mm[0] += (inst_fwd * c - inst_lat * s) * 0.001
+            self._virtual_pos_mm[1] += (inst_fwd * s + inst_lat * c) * 0.001
+
+            ball_quat = self.data.sensordata[self._ball_quat_adr : self._ball_quat_adr + 4].copy()
+            body_pose: dict[str, Any] = {
+                "pos_mm": np.array([self._virtual_pos_mm[0], self._virtual_pos_mm[1], 0.0], dtype=np.float32),
+                "yaw_rad": float(self._virtual_yaw_rad),
+                "ball_rot_rad": self._ball_rot_rad.astype(np.float32),
+                "ball_quat": ball_quat.astype(np.float32),
+                "ball_angvel_rad_s": omega.astype(np.float32),
+                "ground_forces_uN": self.ground_forces_uN.astype(np.float32),
+                "total_ground_force_uN": float(self.ground_forces_uN.sum()),
+            }
+            forward = float(self._forward_filt)
+            turn = float(self._turn_filt)
+            lateral = float(self._lateral_filt)
+        else:
+            pos = self.data.sensordata[self._thorax_pos_adr : self._thorax_pos_adr + 3]
+            quat = self.data.sensordata[self._thorax_quat_adr : self._thorax_quat_adr + 4]
+            linvel = self.data.sensordata[self._thorax_linvel_adr : self._thorax_linvel_adr + 3]
+            angvel = self.data.sensordata[self._thorax_angvel_adr : self._thorax_angvel_adr + 3]
+
+            qw, qx, qy, qz = float(quat[0]), float(quat[1]), float(quat[2]), float(quat[3])
+            yaw = math.atan2(2.0 * (qw * qz + qx * qy), 1.0 - 2.0 * (qy * qy + qz * qz))
+            cy, sy = math.cos(yaw), math.sin(yaw)
+            # Project world velocity into fly body frame (+X forward, -Y right)
+            v_fwd = float(linvel[0]) * cy + float(linvel[1]) * sy
+            v_right = float(linvel[0]) * sy - float(linvel[1]) * cy
+            turn_rate = -float(angvel[2])  # <0 left (CCW), >0 right (CW)
+
+            a_loc = 1.0 - math.exp(-1.0 / 6.0)
+            self._forward_filt += a_loc * (v_fwd - self._forward_filt)
+            self._turn_filt += a_loc * (turn_rate - self._turn_filt)
+            self._lateral_filt += a_loc * (v_right - self._lateral_filt)
+
+            body_pose = {
+                "pos_mm": pos.astype(np.float32),
+                "quat": quat.astype(np.float32),
+                "yaw_rad": float(yaw),
+                "ground_forces_uN": self.ground_forces_uN.astype(np.float32),
+                "total_ground_force_uN": float(self.ground_forces_uN.sum()),
+                "ltm_adhesion_uN": (self.ltm_activation * self.adhesion_max_uN).astype(np.float32),
+            }
+            forward = float(self._forward_filt)
+            turn = float(self._turn_filt)
+            lateral = float(self._lateral_filt)
+
+        # Append 15-DOF whole-body organ kinematics, aerodynamics, and haltere Coriolis telemetry
+        head_ang = self.data.qpos[self._neck_q].astype(np.float32)
+        wing_ang = self.data.qpos[self._wing_q].astype(np.float32)
+        halt_ang = self.data.qpos[self._haltere_q].astype(np.float32)
+        prob_ang = self.data.qpos[self._prob_q].astype(np.float32)
+        abd_ang = self.data.qpos[self._abd_q].astype(np.float32)
+
+        body_pose["head_angles_rad"] = head_ang
+        body_pose["wing_angles_rad"] = wing_ang
+        body_pose["haltere_angles_rad"] = halt_ang
+        body_pose["proboscis_angles_rad"] = prob_ang
+        body_pose["abdomen_angles_rad"] = abd_ang
+        body_pose["all_57_joint_angles_rad"] = self.data.qpos[self._all_57_q].astype(np.float32)
+        body_pose["aero_lift_uN"] = float(self.aero_lift_uN)
+        body_pose["aero_thrust_uN"] = float(self.aero_thrust_uN)
+        body_pose["aero_yaw_torque_uN_mm"] = float(self.aero_yaw_torque_uN_mm)
+        body_pose["aero_roll_torque_uN_mm"] = float(self.aero_roll_torque_uN_mm)
+        body_pose["haltere_coriolis_uN"] = self.haltere_coriolis_uN.astype(np.float32)
+        body_pose["haltere_omega_hat_rad_s"] = self._haltere_omega_hat.astype(np.float32)
+
+        # Physical proboscis extension in [0, 1] directly from 3D rostrum + haustellum unfolding
+        ext_ros = float(np.clip(float(prob_ang[0]) / math.radians(74.0), 0.0, 1.0))
+        ext_hau = float(np.clip(float(prob_ang[1]) / math.radians(88.0), 0.0, 1.0))
+        phys_proboscis_ext = float(np.clip(0.55 * ext_ros + 0.45 * ext_hau, 0.0, 1.0))
+
+        # Physical wing extension/flapping amplitude in [0, 1] directly from 3D wing joints
+        phys_wing_L = float(np.clip(self._wing_env[0], 0.0, 1.0))
+        phys_wing_R = float(np.clip(self._wing_env[1], 0.0, 1.0))
+
+        custom_out: dict[str, float] = {}
+        for name, ch in self._custom_channels.items():
+            val = ch.gain * (ch.rate_hz / 100.0)
+            if ch.threshold is not None:
+                val = 1.0 if val >= ch.threshold else 0.0
+            custom_out[name] = float(val)
+
+        def _norm_aux(key: str, scale_hz: float = 80.0) -> float:
+            r = self._aux_rates_hz.get(key, 0.0)
+            return float(np.clip(1.0 - math.exp(-r / scale_hz), 0.0, 1.0)) if r > 0.0 else 0.0
+
+        return MotorOutput(
+            forward=forward,
+            turn=turn,
+            lateral=lateral,
+            escape_jump=_norm_aux("escape", 50.0),
+            freeze_halt=_norm_aux("halt", 60.0),
+            groom=_norm_aux("groom", 60.0),
+            wing_left=phys_wing_L,
+            wing_right=phys_wing_R,
+            proboscis_extension=phys_proboscis_ext,
+            leg_flexion=self.ground_forces_uN.astype(np.float32),
+            leg_contacts=(self.ground_forces_uN > 0.25).astype(bool),
+            joint_angles_rad=self.data.qpos[self._all_42_q].astype(np.float32),
+            body_pose=body_pose,
+            custom_channels=custom_out,
+        )
+
+    # -----------------------------------------------------------------------
+    # Public Stepping & Inspection API
+    # -----------------------------------------------------------------------
+
+    def step_1ms(
+        self,
+        spikes: Any | None = None,
+        *,
+        engine: Any | None = None,
+        octopamine: float | None = None,
+        mn_spikes: Any | None = None,
+        inject_proprioception: bool = True,
+    ) -> MotorOutput:
+        """Advance 3D MuJoCo body, 3-tier NMJ, and closed-loop 10-ch proprioception by 1 ms."""
+        oa = self.octopamine if octopamine is None else float(np.clip(octopamine, 0.0, 1.0))
+
+        spikes_1d = np.empty(0, dtype=np.float64)
+        if mn_spikes is not None:
+            counts, ltm_counts = self._unpack_explicit_mn(mn_spikes)
+        elif isinstance(spikes, dict) or (
+            isinstance(spikes, np.ndarray) and spikes.ndim == 3 and spikes.shape[0] == 6
+        ):
+            counts, ltm_counts = self._unpack_explicit_mn(spikes)
+        else:
+            spikes_1d = _as_numpy_1d(spikes).astype(np.float64, copy=False)
+            counts, ltm_counts = self._extract_mn_from_spikes(spikes_1d)
+
+        # Causal 5 ms efferent NMJ conduction FIFO
+        slot = self.t_ms % NMJ_DELAY_MS
+        incoming = self._nmj_delay[slot].copy()
+        incoming_ltm = self._ltm_delay[slot].copy()
+        self._nmj_delay[slot] = counts
+        self._ltm_delay[slot] = ltm_counts
+
+        # Decode 18 non-leg organ motor/DN pools through causal 5 ms efferent FIFO
+        self._extract_organ_rates_1ms(spikes_1d)
+
+        # 3-tier Hill muscle torques (µN*mm)
+        tau_thc_yaw, tau_cxtr, tau_ft, tau_ta = self._step_nmj_and_muscles(incoming, incoming_ltm, oa)
+
+        # Drive 42 leg actuators (active torques on yaw/cxtr/ft/ta, passive bracing on roll/pitch)
+        self.data.ctrl[:] = 0.0
+        self.data.ctrl[self._act_thc_yaw] = tau_thc_yaw
+        self.data.ctrl[self._act_cxtr] = tau_cxtr
+        self.data.ctrl[self._act_ft] = tau_ft
+        self.data.ctrl[self._act_ta] = tau_ta
+
+        # Sub-stepped MuJoCo integration (2 x 0.5 ms) with passive cuticular recoil,
+        # 15-DOF organ actuators, haltere Coriolis gyro, tarsal adhesion & wing aerodynamics
+        dt_sub = float(self.model.opt.timestep)
+        for _ in range(self._substeps):
+            self._compute_haltere_coriolis_and_gyro(dt_sub)
+            self._drive_organ_actuators_substep(dt_sub)
+            self._apply_passive_cuticular_recoil()
+            self._apply_tarsal_adhesion()
+            self._apply_aerodynamic_wrench()
+            mujoco.mj_step(self.model, self.data)
+
+        self.t_ms += 1
+        self._sense_1ms()
+        if inject_proprioception:
+            self._inject_delayed_proprioception(engine)
+        self._update_aux_and_custom_channels(spikes_1d)
+        self._last_output = self._build_motor_output()
+        return self._last_output
+
+    def step(
+        self,
+        spikes: Any | None = None,
+        *,
+        dt_ms: float = 1.0,
+        engine: Any | None = None,
+        octopamine: float | None = None,
+        mn_spikes: Any | None = None,
+        inject_proprioception: bool = True,
+    ) -> MotorOutput:
+        """Step 1 ms (or T ms if given 2D `(T, N)` spike window or `dt_ms > 1`)."""
+        if isinstance(spikes, np.ndarray) and spikes.ndim == 2:
+            out = self._last_output
+            for t in range(spikes.shape[0]):
+                out = self.step_1ms(
+                    spikes[t],
+                    engine=engine,
+                    octopamine=octopamine,
+                    inject_proprioception=inject_proprioception,
+                )
+            return out
+        n_steps = max(1, int(round(dt_ms)))
+        out = self._last_output
+        for _ in range(n_steps):
+            out = self.step_1ms(
+                spikes,
+                engine=engine,
+                octopamine=octopamine,
+                mn_spikes=mn_spikes,
+                inject_proprioception=inject_proprioception,
+            )
+        return out
+
+    def read_output(self) -> MotorOutput:
+        return self._last_output
+
+    def get_sensory_conductances(self) -> np.ndarray:
+        """Return `(6, 10)` continuous NOMPC/Piezo receptor conductances in nS."""
+        return self.g_mech_6x10.copy()
+
+    def get_sensory_dict(self) -> dict[str, np.ndarray]:
+        """Return dict mapping each of the 10 leg sensory channel names to `(6,)` nS."""
+        return {name: self.g_mech_6x10[:, i].copy() for i, name in enumerate(SENSORY_CHANNELS_10)}
+
+    def get_organ_sensory_dict(self) -> dict[str, float]:
+        """Return dict mapping each of the 6 non-leg organ sensory channels (PO/wCS/hCS) to nS."""
+        return {name: float(self.organ_g_mech_6[i]) for i, name in enumerate(ORGAN_SENSORY_CHANNELS_6)}
+
+    def measure_isometric_twitch(
+        self,
+        tier: int,
+        muscle: str = "Ti_flex",
+        duration_ms: int = 250,
+        n_spikes: int = 1,
+        isi_ms: int = 20,
+        octopamine: float = 0.0,
+    ) -> dict[str, float]:
+        """Pure-ODE isometric twitch assay (does not mutate live MuJoCo body state)."""
+        if tier not in (0, 1, 2):
+            raise ValueError("tier must be 0 (slow), 1 (intermediate), or 2 (fast)")
+        m_idx = MUSCLE_NAMES.index(muscle)
+        u0 = float(_NMJ_PARAMS["u0"][tier])
+        u, r = u0, 1.0
+        g_iia = g_iib = 0.0
+        des_iia = des_iib = 1.0
+        ca = act = 0.0
+
+        fac_dec = math.exp(-1.0 / float(_NMJ_PARAMS["tau_fac_ms"][tier]))
+        rec_dec = math.exp(-1.0 / float(_NMJ_PARAMS["tau_rec_ms"][tier]))
+        iia_dec = math.exp(-1.0 / _NMJ_PARAMS["tau_iia_ms"])
+        iib_dec = math.exp(-1.0 / _NMJ_PARAMS["tau_iib_ms"])
+        des_dec = math.exp(-1.0 / _NMJ_PARAMS["tau_des_ms"])
+        ca_dec = math.exp(-1.0 / float(_NMJ_PARAMS["tau_ca_ms"][tier]))
+        f_iia = float(_NMJ_PARAMS["frac_iia"][tier])
+        f_iib = float(_NMJ_PARAMS["frac_iib"][tier])
+        ca_g = float(_NMJ_PARAMS["ca_gain"][tier])
+        k50_3 = float(_NMJ_PARAMS["k50"][tier]) ** 3
+        a_rise = 1.0 - math.exp(-1.0 / float(_NMJ_PARAMS["tau_rise_ms"][tier]))
+        tau_fall_eff = float(_NMJ_PARAMS["tau_fall_ms"][tier]) / (1.0 + _NMJ_PARAMS["oa_relax_accel"] * octopamine)
+        a_fall = 1.0 - math.exp(-1.0 / tau_fall_eff)
+        max_f_uN = float(_MUSCLE_MAX_TORQUE_UNMM[m_idx] / _MUSCLE_LEVER_MM[m_idx]) * float(_NMJ_PARAMS["tier_weights"][tier])
+        oa_rel = 1.0 + _NMJ_PARAMS["oa_release_gain"] * octopamine
+
+        spike_times = {t * isi_ms for t in range(n_spikes)}
+        trace = np.zeros(duration_ms, dtype=np.float64)
+        for t in range(duration_ms):
+            sp = 1.0 if t in spike_times else 0.0
+            u = u0 + (u - u0) * fac_dec
+            r = 1.0 - (1.0 - r) * rec_dec
+            q_rel = u * r * sp * oa_rel
+            if sp > 0.0:
+                u_new = u + u0 * (1.0 - u)
+                r = max(0.05, r * (1.0 - u))
+                u = u_new
+            des_iia = 1.0 - (1.0 - des_iia) * des_dec
+            des_iib = 1.0 - (1.0 - des_iib) * des_dec
+            g_iia = g_iia * iia_dec + des_iia * q_rel
+            g_iib = g_iib * iib_dec + des_iib * q_rel
+            if sp > 0.0:
+                des_iia = max(0.25, des_iia * (1.0 - _NMJ_PARAMS["desens_iia"] * q_rel))
+                des_iib = max(0.20, des_iib * (1.0 - _NMJ_PARAMS["desens_iib"] * q_rel))
+            g_nmj = f_iia * g_iia + f_iib * g_iib
+            ca = ca * ca_dec + (1.0 - ca) * (1.0 - math.exp(-ca_g * g_nmj))
+            ca3 = ca * ca * ca
+            a_inf = ca3 / (k50_3 + ca3)
+            act += (a_inf - act) * (a_rise if a_inf > act else a_fall)
+            trace[t] = act * max_f_uN
+
+        peak_idx = int(np.argmax(trace))
+        return {
+            "tier": TIER_NAMES[tier],
+            "muscle": muscle,
+            "peak_uN": float(trace[peak_idx]),
+            "impulse_uN_ms": float(trace.sum()),
+            "time_to_peak_ms": float(peak_idx),
+        }
+
+    def render_camera(
+        self,
+        width: int = 320,
+        height: int = 240,
+        camera: str = "side",
+    ) -> np.ndarray | None:
+        """Render RGB `(height, width, 3)` uint8 frame via `mujoco.Renderer`.
+
+        Gracefully returns `None` (recording `self.last_render_error`) if headless
+        OpenGL rendering is unavailable on the host system.
+        """
+        try:
+            if self._renderer is None or self._renderer_size != (height, width):
+                if self._renderer is not None:
+                    try:
+                        self._renderer.close()
+                    except Exception:
+                        pass
+                self._renderer = mujoco.Renderer(self.model, height=height, width=width)
+                self._renderer_size = (height, width)
+            self._renderer.update_scene(self.data, camera=camera)
+            frame = self._renderer.render()
+            self.last_render_error = None
+            return np.asarray(frame, dtype=np.uint8)
+        except Exception as exc:  # pragma: no cover - headless GL guard
+            self.last_render_error = f"{type(exc).__name__}: {exc}"
+            return None
+
+    def close(self) -> None:
+        if self._renderer is not None:
+            try:
+                self._renderer.close()
+            except Exception:
+                pass
+            self._renderer = None

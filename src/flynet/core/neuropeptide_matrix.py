@@ -1,0 +1,1504 @@
+"""32-Neuropeptide Wireless Volume-Transmission & Slow GPCR Matrix (`NeuropeptideGPCRMatrix`).
+
+Models wireless volume transmission and slow `G_s / G_q / G_i / InR` receptor modulation
+for **32 canonical *Drosophila melanogaster* neuropeptide systems** across all three FlyNet
+connectome presets (`"lite_6k"`, `"fast_75k"`, `"full_malecns"`) in vectorized `O(32 + M)`
+PyTorch on CPU and CUDA.
+
+Biophysical & anatomical foundations:
+  - Nässel & Zandawala (*Prog Neurobiol* 2019): canonical adult *Drosophila* neuropeptide
+    and protein-hormone chemoconnectome, peptidergic neurosecretory cell groups, receptor
+    G-protein coupling, and physiological state-switching roles.
+  - Deng et al. (*Neuron* 2019): *Drosophila* chemoconnectome receptor/ligand expression map.
+  - Li et al. (*Science* 2022, FlyCellAtlas): single-cell neuropeptide & GPCR profiles.
+  - Janelia MaleCNS v1.0 (`cell_types`, `superclasses`, `synonyms`, `fruDsx`) + BANC v888
+    (`neuropeptide_verified` -> `malecns_cell_type` homology).
+  - Dense-core vesicle (DCV) burst-frequency cooperativity (Shakiryanova et al. *J Neurosci*
+    2005; Wong et al. *J Neurosci* 2015): unlike small clear synaptic vesicles, peptidergic
+    DCV exocytosis requires sustained high-frequency bursting (`> 8-15 Hz`) to elevate bulk
+    presynaptic `[Ca2+]_i` (`tau_ca_dcv = 120 ms`) above a Ca2+ threshold and engage
+    second-order Hill (`n = 2`) cooperativity, preventing spontaneous quiet-rest runaway.
+"""
+from __future__ import annotations
+
+import math
+import re
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Final
+
+import numpy as np
+import torch
+
+if TYPE_CHECKING:
+    from flynet.core.malecns_engine import MaleCNSEngine
+
+
+# ---------------------------------------------------------------------------
+# 32 Canonical Drosophila melanogaster Neuropeptide Systems
+# ---------------------------------------------------------------------------
+@dataclass(frozen=True)
+class NeuropeptideSpec:
+    """Biophysical specification of one *Drosophila* neuropeptide volume-transmission system."""
+
+    peptide_id: int
+    name: str
+    receptor: str
+    g_protein: str
+    default_sign: int          # +1: net G_s/G_q excitatory/gain-boosting; -1: net G_i/G_o/InR inhibitory
+    tau_decay_s: float         # Peptidase clearance time constant (2.0 s .. 60.0 s)
+    tau_ca_dcv_ms: float       # Presynaptic DCV Ca2+ integrator time constant (~120 ms)
+    ca_thresh_hz: float        # Burst-frequency Ca2+ threshold below which DCV release is gated off
+    ca_k_half_hz: float        # Hill (n=2) half-activation excess frequency (Hz)
+    k_release_s: float         # Max release rate at saturating burst (concentration units / s)
+    kd_receptor: float         # GPCR half-maximal occupancy EC50 (normalized concentration)
+    role: str
+
+
+PEPTIDE_CATALOG_32: Final[tuple[NeuropeptideSpec, ...]] = (
+    NeuropeptideSpec(
+        peptide_id=0, name="sNPF", receptor="sNPF-R", g_protein="G_i/G_o",
+        default_sign=1, tau_decay_s=3.5, tau_ca_dcv_ms=120.0,
+        ca_thresh_hz=6.5, ca_k_half_hz=12.0, k_release_s=1.40, kd_receptor=0.35,
+        role="ORN presynaptic sensitization, KC facilitation, IPC & sleep gating",
+    ),
+    NeuropeptideSpec(
+        peptide_id=1, name="dNPF", receptor="NPFR", g_protein="G_i",
+        default_sign=-1, tau_decay_s=15.0, tau_ca_dcv_ms=120.0,
+        ca_thresh_hz=6.5, ca_k_half_hz=12.0, k_release_s=1.25, kd_receptor=0.35,
+        role="Reward/hunger state, inhibits PPL1 aversive brake, promotes male courtship & feeding",
+    ),
+    NeuropeptideSpec(
+        peptide_id=2, name="PDF", receptor="PDFR", g_protein="G_s",
+        default_sign=1, tau_decay_s=12.0, tau_ca_dcv_ms=120.0,
+        ca_thresh_hz=6.5, ca_k_half_hz=12.0, k_release_s=1.30, kd_receptor=0.35,
+        role="cAMP circadian morning arousal on LNd/DN1/ExR and locomotor wakefulness",
+    ),
+    NeuropeptideSpec(
+        peptide_id=3, name="AstA", receptor="AstA-R1/R2", g_protein="G_i",
+        default_sign=-1, tau_decay_s=18.0, tau_ca_dcv_ms=120.0,
+        ca_thresh_hz=6.5, ca_k_half_hz=12.0, k_release_s=1.25, kd_receptor=0.35,
+        role="Satiety & sleep promotion, inhibits PAM reward & foraging locomotion",
+    ),
+    NeuropeptideSpec(
+        peptide_id=4, name="AstC", receptor="AstC-R1/R2", g_protein="G_i",
+        default_sign=-1, tau_decay_s=16.0, tau_ca_dcv_ms=120.0,
+        ca_thresh_hz=6.5, ca_k_half_hz=12.0, k_release_s=1.20, kd_receptor=0.35,
+        role="Circadian & nociceptive sensory gating",
+    ),
+    NeuropeptideSpec(
+        peptide_id=5, name="MIP", receptor="SPR", g_protein="G_i",
+        default_sign=-1, tau_decay_s=20.0, tau_ca_dcv_ms=120.0,
+        ca_thresh_hz=6.5, ca_k_half_hz=12.0, k_release_s=1.20, kd_receptor=0.35,
+        role="Myoinhibitory peptide sleep stabilization & reproductive state gating",
+    ),
+    NeuropeptideSpec(
+        peptide_id=6, name="SIFa", receptor="SIFaR", g_protein="G_q/G_i",
+        default_sign=1, tau_decay_s=22.0, tau_ca_dcv_ms=120.0,
+        ca_thresh_hz=6.5, ca_k_half_hz=12.0, k_release_s=1.20, kd_receptor=0.35,
+        role="Pars Intercerebralis SIFamide hub gating sleep, courtship vs feeding priority",
+    ),
+    NeuropeptideSpec(
+        peptide_id=7, name="Tk", receptor="TkR86C/TkR99D", g_protein="G_q",
+        default_sign=1, tau_decay_s=5.0, tau_ca_dcv_ms=120.0,
+        ca_thresh_hz=6.5, ca_k_half_hz=12.0, k_release_s=1.35, kd_receptor=0.35,
+        role="Tachykinin male aggression pC1/P1 excitation & presynaptic ORN gain control",
+    ),
+    NeuropeptideSpec(
+        peptide_id=8, name="DH44", receptor="DH44-R1/R2", g_protein="G_s",
+        default_sign=1, tau_decay_s=30.0, tau_ca_dcv_ms=120.0,
+        ca_thresh_hz=6.5, ca_k_half_hz=12.0, k_release_s=1.15, kd_receptor=0.35,
+        role="CRF-like post-ingestive nutrient sensor in PI driving gut & locomotor arousal",
+    ),
+    NeuropeptideSpec(
+        peptide_id=9, name="DH31", receptor="DH31-R", g_protein="G_s",
+        default_sign=1, tau_decay_s=25.0, tau_ca_dcv_ms=120.0,
+        ca_thresh_hz=6.5, ca_k_half_hz=12.0, k_release_s=1.20, kd_receptor=0.35,
+        role="CGRP-like circadian temperature preference & morning awakening",
+    ),
+    NeuropeptideSpec(
+        peptide_id=10, name="Crz", receptor="CrzR", g_protein="G_q",
+        default_sign=1, tau_decay_s=35.0, tau_ca_dcv_ms=120.0,
+        ca_thresh_hz=6.5, ca_k_half_hz=12.0, k_release_s=1.15, kd_receptor=0.35,
+        role="Corazonin stress response, metabolic mobilization & male reproductive reward",
+    ),
+    NeuropeptideSpec(
+        peptide_id=11, name="Lk", receptor="Lkr", g_protein="G_q",
+        default_sign=-1, tau_decay_s=28.0, tau_ca_dcv_ms=120.0,
+        ca_thresh_hz=6.5, ca_k_half_hz=12.0, k_release_s=1.15, kd_receptor=0.35,
+        role="Leucokinin meal-size termination, post-prandial sleep & diuresis",
+    ),
+    NeuropeptideSpec(
+        peptide_id=12, name="Ms", receptor="MsR1/R2", g_protein="G_i",
+        default_sign=-1, tau_decay_s=18.0, tau_ca_dcv_ms=120.0,
+        ca_thresh_hz=6.5, ca_k_half_hz=12.0, k_release_s=1.20, kd_receptor=0.35,
+        role="Myosuppressin crop, cardiac & visceral/slow motor modulation",
+    ),
+    NeuropeptideSpec(
+        peptide_id=13, name="Proctolin", receptor="Proc-R", g_protein="G_q",
+        default_sign=1, tau_decay_s=4.0, tau_ca_dcv_ms=120.0,
+        ca_thresh_hz=6.5, ca_k_half_hz=12.0, k_release_s=1.40, kd_receptor=0.35,
+        role="Slow leg Motor Neuron cotransmitter boosting tonic posture & slow MN gain",
+    ),
+    NeuropeptideSpec(
+        peptide_id=14, name="CCAP", receptor="CCAP-R", g_protein="G_q",
+        default_sign=1, tau_decay_s=20.0, tau_ca_dcv_ms=120.0,
+        ca_thresh_hz=6.5, ca_k_half_hz=12.0, k_release_s=1.20, kd_receptor=0.35,
+        role="Crustacean cardioactive peptide motor rhythm & wing expansion",
+    ),
+    NeuropeptideSpec(
+        peptide_id=15, name="CAPA", receptor="CapaR", g_protein="G_q",
+        default_sign=1, tau_decay_s=45.0, tau_ca_dcv_ms=120.0,
+        ca_thresh_hz=6.5, ca_k_half_hz=12.0, k_release_s=1.10, kd_receptor=0.35,
+        role="Visceral osmoregulation & fluid-balance neurohormone",
+    ),
+    NeuropeptideSpec(
+        peptide_id=16, name="FMRFa", receptor="FMRFaR", g_protein="G_q",
+        default_sign=1, tau_decay_s=10.0, tau_ca_dcv_ms=120.0,
+        ca_thresh_hz=6.5, ca_k_half_hz=12.0, k_release_s=1.30, kd_receptor=0.35,
+        role="Startle reflex, escape & flight motor gain modulation",
+    ),
+    NeuropeptideSpec(
+        peptide_id=17, name="DSK", receptor="CCKLR-17D1/3", g_protein="G_q/G_i",
+        default_sign=-1, tau_decay_s=22.0, tau_ca_dcv_ms=120.0,
+        ca_thresh_hz=6.5, ca_k_half_hz=12.0, k_release_s=1.20, kd_receptor=0.35,
+        role="Drosulfakinin (CCK-like) satiety, social aggression brake & escape modulation",
+    ),
+    NeuropeptideSpec(
+        peptide_id=18, name="CCHa1", receptor="CCHa1-R", g_protein="G_q",
+        default_sign=1, tau_decay_s=14.0, tau_ca_dcv_ms=120.0,
+        ca_thresh_hz=6.5, ca_k_half_hz=12.0, k_release_s=1.25, kd_receptor=0.35,
+        role="Olfactory & circadian sensory-to-clock feedback coupling",
+    ),
+    NeuropeptideSpec(
+        peptide_id=19, name="CCHa2", receptor="CCHa2-R", g_protein="G_q",
+        default_sign=1, tau_decay_s=40.0, tau_ca_dcv_ms=120.0,
+        ca_thresh_hz=6.5, ca_k_half_hz=12.0, k_release_s=1.15, kd_receptor=0.35,
+        role="Fat-body & gut nutrient signal stimulating IPC insulin release",
+    ),
+    NeuropeptideSpec(
+        peptide_id=20, name="CNMa", receptor="CNMaR", g_protein="G_i",
+        default_sign=1, tau_decay_s=16.0, tau_ca_dcv_ms=120.0,
+        ca_thresh_hz=6.5, ca_k_half_hz=12.0, k_release_s=1.20, kd_receptor=0.35,
+        role="Essential amino-acid hunger sensor & wakefulness promotion",
+    ),
+    NeuropeptideSpec(
+        peptide_id=21, name="NTL", receptor="NTLR", g_protein="G_q",
+        default_sign=1, tau_decay_s=15.0, tau_ca_dcv_ms=120.0,
+        ca_thresh_hz=6.5, ca_k_half_hz=12.0, k_release_s=1.25, kd_receptor=0.35,
+        role="Natalisin male courtship drive & sexual activity",
+    ),
+    NeuropeptideSpec(
+        peptide_id=22, name="Orcokinin", receptor="Orcokinin-R", g_protein="G_s/G_q",
+        default_sign=1, tau_decay_s=20.0, tau_ca_dcv_ms=120.0,
+        ca_thresh_hz=6.5, ca_k_half_hz=12.0, k_release_s=1.20, kd_receptor=0.35,
+        role="Circadian & state-dependent locomotor arousal",
+    ),
+    NeuropeptideSpec(
+        peptide_id=23, name="ITP", receptor="ITPR", g_protein="G_q/G_i",
+        default_sign=-1, tau_decay_s=35.0, tau_ca_dcv_ms=120.0,
+        ca_thresh_hz=6.5, ca_k_half_hz=12.0, k_release_s=1.15, kd_receptor=0.35,
+        role="Ion transport peptide antidiuretic thirst gating & evening clock output",
+    ),
+    NeuropeptideSpec(
+        peptide_id=24, name="Burs", receptor="rk", g_protein="G_s",
+        default_sign=1, tau_decay_s=55.0, tau_ca_dcv_ms=120.0,
+        ca_thresh_hz=6.5, ca_k_half_hz=12.0, k_release_s=1.10, kd_receptor=0.35,
+        role="Bursicon (rickets G_s) cuticular & neuromuscular maturation tone",
+    ),
+    NeuropeptideSpec(
+        peptide_id=25, name="ETH", receptor="ETHR", g_protein="G_q",
+        default_sign=1, tau_decay_s=50.0, tau_ca_dcv_ms=120.0,
+        ca_thresh_hz=6.5, ca_k_half_hz=12.0, k_release_s=1.10, kd_receptor=0.35,
+        role="Ecdysis-triggering hormone behavioral sequence orchestration",
+    ),
+    NeuropeptideSpec(
+        peptide_id=26, name="amn", receptor="PACAP-R/rut", g_protein="G_s",
+        default_sign=1, tau_decay_s=6.0, tau_ca_dcv_ms=120.0,
+        ca_thresh_hz=6.5, ca_k_half_hz=12.0, k_release_s=1.40, kd_receptor=0.35,
+        role="amnesiac PACAP-like DPM G_s cAMP Mushroom Body memory consolidation",
+    ),
+    NeuropeptideSpec(
+        peptide_id=27, name="dILP2", receptor="InR", g_protein="RTK_InR",
+        default_sign=-1, tau_decay_s=50.0, tau_ca_dcv_ms=120.0,
+        ca_thresh_hz=6.5, ca_k_half_hz=12.0, k_release_s=1.10, kd_receptor=0.35,
+        role="Insulin-like peptide 2 satiety gating on ORNs, SEZ & DANs",
+    ),
+    NeuropeptideSpec(
+        peptide_id=28, name="dILP3", receptor="InR", g_protein="RTK_InR",
+        default_sign=-1, tau_decay_s=45.0, tau_ca_dcv_ms=120.0,
+        ca_thresh_hz=6.5, ca_k_half_hz=12.0, k_release_s=1.10, kd_receptor=0.35,
+        role="Insulin-like peptide 3 glycemic/osmosensory satiety gating on ORNs, SEZ & DANs",
+    ),
+    NeuropeptideSpec(
+        peptide_id=29, name="dILP5", receptor="InR", g_protein="RTK_InR",
+        default_sign=-1, tau_decay_s=60.0, tau_ca_dcv_ms=120.0,
+        ca_thresh_hz=6.5, ca_k_half_hz=12.0, k_release_s=1.10, kd_receptor=0.35,
+        role="Insulin-like peptide 5 chronic nutritional satiety gating on ORNs, SEZ & DANs",
+    ),
+    NeuropeptideSpec(
+        peptide_id=30, name="AKH", receptor="AkhR", g_protein="G_q",
+        default_sign=1, tau_decay_s=40.0, tau_ca_dcv_ms=120.0,
+        ca_thresh_hz=6.5, ca_k_half_hz=12.0, k_release_s=1.15, kd_receptor=0.35,
+        role="Adipokinetic hormone starvation hyperactivity & foraging locomotion boost",
+    ),
+    NeuropeptideSpec(
+        peptide_id=31, name="CAP2b_PK", receptor="PK2-R", g_protein="G_q",
+        default_sign=1, tau_decay_s=12.0, tau_ca_dcv_ms=120.0,
+        ca_thresh_hz=6.5, ca_k_half_hz=12.0, k_release_s=1.25, kd_receptor=0.35,
+        role="Pyrokinin / SEZ Hugin neurons gating feeding suppression vs locomotor drive",
+    ),
+)
+
+assert len(PEPTIDE_CATALOG_32) == 32
+
+NUM_NEUROPEPTIDES: Final[int] = len(PEPTIDE_CATALOG_32)
+PEPTIDE_NAMES_32: Final[tuple[str, ...]] = tuple(p.name for p in PEPTIDE_CATALOG_32)
+PEPTIDE_NAME_TO_ID: Final[dict[str, int]] = {p.name: p.peptide_id for p in PEPTIDE_CATALOG_32}
+
+# Case-insensitive aliases for `infuse_peptide` / query ergonomics
+_PEPTIDE_ALIASES: Final[dict[str, str]] = {
+    **{p.name.lower(): p.name for p in PEPTIDE_CATALOG_32},
+    "npf": "dNPF",
+    "proc": "Proctolin",
+    "tachykinin": "Tk",
+    "natalisin": "NTL",
+    "hugin": "CAP2b_PK",
+    "hug": "CAP2b_PK",
+    "pk": "CAP2b_PK",
+    "pyrokinin": "CAP2b_PK",
+    "ilp2": "dILP2",
+    "ilp3": "dILP3",
+    "ilp5": "dILP5",
+    "amnesiac": "amn",
+    "bursicon": "Burs",
+    "corazonin": "Crz",
+    "leucokinin": "Lk",
+    "myosuppressin": "Ms",
+    "drosulfakinin": "DSK",
+}
+
+NEUROPEPTIDE_DEFAULTS: Final[dict[str, float]] = {
+    "c_max": 5.0,
+    "hill_n": 2.0,
+    "graded_rate_scale_hz": 260.0,   # Maps graded release (~0.10-0.15) to 26-39 Hz equivalent
+    "g_exc_gain_rel": 0.25,          # Single-peptide G_s/G_q excitatory gain (fraction of g_ld)
+    "g_inh_gain_rel": 0.50,          # Single-peptide G_i/G_o shunting gain (fraction of g_ld)
+    "g_girk_gain_rel": 0.38,         # Single-peptide G_i/G_o somatic GIRK K+ gain (fraction of g_ls)
+    "g_exc_sat_rel": 0.24,           # Smooth tanh ceiling on total peptidergic G_s/G_q conductance / g_ld
+    "g_inh_sat_rel": 0.65,           # Smooth tanh ceiling on total peptidergic G_i/G_o conductance / g_ld
+    "g_girk_sat_rel": 0.50,          # Smooth tanh ceiling on total peptidergic GIRK K+ conductance / g_ls
+    "active_eps": 1e-6,              # Fast-path zero-modulation skip threshold
+    "max_src_per_peptide": 256,      # Compact cap per peptide keeping O(32 + M_src) ultra-fast
+}
+
+
+# ---------------------------------------------------------------------------
+# Curated BANC v888 + MaleCNS v1.0 Verified Peptidergic Cell-Type Homology
+# ---------------------------------------------------------------------------
+# Maps canonical peptide name -> BANC `neuropeptide_verified` tokens
+_BANC_TOKEN_MAP: Final[dict[str, tuple[str, ...]]] = {
+    "sNPF": ("sNPF",),
+    "dNPF": ("dNPF", "NPF"),
+    "PDF": ("Pdf",),
+    "AstA": ("AstA",),
+    "AstC": ("AstC",),
+    "MIP": ("Mip",),
+    "SIFa": ("SIFa",),
+    "Tk": ("Tk", "tachykinin"),
+    "DH44": ("Dh44",),
+    "DH31": ("Dh31",),
+    "Crz": ("Crz",),
+    "Lk": ("Lk",),
+    "Ms": ("Ms",),
+    "Proctolin": ("Proc",),
+    "CCAP": ("CCAP",),
+    "CAPA": ("Capa",),
+    "FMRFa": ("FMRFa",),
+    "DSK": ("Dsk",),
+    "CCHa1": ("CCHa1",),
+    "CCHa2": (),
+    "CNMa": ("CNMa",),
+    "NTL": ("Natalisin",),
+    "Orcokinin": ("Orcokinin",),
+    "ITP": ("ITP",),
+    "Burs": (),
+    "ETH": (),
+    "amn": ("amn",),
+    "dILP2": ("Ilp2",),
+    "dILP3": ("Ilp3",),
+    "dILP5": ("Ilp5",),
+    "AKH": (),
+    "CAP2b_PK": ("Hug", "Hugin"),
+}
+
+# Built-in curated exact cell-type anchors (from BANC v888 + MaleCNS v1.0) so
+# mapping works identically even if `banc_888_meta.feather` is not present on disk.
+_PRIMARY_SRC_TYPES: Final[dict[str, tuple[str, ...]]] = {
+    "sNPF": ("DA2_lPN", "FR1", "CRZ01", "CRZ02", "s-LNv", "Acc. ti flexor MN", "KCab-c", "KCab-m", "KCg-m", "KCg-d"),
+    "dNPF": ("DNp29", "NPFL1-I", "LNd_b", "LNd_c", "hDeltaK"),
+    "PDF": ("s-LNv", "s-LNv_b", "l-LNv", "BM_InOm"),
+    "AstA": ("AstA1", "LPN_a", "hDeltaA", "hDeltaI", "hDeltaJ", "hDeltaK", "SMP001", "SMP202", "SMP540"),
+    "AstC": ("DN1pA", "LPN_a", "FB4L", "FB6A", "FB6A_a", "FB6A_b", "DNg26", "DNp27", "hDeltaK"),
+    "MIP": ("PFNp_a", "PFNp_b", "PFNp_c", "PFNp_d", "PFNp_e", "PFNm_a", "PFNm_b", "PFGs", "DNg30", "FB2E", "FB2I_a", "FB2I_b"),
+    "SIFa": ("DNc01", "DNc02", "EL", "FB4L", "PFL2", "hDeltaE"),
+    "Tk": ("CRE021", "hDeltaD", "hDeltaE", "hDeltaF", "hDeltaG", "hDeltaH", "FB4O", "FB4P_b", "FB4Q_a", "FB4R", "AVLP727m"),
+    "DH44": ("DH44", "PFNd", "PFNv", "pC1b", "pC1c", "pC1x_b", "PEN_a(PEN1)", "PEN_b(PEN2)"),
+    "DH31": ("DNES2", "DNES3", "DN1pA", "DN1pB", "ER5", "ER4m", "FB4A_a", "FB4A_b", "vDeltaD", "vDeltaE"),
+    "Crz": ("CRZ01", "CRZ02", "SLP444"),
+    "Lk": ("LK", "DNg70", "SLP304b", "ENXXX226", "MNad03", "MNad07", "MNad20"),
+    "Ms": ("DMS", "DNp32", "FB4Z", "FB4Z_a", "FB5R", "FB5U"),
+    "Proctolin": ("Delta7", "FB8B", "FB8C", "FB6M", "FB2B_a", "FB2B_b", "FB4K"),
+    "CCAP": ("DNg80", "DNpe048", "PRW068", "CB0153", "CB2748"),
+    "CAPA": ("CAPA", "CAPA_a", "CAPA_b", "SLP374", "ENXXX012"),
+    "FMRFa": ("FMRFa_Tv", "DNg22", "LHPV6q1", "aMe13", "PEN_a(PEN1)", "PEN_b(PEN2)"),
+    "DSK": ("DSKMP3", "DNp30", "DNp62"),
+    "CCHa1": ("DN1a",),
+    "CCHa2": ("PI3", "DNES1"),
+    "CNMa": ("DN1pA", "DN1pB"),
+    "NTL": ("AVLP594", "DNg30"),
+    "Orcokinin": ("DNp27",),
+    "ITP": ("ITP", "5thsLNv_LNd6", "LNd_b"),
+    "Burs": ("DNg80", "DNpe048", "PRW068"),
+    "ETH": ("CAPA_a", "CAPA_b", "LK"),
+    "amn": ("DPM",),
+    "dILP2": ("IPC",),
+    "dILP3": ("IPC", "ISN"),
+    "dILP5": ("IPC",),
+    "AKH": ("DNES1", "PI3"),
+    "CAP2b_PK": ("Hugin-RG", "DNg26", "CB0878", "CB1024", "CB2748", "SMP741"),
+}
+
+# Module-level caches so multi-instance creation has ~0 ms I/O overhead
+_BANC_CACHE: dict[str, dict[str, set[str]]] = {}
+_FRUDSX_CACHE: dict[str, set[int]] = {}
+
+
+def _discover_banc_feather(data_dir: Path | None = None) -> Path | None:
+    """Locate `banc_888_meta.feather` relative to the repository or data directory."""
+    candidates: list[Path] = []
+    if data_dir is not None:
+        candidates.extend([data_dir / "banc_888_meta.feather", data_dir.parent / "banc_888_meta.feather"])
+    repo_data = Path(__file__).resolve().parents[3] / "data"
+    candidates.append(repo_data / "banc_888_meta.feather")
+    for p in candidates:
+        if p.exists():
+            return p
+    return None
+
+
+def _discover_malecns_annotations(data_dir: Path | None = None) -> Path | None:
+    """Locate MaleCNS v1.0 `body-annotations` feather for optional `fruDsx` enrichment."""
+    fname = "body-annotations-male-cns-v1.0-minconf-0.5.feather"
+    candidates: list[Path] = []
+    if data_dir is not None:
+        candidates.extend([data_dir / fname, data_dir / "malecns_v1" / fname])
+    repo_data = Path(__file__).resolve().parents[3] / "data" / "malecns_v1"
+    candidates.append(repo_data / fname)
+    for p in candidates:
+        if p.exists():
+            return p
+    return None
+
+
+def _load_banc_neuropeptide_types(banc_path: Path | None) -> dict[str, set[str]]:
+    """Read `neuropeptide_verified -> cell_type` homology table from BANC (cached)."""
+    if banc_path is None or not banc_path.exists():
+        return {}
+    key = str(banc_path.resolve())
+    if key in _BANC_CACHE:
+        return _BANC_CACHE[key]
+    try:
+        import pyarrow.feather as ft
+
+        tbl = ft.read_table(
+            banc_path,
+            columns=["neuropeptide_verified", "malecns_cell_type", "cell_type"],
+        )
+        npv_col = tbl.column("neuropeptide_verified").to_pylist()
+        mc_col = tbl.column("malecns_cell_type").to_pylist()
+        ct_col = tbl.column("cell_type").to_pylist()
+        tok_to_types: dict[str, set[str]] = {}
+        for npv, mc, ct in zip(npv_col, mc_col, ct_col):
+            if npv is None:
+                continue
+            toks = [t.strip() for t in str(npv).split(",") if t.strip()]
+            names: list[str] = []
+            for raw in (mc, ct):
+                if raw is None:
+                    continue
+                for part in str(raw).split(","):
+                    p = part.strip()
+                    if p.startswith("auto:"):
+                        p = p[5:].strip()
+                    if p:
+                        names.append(p)
+            if not names:
+                continue
+            for tk in toks:
+                tok_to_types.setdefault(tk, set()).update(names)
+        _BANC_CACHE[key] = tok_to_types
+        return tok_to_types
+    except Exception:
+        _BANC_CACHE[key] = {}
+        return {}
+
+
+def _load_frudsx_body_ids(ann_path: Path | None) -> set[int]:
+    """Read MaleCNS v1.0 `fruDsx`-positive `bodyId` set (cached)."""
+    if ann_path is None or not ann_path.exists():
+        return set()
+    key = str(ann_path.resolve())
+    if key in _FRUDSX_CACHE:
+        return _FRUDSX_CACHE[key]
+    try:
+        import pyarrow.feather as ft
+
+        tbl = ft.read_table(ann_path, columns=["bodyId", "fruDsx"])
+        bids = tbl.column("bodyId").to_pylist()
+        fvals = tbl.column("fruDsx").to_pylist()
+        pos = {
+            int(b)
+            for b, f in zip(bids, fvals)
+            if f is not None and str(f) in ("fru_high", "dsx_high", "coexpress_high")
+        }
+        _FRUDSX_CACHE[key] = pos
+        return pos
+    except Exception:
+        _FRUDSX_CACHE[key] = set()
+        return set()
+
+
+# ---------------------------------------------------------------------------
+# Helpers for Deterministic Subset Selection & Canonical Group Discovery
+# ---------------------------------------------------------------------------
+_PC1_RE: Final[re.Pattern[str]] = re.compile(r"^(?:pC1|P1[_a-z0-9])", re.IGNORECASE)
+_DFB_RE: Final[re.Pattern[str]] = re.compile(r"^(?:FB[678]|ExR1\b|ER5\b)", re.IGNORECASE)
+_CLOCK_LND_DN1_RE: Final[re.Pattern[str]] = re.compile(r"^(?:LNd|DN1|LPN_|5thsLNv|s-LNv|l-LNv)", re.IGNORECASE)
+_ALPN_RE: Final[re.Pattern[str]] = re.compile(
+    r"^(?:[A-Z]{1,2}\d?[a-z]?_(?:ad|l|v|lv|il)PN|M_(?:ad|l|l2|v|lv|il|im|sm|sp|v2)PN|VP\d?[a-z\d]*_(?:ad|l|v|lv|il)PN)",
+    re.IGNORECASE,
+)
+
+
+def _stride_cap(idx: np.ndarray, max_n: int) -> np.ndarray:
+    """Deterministically cap an int64 index array to at most `max_n` evenly spaced elements."""
+    if len(idx) <= max_n or max_n <= 0:
+        return idx
+    sel = np.linspace(0, len(idx) - 1, num=max_n, dtype=np.int64)
+    return idx[sel]
+
+
+def _slice_Deterministic(idx: np.ndarray, start_frac: float, end_frac: float, max_n: int = 32) -> np.ndarray:
+    """Select a deterministic slice of `idx` for homologous fallback on `lite_6k`."""
+    if len(idx) == 0:
+        return np.zeros(0, dtype=np.int64)
+    lo = int(math.floor(start_frac * len(idx)))
+    hi = max(lo + 1, int(math.ceil(end_frac * len(idx))))
+    hi = min(hi, len(idx))
+    sub = idx[lo:hi]
+    return _stride_cap(sub, max_n)
+
+
+# ---------------------------------------------------------------------------
+# NeuropeptideGPCRMatrix
+# ---------------------------------------------------------------------------
+class NeuropeptideGPCRMatrix:
+    """Vectorized 32-neuropeptide volume-transmission & slow GPCR modulation matrix.
+
+    Hooks onto any live :class:`~flynet.core.malecns_engine.MaleCNSEngine` (`"lite_6k"`,
+    `"fast_75k"`, or `"full_malecns"`) on CPU or CUDA:
+
+    1. Tracks presynaptic dense-core vesicle (DCV) `[Ca2+]_i` (`tau_ca_dcv = 120 ms`)
+       per releasing source neuron across spiking and graded (`DPM -> amn`) cells.
+    2. Applies burst-frequency Hill (`n = 2`) threshold cooperativity so isolated single
+       spikes and quiet-rest background firing produce near-zero DCV release while
+       sustained `25-40 Hz` bursts robustly release neuropeptides.
+    3. Integrates the 32 extracellular peptide concentration pools `C_pep` (`tau_decay =
+       2.0 s .. 60.0 s`) every `update_interval_ms` (default `5 ms`), computes Hill GPCR
+       occupancies `R_occ = C_pep / (K_d + C_pep)`, projects through a compact low-rank
+       `(M_tgt, 32)` signed receptor weight matrix, and applies net `G_s/G_q` (`g_exc_nS`)
+       and `G_i/G_o` (`g_inh_nS` + GIRK K+ current) modulation into `engine`.
+    4. Supports virtual pharmacology (`infuse_peptide(name, concentration)`) and exact
+       `0.0`-drift pickle-free serialization (`state_dict()` / `load_state_dict()`).
+    """
+
+    def __init__(
+        self,
+        engine: MaleCNSEngine,
+        dt_ms: float = 1.0,
+        update_interval_ms: int = 5,
+        *,
+        params: dict[str, float] | None = None,
+        use_banc_homology: bool = True,
+        use_frudsx_annotations: bool = True,
+    ) -> None:
+        if dt_ms <= 0.0:
+            raise ValueError(f"dt_ms must be positive, got {dt_ms}")
+        if int(update_interval_ms) < 1:
+            raise ValueError(f"update_interval_ms must be >= 1, got {update_interval_ms}")
+
+        self.engine = engine
+        self.device = engine.device
+        self.num_neurons = int(engine.num_neurons)
+        self.dt_ms = float(dt_ms)
+        self.update_interval_ms = int(update_interval_ms)
+        self.params: dict[str, float] = dict(NEUROPEPTIDE_DEFAULTS)
+        if params:
+            self.params.update(params)
+
+        self.catalog: tuple[NeuropeptideSpec, ...] = PEPTIDE_CATALOG_32
+        self.peptide_names: tuple[str, ...] = PEPTIDE_NAMES_32
+
+        # 1. Resolve anatomical releasing sources & receptor-expressing targets
+        self.src_indices: dict[str, np.ndarray] = {}
+        self.tgt_indices: dict[str, np.ndarray] = {}
+        self.tgt_signs: dict[str, np.ndarray] = {}
+        self._build_connectome_mappings(
+            use_banc_homology=use_banc_homology,
+            use_frudsx_annotations=use_frudsx_annotations,
+        )
+
+        # 2. Build compact vectorized source-DCV & low-rank (M_tgt, 32) GPCR tensors
+        self._build_vectorized_operators()
+
+        # 3. Allocate state buffers & reset to clean quiet-rest equilibrium
+        self._alloc_state_buffers()
+        self.reset_state()
+
+    # -----------------------------------------------------------------------
+    # Connectome Source & Receptor-Target Discovery (MaleCNS v1.0 + BANC)
+    # -----------------------------------------------------------------------
+    def _build_connectome_mappings(
+        self,
+        *,
+        use_banc_homology: bool,
+        use_frudsx_annotations: bool,
+    ) -> None:
+        eng = self.engine
+        n = self.num_neurons
+        t = eng.tables_np
+        cts = eng.cell_types
+        fws = eng._flywire_types
+        mts = eng._manc_types
+        syns = eng._synonyms
+        scs = eng.superclasses
+
+        # Exact type-string lookup (case-sensitive + case-insensitive)
+        type_to_idx: dict[str, list[int]] = {}
+        type_low_to_idx: dict[str, list[int]] = {}
+        for i in range(n):
+            for s in (cts[i], fws[i], mts[i]):
+                if s:
+                    type_to_idx.setdefault(s, []).append(i)
+                    type_low_to_idx.setdefault(s.lower(), []).append(i)
+
+        def _match_types(names: set[str] | tuple[str, ...]) -> np.ndarray:
+            out: list[int] = []
+            for nm in names:
+                if nm in type_to_idx:
+                    out.extend(type_to_idx[nm])
+                elif nm.lower() in type_low_to_idx:
+                    out.extend(type_low_to_idx[nm.lower()])
+            return np.unique(np.asarray(out, dtype=np.int64)) if out else np.zeros(0, dtype=np.int64)
+
+        def _grp(key: str) -> np.ndarray:
+            arr = eng.resolve_indices(key)
+            return arr.astype(np.int64, copy=False) if len(arr) > 0 else np.zeros(0, dtype=np.int64)
+
+        # Optional BANC v888 verified neuropeptide homology & MaleCNS fruDsx sets
+        banc_map = _load_banc_neuropeptide_types(_discover_banc_feather()) if use_banc_homology else {}
+        frudsx_bids = _load_frudsx_body_ids(_discover_malecns_annotations()) if use_frudsx_annotations else set()
+
+        # Precompute canonical functional populations present across presets
+        idx_orn = _grp("ORN")
+        idx_kc = _grp("KC")
+        idx_mbon = _grp("MBON")
+        idx_dan = _grp("DAN")
+        idx_pam = _grp("PAM")
+        idx_ppl1 = _grp("PPL1")
+        idx_dpm = _grp("DPM")
+        idx_epg = _grp("EPG")
+        idx_delta7 = _grp("Delta7")
+        idx_pen = _grp("PEN")
+        idx_pfl = _grp("PFL")
+        idx_exr = _grp("ExR")
+        idx_sez = _grp("SEZ")
+        idx_ens = _grp("ENS")
+        idx_grn_sweet = _grp("GRN_sweet")
+        idx_grn_bitter = _grp("GRN_bitter")
+        idx_grn_water = _grp("GRN_water")
+        idx_noci = _grp("nociceptor")
+        idx_vp = _grp("VP")
+        idx_vpn = _grp("VPN")
+        idx_dn_fwd = _grp("DN_forward")
+        idx_dn_turn = np.unique(np.concatenate([_grp("DN_turn_L"), _grp("DN_turn_R")]))
+        idx_dn_esc = _grp("DN_escape")
+        idx_dn_halt = _grp("DN_halt")
+        idx_dn_groom = _grp("DN_groom")
+        idx_dn_wing = np.unique(np.concatenate([_grp("DN_wing_L"), _grp("DN_wing_R")]))
+        idx_gf_ttm = np.unique(np.concatenate([_grp("DNp01_GF"), _grp("TTMn"), _grp("PSI")]))
+        idx_mn_per = _grp("MN_PER")
+        idx_mn_6leg = _grp("MN_6leg")
+
+        mn_leg = t["mn_leg_id"]
+        mn_tier = t["mn_tier_id"]
+        idx_mn_slow = np.where((mn_leg >= 0) & (mn_tier == 0))[0].astype(np.int64)
+        idx_mn_inter = np.where((mn_leg >= 0) & (mn_tier == 1))[0].astype(np.int64)
+
+        idx_pc1 = np.array([i for i, ct in enumerate(cts) if _PC1_RE.match(ct)], dtype=np.int64)
+        idx_dfb = np.array([i for i, ct in enumerate(cts) if _DFB_RE.match(ct)], dtype=np.int64)
+        idx_clock = np.array([i for i, ct in enumerate(cts) if _CLOCK_LND_DN1_RE.match(ct)], dtype=np.int64)
+        idx_alpn = np.array([i for i, ct in enumerate(cts) if _ALPN_RE.match(ct)], dtype=np.int64)
+        idx_ipc = _match_types(("IPC",))
+        idx_cb_endo = np.array([i for i, sc in enumerate(scs) if sc == "cb_endocrine"], dtype=np.int64)
+        idx_vnc_endo = np.array([i for i, sc in enumerate(scs) if sc == "vnc_endocrine"], dtype=np.int64)
+        idx_vnc_eff = np.array([i for i, sc in enumerate(scs) if sc == "vnc_efferent"], dtype=np.int64)
+
+        # fruDsx-positive sexually dimorphic cluster (intersected with MaleCNS bodyIds)
+        if frudsx_bids:
+            idx_frudsx = np.array(
+                [i for i, b in enumerate(eng.body_ids) if int(b) in frudsx_bids],
+                dtype=np.int64,
+            )
+        else:
+            idx_frudsx = idx_pc1
+
+        # Synonym-matched DH31 / endocrine helpers
+        idx_dh31_syn = np.array(
+            [i for i, sy in enumerate(syns) if "dh31" in sy.lower()],
+            dtype=np.int64,
+        )
+
+        # Sleep-circuit targets (dFB / ExR1 / ER5 on fast_75k+, homologous ExR on lite_6k)
+        idx_sleep_hub = np.unique(np.concatenate([idx_dfb, idx_exr])) if len(idx_dfb) > 0 else idx_exr
+        # Clock arousal targets (LNd / DN1 / ExR on fast_75k+, ExR + EPG clock output on lite_6k)
+        idx_clock_arousal = np.unique(np.concatenate([idx_clock, idx_exr])) if len(idx_clock) > 0 else idx_exr
+        # IPC targets (IPC on fast_75k+, SEZ/ENS neurosecretory proxy on lite_6k)
+        idx_ipc_or_sez = idx_ipc if len(idx_ipc) > 0 else (idx_ens if len(idx_ens) > 0 else idx_sez)
+
+        # Homologous fallback sources per peptide when primary endocrine types are absent (e.g. lite_6k)
+        fallback_sources: dict[str, np.ndarray] = {
+            "sNPF": _slice_Deterministic(idx_kc, 0.0, 0.15, 64),
+            "dNPF": _slice_Deterministic(idx_pam, 0.0, 0.12, 24),
+            "PDF": np.unique(np.concatenate([idx_exr, _slice_Deterministic(idx_vpn, 0.0, 0.04, 16)])),
+            "AstA": np.unique(np.concatenate([idx_dn_halt, _slice_Deterministic(idx_sez, 0.0, 0.15, 16)])),
+            "AstC": _slice_Deterministic(idx_noci, 0.0, 0.30, 16),
+            "MIP": _slice_Deterministic(idx_pfl, 0.0, 0.35, 16),
+            "SIFa": _slice_Deterministic(idx_pfl, 0.35, 0.70, 16),
+            "Tk": _slice_Deterministic(idx_pc1 if len(idx_pc1) > 0 else idx_frudsx, 0.0, 0.25, 24),
+            "DH44": np.unique(np.concatenate([idx_ens, _slice_Deterministic(idx_pen, 0.0, 0.35, 16)])),
+            "DH31": _slice_Deterministic(idx_vp, 0.0, 0.25, 16),
+            "Crz": _slice_Deterministic(idx_pc1 if len(idx_pc1) > 0 else idx_frudsx, 0.25, 0.45, 20),
+            "Lk": np.unique(np.concatenate([idx_ens, _slice_Deterministic(idx_sez, 0.15, 0.30, 12)])),
+            "Ms": _slice_Deterministic(idx_ens, 0.0, 0.50, 16),
+            "Proctolin": np.unique(np.concatenate([idx_delta7, _slice_Deterministic(idx_mn_slow, 0.0, 0.25, 32)])),
+            "CCAP": _slice_Deterministic(idx_dn_wing, 0.0, 0.50, 16),
+            "CAPA": _slice_Deterministic(idx_grn_water, 0.0, 0.25, 16),
+            "FMRFa": np.unique(np.concatenate([idx_dn_esc, _slice_Deterministic(idx_pen, 0.35, 0.70, 12)])),
+            "DSK": _slice_Deterministic(idx_grn_bitter, 0.0, 0.40, 16),
+            "CCHa1": _slice_Deterministic(idx_orn, 0.0, 0.10, 20),
+            "CCHa2": np.unique(np.concatenate([idx_ens, _slice_Deterministic(idx_grn_sweet, 0.0, 0.25, 12)])),
+            "CNMa": _slice_Deterministic(idx_grn_sweet, 0.25, 0.55, 16),
+            "NTL": _slice_Deterministic(idx_pc1 if len(idx_pc1) > 0 else idx_frudsx, 0.45, 0.70, 20),
+            "Orcokinin": _slice_Deterministic(idx_dn_fwd, 0.0, 1.0, 16),
+            "ITP": _slice_Deterministic(idx_grn_water, 0.25, 0.55, 16),
+            "Burs": np.unique(np.concatenate([idx_vnc_eff, _slice_Deterministic(idx_mn_inter, 0.0, 0.25, 16)])),
+            "ETH": np.unique(np.concatenate([idx_vnc_endo, idx_dn_groom])),
+            "amn": idx_dpm if len(idx_dpm) > 0 else _slice_Deterministic(idx_kc, 0.50, 0.60, 16),
+            "dILP2": _slice_Deterministic(idx_sez, 0.30, 0.50, 16),
+            "dILP3": _slice_Deterministic(idx_sez, 0.50, 0.70, 16),
+            "dILP5": _slice_Deterministic(idx_sez, 0.70, 0.90, 16),
+            "AKH": np.unique(np.concatenate([idx_ens, _slice_Deterministic(idx_cb_endo, 0.0, 0.30, 16)])),
+            "CAP2b_PK": np.unique(np.concatenate([_slice_Deterministic(idx_sez, 0.0, 0.20, 16), _slice_Deterministic(idx_grn_bitter, 0.40, 0.80, 12)])),
+        }
+
+        max_src = int(self.params["max_src_per_peptide"])
+
+        # Resolve source indices for every one of the 32 peptides
+        for spec in self.catalog:
+            pname = spec.name
+            cand_types: set[str] = set(_PRIMARY_SRC_TYPES.get(pname, ()))
+            for tok in _BANC_TOKEN_MAP.get(pname, ()):
+                cand_types.update(banc_map.get(tok, ()))
+            parts: list[np.ndarray] = []
+            matched = _match_types(cand_types)
+            if len(matched) > 0:
+                parts.append(matched)
+            # Special biological enrichments
+            if pname == "Proctolin" and len(idx_mn_slow) > 0:
+                parts.append(_stride_cap(idx_mn_slow, 48))
+            elif pname == "DH31" and len(idx_dh31_syn) > 0:
+                parts.append(idx_dh31_syn)
+            elif pname == "CCHa2" and len(idx_ens) > 0:
+                parts.append(idx_ens)
+            elif pname == "AKH" and len(idx_ens) > 0:
+                parts.append(idx_ens)
+            elif pname == "Burs" and len(idx_vnc_eff) > 0:
+                parts.append(_stride_cap(idx_vnc_eff, 32))
+            elif pname == "ETH" and len(idx_vnc_endo) > 0:
+                parts.append(idx_vnc_endo)
+
+            src = np.unique(np.concatenate(parts)) if parts else np.zeros(0, dtype=np.int64)
+            if len(src) == 0:
+                src = fallback_sources.get(pname, np.zeros(0, dtype=np.int64))
+            if len(src) == 0:
+                # Ultimate deterministic non-empty safety fallback
+                src = np.array([spec.peptide_id % n], dtype=np.int64)
+            self.src_indices[pname] = _stride_cap(src.astype(np.int64, copy=False), max_src)
+
+        # Resolve receptor-expressing target populations & physiological signed weights
+        # Each entry is a list of `(index_array, signed_weight)` where:
+        #   signed_weight > 0 -> G_s/G_q depolarizing/gain-boosting (`g_exc_nS`)
+        #   signed_weight < 0 -> G_i/G_o/InR GIRK K+ & shunting hyperpolarizing (`g_inh_nS` + GIRK)
+        pc1_or_fru = idx_pc1 if len(idx_pc1) > 0 else _stride_cap(idx_frudsx, 128)
+        alpn_or_orn = idx_alpn if len(idx_alpn) > 0 else idx_orn
+
+        target_recipes: dict[str, list[tuple[np.ndarray, float]]] = {
+            "sNPF": [
+                (idx_orn, +0.90),          # Presynaptic ORN hunger sensitization
+                (idx_kc, +0.45),           # MB KC neuromodulatory tone
+                (idx_ipc_or_sez, -0.60),   # IPC / sleep-circuit G_i gating
+            ],
+            "dNPF": [
+                (idx_ppl1, -1.00),         # Inhibits PPL1 aversive brake (G_i NPFR!)
+                (pc1_or_fru, +0.75),       # Disinhibits/promotes male courtship P1/pC1
+                (idx_mn_per, +0.70),       # Promotes appetitive feeding PER
+                (idx_dn_fwd, +0.55),       # Promotes food-seeking locomotion
+            ],
+            "PDF": [
+                (idx_clock_arousal, +1.00),  # G_s cAMP morning arousal on LNd/DN1/ExR!
+                (idx_epg, +0.75),            # Central complex waking compass arousal
+                (idx_dn_fwd, +0.75),         # Morning locomotor wakefulness
+            ],
+            "AstA": [
+                (idx_pam, -1.00),          # Inhibits PAM dopaminergic reward/foraging (G_i!)
+                (idx_dn_fwd, -0.95),       # Suppresses foraging locomotion
+                (idx_grn_sweet, -0.80),    # Satiety attenuation of sweet gustation
+                (idx_mn_per, -0.85),       # Suppresses proboscis extension feeding
+                (idx_sleep_hub, +0.60),    # Promotes dFB/ExR sleep circuit
+            ],
+            "AstC": [
+                (idx_noci, -1.00),         # Nociceptive gating (G_i AstC-R1/R2)
+                (idx_clock_arousal, -0.70),# Circadian evening/sleep brake
+                (idx_dn_esc, -0.60),       # Dampens defensive escape hypersensitivity
+            ],
+            "MIP": [
+                (idx_dn_fwd, -0.85),       # Sleep stabilization locomotor suppression
+                (pc1_or_fru, -0.75),       # Reproductive state SPR brake
+                (idx_sleep_hub, +0.55),    # Stabilizes sleep-promoting hub
+            ],
+            "SIFa": [
+                (idx_mn_per, +0.85),       # Enhances feeding drive
+                (idx_grn_sweet, +0.75),    # Gustatory prioritization
+                (pc1_or_fru, -0.70),       # Gates courtship vs feeding priority
+                (idx_sleep_hub, -0.60),    # Suppresses sleep during foraging
+            ],
+            "Tk": [
+                (pc1_or_fru, +1.00),       # G_q TkR86C male aggression pC1/P1 excitation!
+                (idx_dn_wing, +0.65),      # Agonistic wing-threat motor drive
+                (idx_orn, -0.80),          # Presynaptic TkR99D ORN gain control!
+            ],
+            "DH44": [
+                (idx_ens, +0.90),          # Post-ingestive gut/visceral motor drive
+                (idx_dn_fwd, +0.80),       # Nutrient-seeking locomotor arousal
+                (idx_pfl, +0.65),          # Steering toward nutrient sources
+            ],
+            "DH31": [
+                (idx_vp, +0.90),           # Circadian temperature preference thermosensors
+                (idx_clock_arousal, +0.85),# Morning awakening clock relay
+                (idx_dn_fwd, +0.70),       # Awakening locomotor drive
+            ],
+            "Crz": [
+                (pc1_or_fru, +0.85),       # Male reproductive reward circuit
+                (idx_pam, +0.65),          # Reward valuation coupling
+                (idx_ens, +0.75),          # Stress & metabolic mobilization
+                (idx_dn_fwd, +0.55),
+            ],
+            "Lk": [
+                (idx_mn_per, -0.95),       # Meal-size termination!
+                (idx_grn_sweet, -0.85),    # Suppresses sweet feeding intake
+                (idx_ens, +0.70),          # Visceral diuresis
+                (idx_dn_halt, +0.65),      # Post-prandial locomotor arrest
+                (idx_sleep_hub, +0.55),    # Post-prandial sleep promotion
+            ],
+            "Ms": [
+                (idx_ens, -0.90),          # Crop & cardiac myosuppressin relaxation
+                (idx_mn_per, -0.80),       # Inhibits ingestive motor pumping
+                (idx_mn_slow, -0.50),      # Tonic visceral/postural relaxation
+            ],
+            "Proctolin": [
+                (idx_mn_slow, +1.00),      # G_q slow leg MN tonic posture & gain boost!
+                (idx_delta7, +0.45),       # CX premotor postural tone
+            ],
+            "CCAP": [
+                (idx_dn_wing, +0.95),      # Wing expansion & flight motor rhythm
+                (idx_mn_inter, +0.65),     # Rhythmic leg motor drive
+            ],
+            "CAPA": [
+                (idx_ens, +0.90),          # Visceral fluid balance & Malpighian output
+                (idx_grn_water, +0.80),    # Osmosensory fluid-balance feedback
+            ],
+            "FMRFa": [
+                (idx_gf_ttm, +1.00),       # Giant Fiber / TTMn / PSI startle-escape boost!
+                (idx_dn_wing, +0.85),      # Flight motor modulation
+                (idx_dn_esc, +0.75),       # Escape descending gain
+            ],
+            "DSK": [
+                (idx_grn_sweet, -0.90),    # CCK-like satiety suppression
+                (idx_mn_per, -0.90),       # Feeding termination
+                (pc1_or_fru, -0.75),       # Social/aggression brake
+                (idx_dn_esc, +0.55),       # Escape threshold modulation
+            ],
+            "CCHa1": [
+                (idx_orn, +0.75),          # Olfactory sensitivity modulation
+                (alpn_or_orn, +0.65),      # Sensory-to-clock projection relay
+                (idx_clock_arousal, +0.75),# Circadian clock feedback
+            ],
+            "CCHa2": [
+                (idx_ipc_or_sez, +0.95),   # Fat-body/gut nutrient signal -> IPC insulin!
+                (idx_pam, +0.55),          # Post-ingestive nutrient reward tone
+            ],
+            "CNMa": [
+                (idx_dn_fwd, +0.80),       # Amino-acid hunger foraging arousal
+                (idx_clock_arousal, +0.70),# Wakefulness promotion
+                (idx_sleep_hub, -0.70),    # Suppresses sleep during protein hunger
+            ],
+            "NTL": [
+                (pc1_or_fru, +0.95),       # Male courtship activity drive!
+                (idx_dn_wing, +0.75),      # Courtship wing-song motor output
+            ],
+            "Orcokinin": [
+                (idx_dn_fwd, +0.85),       # Locomotor arousal
+                (idx_pfl, +0.70),          # CX locomotor steering gain
+                (idx_mn_inter, +0.55),     # Thoracic stepping drive
+            ],
+            "ITP": [
+                (idx_grn_water, -0.85),    # Antidiuretic thirst gating
+                (idx_ens, -0.70),          # Reduces water excretion
+                (idx_clock_arousal, +0.70),# Evening clock pacemaker drive
+            ],
+            "Burs": [
+                (idx_mn_6leg, +0.55),      # Neuromuscular maturation tone
+                (idx_dn_wing, +0.65),      # Wing expansion / cuticular tone
+            ],
+            "ETH": [
+                (idx_dn_groom, +0.85),     # Ecdysis / behavioral sequence grooming
+                (idx_dn_wing, +0.75),      # Sequential wing motor program
+            ],
+            "amn": [
+                (idx_kc, +0.80),           # DPM G_s cAMP Mushroom Body memory consolidation!
+                (idx_mbon, +0.65),         # MB readout consolidation facilitation
+            ],
+            "dILP2": [
+                (idx_orn, -0.80),          # Insulin satiety gating on ORNs
+                (idx_sez, -0.75),          # SEZ gustatory/feeding satiety brake
+                (idx_dan, -0.60),          # Attenuates hunger-driven DAN tone
+            ],
+            "dILP3": [
+                (idx_orn, -0.70),          # Glycemic satiety gating on ORNs
+                (idx_grn_sweet, -0.90),    # Strong sweet taste attenuation
+                (idx_sez, -0.70),
+                (idx_pam, -0.60),
+            ],
+            "dILP5": [
+                (idx_orn, -0.70),          # Chronic nutritional satiety gating
+                (idx_sez, -0.70),
+                (idx_dan, -0.70),
+            ],
+            "AKH": [
+                (idx_dn_fwd, +1.00),       # Starvation hyperactivity locomotion boost!
+                (idx_pfl, +0.80),          # Foraging steering arousal
+                (idx_epg, +0.65),          # Navigational compass gain
+                (idx_orn, +0.60),          # Starvation olfactory sensitization
+            ],
+            "CAP2b_PK": [
+                (idx_mn_per, -0.95),       # SEZ Hugin suppresses feeding!
+                (idx_grn_sweet, -0.85),    # Suppresses gustatory intake
+                (idx_sez, -0.65),          # Gates SEZ feeding premotor zone
+                (idx_dn_fwd, +0.90),       # Promotes escape/foraging locomotion!
+                (idx_dn_turn, +0.75),      # Locomotor turning drive
+            ],
+        }
+
+        self._tgt_weights_map: dict[str, np.ndarray] = {}
+        for spec in self.catalog:
+            pname = spec.name
+            accum: dict[int, float] = {}
+            for arr, sw in target_recipes.get(pname, []):
+                if len(arr) == 0:
+                    continue
+                for idx_i in arr:
+                    ii = int(idx_i)
+                    # Preserve strongest magnitude if a neuron appears in overlapping sub-groups
+                    prev = accum.get(ii, 0.0)
+                    if abs(sw) > abs(prev):
+                        accum[ii] = float(sw)
+            if not accum:
+                # Guaranteed non-empty fallback
+                fallback_i = int((spec.peptide_id * 17 + 3) % n)
+                accum[fallback_i] = float(spec.default_sign)
+
+            sorted_items = sorted(accum.items())
+            t_idx = np.array([k for k, _ in sorted_items], dtype=np.int64)
+            t_w = np.array([v for _, v in sorted_items], dtype=np.float32)
+            self.tgt_indices[pname] = t_idx
+            self.tgt_signs[pname] = np.where(t_w >= 0.0, 1.0, -1.0).astype(np.float32)
+            self._tgt_weights_map[pname] = t_w
+
+    # -----------------------------------------------------------------------
+    # Compact O(32 + M_src + M_tgt) Vectorized Operator Construction
+    # -----------------------------------------------------------------------
+    def _build_vectorized_operators(self) -> None:
+        dev = self.device
+        eng = self.engine
+
+        # 1. Compact union of releasing source neurons (M_src), partitioned into [spiking | graded]
+        all_src_raw = np.unique(np.concatenate([self.src_indices[nm] for nm in self.peptide_names]))
+        is_gr_np = eng.tables_np["is_graded"][all_src_raw] > 0.5
+        src_sp_np = all_src_raw[~is_gr_np]
+        src_gr_np = all_src_raw[is_gr_np]
+        all_src = np.concatenate([src_sp_np, src_gr_np]).astype(np.int64, copy=False)
+
+        self._src_unique_idx = torch.from_numpy(all_src).to(device=dev, dtype=torch.long)
+        self._src_spike_idx = torch.from_numpy(src_sp_np).to(device=dev, dtype=torch.long)
+        self._src_graded_idx = torch.from_numpy(src_gr_np).to(device=dev, dtype=torch.long)
+        self._n_src_spike = int(len(src_sp_np))
+        self._n_src_graded = int(len(src_gr_np))
+        self.num_source_neurons = int(len(all_src))
+        src_global_to_local = {int(g): i for i, g in enumerate(all_src)}
+
+        edge_u: list[int] = []
+        edge_p: list[int] = []
+        edge_w: list[float] = []
+        for spec in self.catalog:
+            arr = self.src_indices[spec.name]
+            inv_k = 1.0 / float(max(1, len(arr)))
+            for g in arr:
+                edge_u.append(src_global_to_local[int(g)])
+                edge_p.append(spec.peptide_id)
+                edge_w.append(inv_k)
+
+        self._edge_src_u = torch.tensor(edge_u, dtype=torch.long, device=dev)
+        self._edge_src_p = torch.tensor(edge_p, dtype=torch.long, device=dev)
+        self._edge_src_w = torch.tensor(edge_w, dtype=torch.float32, device=dev)
+
+        # 2. Per-peptide kinetic parameter tensors (32,)
+        dt_ms = self.dt_ms
+        dt_upd_s = (self.dt_ms * float(self.update_interval_ms)) / 1000.0
+
+        tau_ca_ms = float(self.catalog[0].tau_ca_dcv_ms)
+        self._q_ca = math.exp(-dt_ms / tau_ca_ms)
+        self._alpha_ca_spike = (1.0 - self._q_ca) * (1000.0 / dt_ms)
+        self._alpha_ca_graded = (1.0 - self._q_ca) * float(self.params["graded_rate_scale_hz"])
+
+        self._ca_thresh_hz = float(self.catalog[0].ca_thresh_hz)
+        self._ca_k_half_sq = float(self.catalog[0].ca_k_half_hz) ** 2
+
+        tau_decay_s = torch.tensor([s.tau_decay_s for s in self.catalog], dtype=torch.float32, device=dev)
+        self._q_pep_upd = torch.exp(-dt_upd_s / torch.clamp(tau_decay_s, min=0.1))
+        k_rel_s = torch.tensor([s.k_release_s for s in self.catalog], dtype=torch.float32, device=dev)
+        self._rel_step = k_rel_s * dt_upd_s
+        self._kd_pep = torch.tensor([s.kd_receptor for s in self.catalog], dtype=torch.float32, device=dev)
+
+        # 3. Compact union of receptor-expressing target neurons (M_tgt), partitioned into [spiking | graded]
+        all_tgt_raw = np.unique(np.concatenate([self.tgt_indices[nm] for nm in self.peptide_names]))
+        tgt_is_gr_np = eng.tables_np["is_graded"][all_tgt_raw] > 0.5
+        tgt_sp_np = all_tgt_raw[~tgt_is_gr_np]
+        tgt_gr_np = all_tgt_raw[tgt_is_gr_np]
+        all_tgt = np.concatenate([tgt_sp_np, tgt_gr_np]).astype(np.int64, copy=False)
+
+        self._tgt_unique_idx = torch.from_numpy(all_tgt).to(device=dev, dtype=torch.long)
+        self._tgt_spike_idx = torch.from_numpy(tgt_sp_np).to(device=dev, dtype=torch.long)
+        self._tgt_graded_idx = torch.from_numpy(tgt_gr_np).to(device=dev, dtype=torch.long)
+        self._n_tgt_spike = int(len(tgt_sp_np))
+        self._n_tgt_graded = int(len(tgt_gr_np))
+        self.num_target_neurons = int(len(all_tgt))
+        tgt_global_to_local = {int(g): i for i, g in enumerate(all_tgt)}
+
+        w_exc_np = np.zeros((self.num_target_neurons, NUM_NEUROPEPTIDES), dtype=np.float32)
+        w_inh_np = np.zeros((self.num_target_neurons, NUM_NEUROPEPTIDES), dtype=np.float32)
+        for spec in self.catalog:
+            pid = spec.peptide_id
+            t_idx = self.tgt_indices[spec.name]
+            t_w = self._tgt_weights_map[spec.name]
+            for g, w in zip(t_idx, t_w):
+                loc = tgt_global_to_local[int(g)]
+                if w > 0.0:
+                    w_exc_np[loc, pid] = float(w)
+                elif w < 0.0:
+                    w_inh_np[loc, pid] = float(-w)
+
+        # Sparse CSR (M_tgt, 32) + per-peptide column slices for ultra-fast O(nnz) GPCR projection
+        g_exc_gain = float(self.params["g_exc_gain_rel"])
+        g_inh_gain = float(self.params["g_inh_gain_rel"])
+        g_girk_gain = float(self.params["g_girk_gain_rel"])
+        self._girk_to_inh_ratio = g_girk_gain / max(g_inh_gain, 1e-9)
+
+        w_exc_scaled = torch.from_numpy(w_exc_np).to(device=dev, dtype=torch.float32) * g_exc_gain
+        w_inh_scaled = torch.from_numpy(w_inh_np).to(device=dev, dtype=torch.float32) * g_inh_gain
+        self._w_exc_csr = w_exc_scaled.to_sparse_csr()
+        self._w_inh_csr = w_inh_scaled.to_sparse_csr()
+
+        # Per-peptide sparse column slices for fast few-active-peptide path
+        self._col_exc_loc: list[torch.Tensor] = []
+        self._col_exc_w: list[torch.Tensor] = []
+        self._col_inh_loc: list[torch.Tensor] = []
+        self._col_inh_w: list[torch.Tensor] = []
+        self._pep_has_exc: list[bool] = []
+        self._pep_has_inh: list[bool] = []
+        for pid in range(NUM_NEUROPEPTIDES):
+            e_loc = np.nonzero(w_exc_np[:, pid] > 0.0)[0].astype(np.int64)
+            i_loc = np.nonzero(w_inh_np[:, pid] > 0.0)[0].astype(np.int64)
+            self._pep_has_exc.append(len(e_loc) > 0)
+            self._pep_has_inh.append(len(i_loc) > 0)
+            self._col_exc_loc.append(torch.from_numpy(e_loc).to(device=dev, dtype=torch.long))
+            self._col_exc_w.append(
+                torch.from_numpy((w_exc_np[e_loc, pid] * g_exc_gain).astype(np.float32)).to(device=dev)
+            )
+            self._col_inh_loc.append(torch.from_numpy(i_loc).to(device=dev, dtype=torch.long))
+            self._col_inh_w.append(
+                torch.from_numpy((w_inh_np[i_loc, pid] * g_inh_gain).astype(np.float32)).to(device=dev)
+            )
+
+        self._any_exc_cols: bool = any(self._pep_has_exc)
+        self._any_inh_cols: bool = any(self._pep_has_inh)
+
+        # Per-target passive scaling factors matched to engine's exponential synaptic filters
+        g_ld_tgt = eng.g_ld.squeeze(1).index_select(0, self._tgt_unique_idx)
+        g_ls_tgt = eng.g_ls.squeeze(1).index_select(0, self._tgt_unique_idx)
+        c_s_tgt = (eng.dt_ms / torch.clamp(eng.inv_cs.squeeze(1), min=1e-9)).index_select(0, self._tgt_unique_idx)
+
+        # Scale per-1ms conductance injection by (1 - q_ach) / (1 - q_gaba) so steady-state
+        # engine conductance equals exact physiological target conductance in nS.
+        self._scale_dg_exc_nS = g_ld_tgt * float(1.0 - eng.q_ach)
+        self._scale_dg_inh_nS = g_ld_tgt * float(1.0 - eng.q_gaba)
+        self._scale_g_girk_nS = g_ls_tgt
+        self._tgt_inv_cs_dt = dt_ms / torch.clamp(c_s_tgt, min=1e-6)
+        self._e_k_mV = float(eng.e_k)
+
+    def _alloc_state_buffers(self) -> None:
+        dev = self.device
+        n = self.num_neurons
+        m_src = self.num_source_neurons
+        m_tgt = self.num_target_neurons
+
+        self.c_pep = torch.zeros(NUM_NEUROPEPTIDES, dtype=torch.float32, device=dev)
+        self.r_occ = torch.zeros(NUM_NEUROPEPTIDES, dtype=torch.float32, device=dev)
+        self.ca_src_hz = torch.zeros(m_src, dtype=torch.float32, device=dev)
+        self.pep_release_rate = torch.zeros(NUM_NEUROPEPTIDES, dtype=torch.float32, device=dev)
+
+        # Scratch & compact target GPCR buffers
+        self._src_hill_buf = torch.zeros(m_src, dtype=torch.float32, device=dev)
+        self._raw_exc_buf = torch.zeros(m_tgt, dtype=torch.float32, device=dev)
+        self._raw_inh_buf = torch.zeros(m_tgt, dtype=torch.float32, device=dev)
+        self._cached_dg_exc = torch.zeros(m_tgt, dtype=torch.float32, device=dev)
+        self._cached_dg_inh = torch.zeros(m_tgt, dtype=torch.float32, device=dev)
+        self._cached_g_girk = torch.zeros(m_tgt, dtype=torch.float32, device=dev)
+        self._cached_i_girk_tgt = torch.zeros(m_tgt, dtype=torch.float32, device=dev)
+
+        # Contiguous (N, 1) SIMD injection buffers updated every `update_interval_ms`
+        self._full_dg_exc_col = torch.zeros((n, 1), dtype=torch.float32, device=dev)
+        self._full_dg_inh_col = torch.zeros((n, 1), dtype=torch.float32, device=dev)
+        self._full_i_girk_s_col = torch.zeros((n, 1), dtype=torch.float32, device=dev)
+        self._full_i_girk_d_col = torch.zeros((n, 1), dtype=torch.float32, device=dev)
+
+        self._has_active_exc: bool = False
+        self._has_active_inh: bool = False
+        self._has_active_girk_s: bool = False
+        self._has_active_girk_d: bool = False
+        self._step_counter: int = 0
+        self._sim_time_ms: float = 0.0
+        self._summary_cache: dict[str, float] = {}
+
+    # -----------------------------------------------------------------------
+    # Public Inspection & Virtual Pharmacology API
+    # -----------------------------------------------------------------------
+    @staticmethod
+    def _resolve_peptide_id(name: str) -> int:
+        key = name.strip()
+        if key in PEPTIDE_NAME_TO_ID:
+            return PEPTIDE_NAME_TO_ID[key]
+        canon = _PEPTIDE_ALIASES.get(key.lower())
+        if canon is not None:
+            return PEPTIDE_NAME_TO_ID[canon]
+        raise KeyError(
+            f"Unknown neuropeptide {name!r}. Valid 32 systems: {', '.join(PEPTIDE_NAMES_32)}"
+        )
+
+    def get_spec(self, name: str) -> NeuropeptideSpec:
+        """Return the :class:`NeuropeptideSpec` metadata for `name`."""
+        return self.catalog[self._resolve_peptide_id(name)]
+
+    def get_source_indices(self, name: str) -> np.ndarray:
+        """Return local int64 releasing source neuron indices for neuropeptide `name`."""
+        spec = self.get_spec(name)
+        return self.src_indices[spec.name].copy()
+
+    def get_target_indices(self, name: str) -> tuple[np.ndarray, np.ndarray]:
+        """Return `(target_indices, target_signs)` (`+1.0` G_s/G_q vs `-1.0` G_i/G_o) for `name`."""
+        spec = self.get_spec(name)
+        return self.tgt_indices[spec.name].copy(), self.tgt_signs[spec.name].copy()
+
+    def peptide_levels(self) -> dict[str, float]:
+        """Return all 32 live extracellular neuropeptide concentrations as `{name: float}`."""
+        vals = self.c_pep.detach().cpu().tolist()
+        return {name: float(val) for name, val in zip(self.peptide_names, vals)}
+
+    def receptor_occupancies(self) -> dict[str, float]:
+        """Return all 32 live GPCR Hill occupancies `C / (K_d + C)` as `{name: float}`."""
+        vals = self.r_occ.detach().cpu().tolist()
+        return {name: float(val) for name, val in zip(self.peptide_names, vals)}
+
+    @torch.no_grad()
+    def infuse_peptide(
+        self,
+        name: str,
+        concentration: float,
+        *,
+        replace: bool = False,
+    ) -> float:
+        """Virtual pharmacology API: inject (or set) extracellular concentration of any peptide.
+
+        Args:
+            name: Any of the 32 canonical peptide names (e.g. `"dNPF"`, `"PDF"`, `"AstA"`, `"Tk"`).
+            concentration: Concentration bolus to add (or target level if `replace=True`).
+            replace: If `True`, sets `C_pep[name] = concentration` instead of adding.
+
+        Returns:
+            Updated clamped concentration of `name`.
+        """
+        pid = self._resolve_peptide_id(name)
+        c_max = float(self.params["c_max"])
+        val = float(concentration)
+        if replace:
+            new_val = max(0.0, min(c_max, val))
+        else:
+            cur = float(self.c_pep[pid].item())
+            new_val = max(0.0, min(c_max, cur + val))
+        self.c_pep[pid] = new_val
+        self._recompute_gpcr_projection()
+        self._refresh_summary_cache()
+        return new_val
+
+    # -----------------------------------------------------------------------
+    # Core Vectorized Biophysical Projection & 1 ms Stepper
+    # -----------------------------------------------------------------------
+    @torch.no_grad()
+    def _recompute_gpcr_projection(
+        self,
+        eng: MaleCNSEngine | None = None,
+        *,
+        saved_i_girk_tgt: torch.Tensor | None = None,
+    ) -> None:
+        """Update Hill receptor occupancies `r_occ` and cached low-rank `(M_tgt, 32)` conductances."""
+        eps = float(self.params["active_eps"])
+        use_eng = self.engine if eng is None else eng
+        if self.device.type == "cuda":
+            active_mask = self.c_pep > eps
+            self.r_occ.copy_(
+                torch.where(
+                    active_mask,
+                    self.c_pep / (self._kd_pep + self.c_pep),
+                    torch.zeros_like(self.c_pep),
+                )
+            )
+            has_exc = self._any_exc_cols and self.num_target_neurons > 0
+            has_inh = self._any_inh_cols and self.num_target_neurons > 0
+            use_sparse_cols = False
+            r_list = None
+            r_col = self.r_occ.unsqueeze(1)
+            active_pids: list[int] = []
+        else:
+            c_list = self.c_pep.detach().cpu().tolist()
+            active_pids = [pid for pid, val in enumerate(c_list) if val > eps]
+            if not active_pids:
+                self.r_occ.zero_()
+                if self._has_active_exc:
+                    self._cached_dg_exc.zero_()
+                    self._full_dg_exc_col.zero_()
+                if self._has_active_inh:
+                    self._cached_dg_inh.zero_()
+                    self._cached_g_girk.zero_()
+                    self._cached_i_girk_tgt.zero_()
+                    self._full_dg_inh_col.zero_()
+                    self._full_i_girk_s_col.zero_()
+                    self._full_i_girk_d_col.zero_()
+                self._has_active_exc = False
+                self._has_active_inh = False
+                self._has_active_girk_s = False
+                self._has_active_girk_d = False
+                return
+
+            # Hill receptor occupancy R_occ = C / (K_d + C) in [0, 1)
+            self.r_occ.copy_(self.c_pep / (self._kd_pep + self.c_pep))
+
+            has_exc = any(self._pep_has_exc[pid] for pid in active_pids)
+            has_inh = any(self._pep_has_inh[pid] for pid in active_pids)
+
+            use_sparse_cols = len(active_pids) <= 6
+            r_list = self.r_occ.detach().cpu().tolist() if use_sparse_cols else None
+            r_col = None if use_sparse_cols else self.r_occ.unsqueeze(1)
+
+        inv_sat_e = 1.0 / float(self.params["g_exc_sat_rel"])
+        inv_sat_i = 1.0 / float(self.params["g_inh_sat_rel"])
+        inv_sat_k = 1.0 / float(self.params["g_girk_sat_rel"])
+
+        # Excitatory G_s/G_q projection with Michaelis-Menten effector saturation
+        if has_exc:
+            if use_sparse_cols:
+                self._raw_exc_buf.zero_()
+                assert r_list is not None
+                for pid in active_pids:
+                    if self._pep_has_exc[pid]:
+                        self._raw_exc_buf.index_add_(0, self._col_exc_loc[pid], self._col_exc_w[pid], alpha=r_list[pid])
+                raw_exc = self._raw_exc_buf
+            else:
+                raw_exc = torch.sparse.mm(self._w_exc_csr, r_col).squeeze(1)
+
+            eff_exc_rel = raw_exc / (1.0 + raw_exc * inv_sat_e)
+            self._cached_dg_exc.copy_(eff_exc_rel * self._scale_dg_exc_nS)
+            self._full_dg_exc_col.squeeze(1).index_copy_(0, self._tgt_unique_idx, self._cached_dg_exc)
+            self._has_active_exc = True
+        elif self._has_active_exc:
+            self._cached_dg_exc.zero_()
+            self._full_dg_exc_col.zero_()
+            self._has_active_exc = False
+
+        # Inhibitory G_i/G_o shunting + somatic GIRK K+ projection
+        if has_inh:
+            if use_sparse_cols:
+                self._raw_inh_buf.zero_()
+                assert r_list is not None
+                for pid in active_pids:
+                    if self._pep_has_inh[pid]:
+                        self._raw_inh_buf.index_add_(0, self._col_inh_loc[pid], self._col_inh_w[pid], alpha=r_list[pid])
+                raw_inh = self._raw_inh_buf
+            else:
+                raw_inh = torch.sparse.mm(self._w_inh_csr, r_col).squeeze(1)
+
+            eff_inh_rel = raw_inh / (1.0 + raw_inh * inv_sat_i)
+            raw_girk = raw_inh * self._girk_to_inh_ratio
+            eff_girk_rel = raw_girk / (1.0 + raw_girk * inv_sat_k)
+
+            self._cached_dg_inh.copy_(eff_inh_rel * self._scale_dg_inh_nS)
+            self._cached_g_girk.copy_(eff_girk_rel * self._scale_g_girk_nS)
+            self._full_dg_inh_col.squeeze(1).index_copy_(0, self._tgt_unique_idx, self._cached_dg_inh)
+
+            n_sp = self._n_tgt_spike
+            if saved_i_girk_tgt is not None:
+                self._cached_i_girk_tgt.copy_(saved_i_girk_tgt)
+            else:
+                # Unconditionally stable semi-implicit GIRK conductance factor g / (1 + g*dt/C_s)
+                g_girk_eff = self._cached_g_girk / (1.0 + self._cached_g_girk * self._tgt_inv_cs_dt)
+                if n_sp > 0:
+                    v_s = use_eng.v_soma_mV.index_select(0, self._tgt_spike_idx)
+                    self._cached_i_girk_tgt[:n_sp].copy_(g_girk_eff[:n_sp] * (self._e_k_mV - v_s))
+                if self._n_tgt_graded > 0:
+                    v_d = use_eng.v_dend_mV.index_select(0, self._tgt_graded_idx)
+                    self._cached_i_girk_tgt[n_sp:].copy_(g_girk_eff[n_sp:] * (self._e_k_mV - v_d))
+
+            self._has_active_girk_s = n_sp > 0
+            if self._has_active_girk_s:
+                self._full_i_girk_s_col.squeeze(1).index_copy_(
+                    0, self._tgt_spike_idx, self._cached_i_girk_tgt[:n_sp]
+                )
+            self._has_active_girk_d = self._n_tgt_graded > 0
+            if self._has_active_girk_d:
+                self._full_i_girk_d_col.squeeze(1).index_copy_(
+                    0, self._tgt_graded_idx, self._cached_i_girk_tgt[n_sp:]
+                )
+            self._has_active_inh = True
+        elif self._has_active_inh:
+            self._cached_dg_inh.zero_()
+            self._cached_g_girk.zero_()
+            self._cached_i_girk_tgt.zero_()
+            self._full_dg_inh_col.zero_()
+            self._full_i_girk_s_col.zero_()
+            self._full_i_girk_d_col.zero_()
+            self._has_active_inh = False
+            self._has_active_girk_s = False
+            self._has_active_girk_d = False
+
+    @torch.no_grad()
+    def _refresh_summary_cache(self) -> None:
+        """Compute lightweight scalar summary metrics with a single compact host transfer."""
+        eps = float(self.params["active_eps"])
+        z0 = self.c_pep.new_zeros(())
+        packed = torch.stack([
+            self.c_pep.mean(),
+            self.c_pep.max(),
+            (self.c_pep > 1e-3).to(dtype=torch.float32).sum(),
+            self.r_occ.mean(),
+            self.ca_src_hz.mean(),
+            self.ca_src_hz.max(),
+            self.pep_release_rate.mean(),
+            self._cached_dg_exc.mean() if self._has_active_exc else z0,
+            self._cached_dg_inh.mean() if self._has_active_inh else z0,
+            self._cached_g_girk.mean() if self._has_active_inh else z0,
+        ]).detach().cpu().tolist()
+        self._summary_cache = {
+            "sim_time_ms": float(self._sim_time_ms),
+            "mean_concentration": float(packed[0]),
+            "max_concentration": float(packed[1]),
+            "active_peptides": float(packed[2]),
+            "mean_receptor_occupancy": float(packed[3]),
+            "mean_ca_dcv_hz": float(packed[4]),
+            "max_ca_dcv_hz": float(packed[5]),
+            "mean_dcv_release": float(packed[6]),
+            "mean_dg_exc_nS": float(packed[7]),
+            "mean_dg_inh_nS": float(packed[8]),
+            "mean_g_girk_nS": float(packed[9]),
+            "has_active_modulation": 1.0 if (self._has_active_exc or self._has_active_inh or packed[1] > eps) else 0.0,
+        }
+
+    @torch.no_grad()
+    def reset_state(self) -> None:
+        """Reset all 32 neuropeptide pools, DCV Ca2+ integrators, and cached GPCR states."""
+        self.c_pep.zero_()
+        self.r_occ.zero_()
+        self.ca_src_hz.zero_()
+        self.pep_release_rate.zero_()
+        self._cached_dg_exc.zero_()
+        self._cached_dg_inh.zero_()
+        self._cached_g_girk.zero_()
+        self._cached_i_girk_tgt.zero_()
+        self._full_dg_exc_col.zero_()
+        self._full_dg_inh_col.zero_()
+        self._full_i_girk_s_col.zero_()
+        self._full_i_girk_d_col.zero_()
+        self._has_active_exc = False
+        self._has_active_inh = False
+        self._has_active_girk_s = False
+        self._has_active_girk_d = False
+        self._step_counter = 0
+        self._sim_time_ms = 0.0
+        self._refresh_summary_cache()
+
+    @torch.no_grad()
+    def step_1ms(
+        self,
+        engine: MaleCNSEngine | None = None,
+        *,
+        return_metrics: bool = True,
+    ) -> dict[str, float]:
+        """Advance DCV `[Ca2+]_i` tracking, 32-peptide GPCR pools, and engine modulation by 1 ms.
+
+        - Every `1 ms`: integrates presynaptic DCV `[Ca2+]_i` (`tau_ca_dcv = 120 ms`) on the
+          compact source subset (`M_src`) and injects cached GPCR modulation if active.
+        - Every `update_interval_ms` (default `5 ms`): evaluates burst-frequency Hill (`n = 2`)
+          DCV exocytosis, decays all 32 peptide pools with peptidase half-lives (`2..60 s`),
+          and updates the low-rank `(M_tgt, 32)` GPCR target conductances.
+        """
+        eng = self.engine if engine is None else engine
+
+        # 1. Presynaptic DCV Ca2+ firing-rate integration on compact [spiking | graded] sources
+        self.ca_src_hz.mul_(self._q_ca)
+        n_sp = self._n_src_spike
+        if n_sp > 0:
+            self.ca_src_hz[:n_sp].add_(
+                eng.last_spikes.index_select(0, self._src_spike_idx),
+                alpha=self._alpha_ca_spike,
+            )
+        if self._n_src_graded > 0:
+            self.ca_src_hz[n_sp:].add_(
+                eng.graded_release.index_select(0, self._src_graded_idx),
+                alpha=self._alpha_ca_graded,
+            )
+
+        self._step_counter += 1
+        self._sim_time_ms += self.dt_ms
+
+        # 2. Periodic O(32 + M_tgt) DCV cooperativity release, peptidase decay & GPCR projection
+        if (self._step_counter % self.update_interval_ms) == 0:
+            # Hill (n = 2) thresholded burst-frequency cooperativity
+            excess = (self.ca_src_hz - self._ca_thresh_hz).clamp_min_(0.0)
+            excess_sq = excess * excess
+            self._src_hill_buf.copy_(excess_sq / (self._ca_k_half_sq + excess_sq))
+
+            self.pep_release_rate.zero_()
+            edge_contrib = self._src_hill_buf.index_select(0, self._edge_src_u) * self._edge_src_w
+            self.pep_release_rate.scatter_add_(0, self._edge_src_p, edge_contrib)
+
+            c_max = float(self.params["c_max"])
+            self.c_pep.mul_(self._q_pep_upd).addcmul_(self._rel_step, self.pep_release_rate).clamp_(0.0, c_max)
+
+            self._recompute_gpcr_projection(eng)
+            if return_metrics:
+                self._refresh_summary_cache()
+
+        # 3. Contiguous SIMD application of net G_s/G_q (`g_exc_nS`) & G_i/G_o (`g_inh_nS` + GIRK)
+        if self._has_active_exc:
+            eng._ext_ge.add_(self._full_dg_exc_col)
+            eng._has_ext_input = True
+        if self._has_active_inh:
+            eng._ext_gi.add_(self._full_dg_inh_col)
+            if self._has_active_girk_s:
+                eng._ext_i_s_pA.add_(self._full_i_girk_s_col)
+            if self._has_active_girk_d:
+                eng._ext_i_d_pA.add_(self._full_i_girk_d_col)
+            eng._has_ext_input = True
+
+        if not return_metrics:
+            return {}
+        out = dict(self._summary_cache)
+        out["sim_time_ms"] = float(self._sim_time_ms)
+        return out
+
+    # -----------------------------------------------------------------------
+    # Zero-Drift Pickle-Free Serialization
+    # -----------------------------------------------------------------------
+    def state_dict(self) -> dict[str, Any]:
+        """Serialize complete 32-neuropeptide & DCV Ca2+ state as a pickle-free tensor dict."""
+        return {
+            "num_neurons": int(self.num_neurons),
+            "num_peptides": int(NUM_NEUROPEPTIDES),
+            "dt_ms": float(self.dt_ms),
+            "update_interval_ms": int(self.update_interval_ms),
+            "step_counter": int(self._step_counter),
+            "sim_time_ms": float(self._sim_time_ms),
+            "c_pep": self.c_pep.detach().cpu().clone(),
+            "r_occ": self.r_occ.detach().cpu().clone(),
+            "ca_src_hz": self.ca_src_hz.detach().cpu().clone(),
+            "pep_release_rate": self.pep_release_rate.detach().cpu().clone(),
+            "cached_i_girk_tgt": self._cached_i_girk_tgt.detach().cpu().clone(),
+        }
+
+    @torch.no_grad()
+    def load_state_dict(self, state: dict[str, Any]) -> None:
+        """Restore complete 32-neuropeptide & DCV Ca2+ state with exact `0.0` reload drift."""
+        if int(state["num_neurons"]) != self.num_neurons:
+            raise ValueError(
+                f"NeuropeptideGPCRMatrix neuron count mismatch: "
+                f"state has {state['num_neurons']}, matrix has {self.num_neurons}"
+            )
+        if int(state["num_peptides"]) != NUM_NEUROPEPTIDES:
+            raise ValueError(
+                f"NeuropeptideGPCRMatrix peptide count mismatch: "
+                f"state has {state['num_peptides']}, expected {NUM_NEUROPEPTIDES}"
+            )
+        dev = self.device
+        self.c_pep.copy_(state["c_pep"].to(device=dev, dtype=torch.float32))
+        self.r_occ.copy_(state["r_occ"].to(device=dev, dtype=torch.float32))
+        self.ca_src_hz.copy_(state["ca_src_hz"].to(device=dev, dtype=torch.float32))
+        self.pep_release_rate.copy_(state["pep_release_rate"].to(device=dev, dtype=torch.float32))
+        self._step_counter = int(state["step_counter"])
+        self._sim_time_ms = float(state["sim_time_ms"])
+        saved_girk = (
+            state["cached_i_girk_tgt"].to(device=dev, dtype=torch.float32)
+            if "cached_i_girk_tgt" in state
+            else None
+        )
+        self._recompute_gpcr_projection(saved_i_girk_tgt=saved_girk)
+        self._refresh_summary_cache()
+
+
+__all__ = [
+    "NEUROPEPTIDE_DEFAULTS",
+    "NUM_NEUROPEPTIDES",
+    "PEPTIDE_CATALOG_32",
+    "PEPTIDE_NAMES_32",
+    "PEPTIDE_NAME_TO_ID",
+    "NeuropeptideGPCRMatrix",
+    "NeuropeptideSpec",
+]
