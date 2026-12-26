@@ -1,6 +1,6 @@
 # FlyNet Architecture Deep Dive
 
-This document details the biological, anatomical, biophysical, and biomechanical architecture of **`FlyNet` v1.1** — a single-specimen whole-organism *Drosophila melanogaster* simulator grounded in the Janelia **`MaleCNS v1.0`** electron-microscopy connectome (`164,587` traced neurons) and a Froude-scaled `0.820 mg` `57-DOF` adult male 6-legged `MuJoCo` body.
+This document details the biological, anatomical, biophysical, and biomechanical architecture of **`FlyNet` v1.2** — a single-specimen whole-organism *Drosophila melanogaster* simulator grounded in the Janelia **`MaleCNS v1.0`** electron-microscopy connectome (`164,587` traced neurons, `6,920,227` CSR co-transmitting chemical + gap-junction edges) and a Froude-scaled `0.820 mg` `57-DOF` adult male 6-legged `MuJoCo` body.
 
 ---
 
@@ -65,7 +65,7 @@ Earlier whole-fly models stitched a female brain (`FAFB` / `FlyWire`) to a separ
 | Anatomical Metric | Exact `MaleCNS v1.0` Value |
 | :--- | ---: |
 | Total traced neurons | `164,587` |
-| Total synaptic matrix entries (`w_tri_nnz`) | `6,156,022` |
+| Total synaptic matrix entries (`w_tri_nnz`, incl. dual `ACh+Glu` / `ACh+GABA` co-transmission) | `6,920,227` |
 | Intact Descending Neurons (`DN`) | `1,314` (`656` L / `648` R) |
 | Intact Ascending Neurons (`AN`) + Sensory Ascending | `1,846` + `533` |
 | Intact `DN → VNC` neck-crossing edges | `104,950` |
@@ -165,6 +165,6 @@ When using `body="mujoco_treadmill"` or `body="mujoco_terrain"`, the VNC control
 
 All three presets expose the **exact same `FlyNet` Python API, sensory ports, motor schema, optogenetics rig, and telemetry fields**:
 
-1. **`full_malecns` (`164,587` neurons)**: Loads the complete `6,156,022`-synapse sparse graph including all `4,109` photoreceptors and `~89,384` graded/spiking optic-lobe neurons. Best run on CUDA GPUs.
-2. **`fast_75k` (`~75,000` neurons)**: Preserves the entire central brain, Mushroom Body, Central Complex, intact neck connective, and VNC at full EM resolution, while replacing the early lamina/medulla pixel-level layers with a fast analytical retinotopic stage that directly drives the native `9,200` EM Visual Projection Neurons (`LC4`, `LC10`, `LPLC`, `MeTu`, `LPTC`).
-3. **`lite_6k` (`7,725` neurons)**: Extracts a balanced, anatomically verified canonical subcircuit spanning vision, stereo hearing, 53-glomerulus stereo olfaction, 5-organ taste, sparse KCs/MBONs/DANs/APL/DPM, `EPG`/`FC2` compass & goal memory, key steering/escape DNs, and all 14 leg/wing/proboscis motor pools. Runs at interactive speed on any laptop CPU while faithfully demonstrating every behavioral and learning mechanism in the SDK.
+1. **`full_malecns` (`164,587` neurons)**: Loads the complete `6,920,227`-edge sparse co-transmitting graph including all `4,109` photoreceptors and `92,399` graded/spiking optic-lobe neurons (with hybrid orphan lamina rescue and built-in Win32 CUDA TorchScript/NVFuser protection). Best run on CUDA GPUs.
+2. **`fast_75k` (`71,094` neurons)**: Preserves the entire central brain, Mushroom Body, Central Complex, intact neck connective, and VNC at full EM resolution (`3,918,650` CSR edges), while replacing the early lamina/medulla pixel-level layers with a fast analytical retinotopic stage that directly drives the native `9,200` EM Visual Projection Neurons (`LC4`, `LC10`, `LPLC2`, `MeTu`, `LPTC`).
+3. **`lite_6k` (`7,835` neurons)**: Extracts a balanced, anatomically verified canonical subcircuit (`206,683` CSR edges) spanning vision, stereo hearing, 53-glomerulus stereo olfaction, 5-organ taste, sparse KCs/MBONs/DANs/APL/DPM, `EPG`/`FC2`/`hDeltaB` compass & vector homing, key steering/anti-goal/escape/grooming DNs, and all 14 leg/wing/proboscis motor pools. Runs at interactive speed on any laptop CPU while faithfully demonstrating every behavioral and learning mechanism in the SDK.
