@@ -328,15 +328,27 @@ class FlyNet:
         step_ms: int | None = None,
         vision: np.ndarray | None = None,
         ocelli: np.ndarray | Sequence[float] | None = None,
+        sky_pol_angle_rad: float | np.ndarray | None = None,
+        sky_pol_degree: float | None = None,
         audio: np.ndarray | None = None,
         odor: np.ndarray | Mapping[str, float] | None = None,
         wind_vec: Sequence[float] | None = None,
+        gravity_vec: Sequence[float] | None = None,
         temperature_c: float | None = None,
         humidity_rel: float | None = None,
         tactile: np.ndarray | Sequence[float] | None = None,
         sugar: float | None = None,
         water: float | None = None,
         bitter: float | None = None,
+        salt_mM: float | None = None,
+        amino_acid: float | None = None,
+        fatty_acid: float | None = None,
+        sour_acid: float | None = None,
+        carbonation: float | None = None,
+        caloric_density: float | None = None,
+        tarsal_taste: np.ndarray | Sequence[float] | None = None,
+        female_pheromone_7_11_hd: float | None = None,
+        male_pheromone_7_t: float | None = None,
         heat_nociception: float | None = None,
         custom_currents_pA: Mapping[int | str, float] | None = None,
     ) -> FlyStepResult:
@@ -346,15 +358,27 @@ class FlyNet:
         for k, v in (
             ("vision", vision),
             ("ocelli", ocelli),
+            ("sky_pol_angle_rad", sky_pol_angle_rad),
+            ("sky_pol_degree", sky_pol_degree),
             ("audio", audio),
             ("odor", odor),
             ("wind_vec", wind_vec),
+            ("gravity_vec", gravity_vec),
             ("temperature_c", temperature_c),
             ("humidity_rel", humidity_rel),
             ("tactile", tactile),
             ("sugar", sugar),
             ("water", water),
             ("bitter", bitter),
+            ("salt_mM", salt_mM),
+            ("amino_acid", amino_acid),
+            ("fatty_acid", fatty_acid),
+            ("sour_acid", sour_acid),
+            ("carbonation", carbonation),
+            ("caloric_density", caloric_density),
+            ("tarsal_taste", tarsal_taste),
+            ("female_pheromone_7_11_hd", female_pheromone_7_11_hd),
+            ("male_pheromone_7_t", male_pheromone_7_t),
             ("heat_nociception", heat_nociception),
             ("custom_currents_pA", custom_currents_pA),
         ):
@@ -380,8 +404,13 @@ class FlyNet:
         motor_out: MotorOutput | None = None
 
         for _ in range(n_substeps):
-            if s.vision is not None:
-                self.vision_port.step_1ms(self.engine, vision=s.vision)
+            if s.vision is not None or s.sky_pol_degree > 0.0:
+                self.vision_port.step_1ms(
+                    self.engine,
+                    vision=s.vision,
+                    sky_pol_angle_rad=s.sky_pol_angle_rad,
+                    sky_pol_degree=s.sky_pol_degree,
+                )
             if s.vision is not None or s.ocelli is not None:
                 self.ocelli_port.step_1ms(self.engine, ocelli=s.ocelli, vision=s.vision)
             if s.audio is not None or s.wind_vec is not None:

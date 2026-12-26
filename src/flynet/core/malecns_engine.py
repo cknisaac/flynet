@@ -1325,7 +1325,8 @@ class MaleCNSEngine:
 
         self._gk_extra.zero_()
         if self._has_gk_ext:
-            self._gk_extra.add_(self._gk_extra_ext)
+            self._gk_dend_mod.add_(self._gk_extra_ext, alpha=0.72)
+            self._gk_extra.add_(self._gk_extra_ext, alpha=0.28)
 
         # 2. Signed monoaminergic GPCR modulation (OA / 5-HT / DA / Tyramine)
         if self.enable_neuromodulators:

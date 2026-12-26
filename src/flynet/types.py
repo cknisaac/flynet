@@ -65,15 +65,27 @@ class SensoryInput:
 
     vision: np.ndarray | None = None
     ocelli: np.ndarray | Sequence[float] | None = None
+    sky_pol_angle_rad: float | np.ndarray | None = None
+    sky_pol_degree: float = 0.0
     audio: np.ndarray | None = None
     odor: np.ndarray | Mapping[str, float] | None = None
     wind_vec: Sequence[float] | None = None
+    gravity_vec: Sequence[float] | None = None
     temperature_c: float = 23.0
     humidity_rel: float = 0.55
     tactile: np.ndarray | Sequence[float] | None = None
     sugar: float = 0.0
     water: float = 0.0
     bitter: float = 0.0
+    salt_mM: float = 0.0
+    amino_acid: float = 0.0
+    fatty_acid: float = 0.0
+    sour_acid: float = 0.0
+    carbonation: float = 0.0
+    caloric_density: float | None = None
+    tarsal_taste: np.ndarray | Sequence[float] | None = None
+    female_pheromone_7_11_hd: float = 0.0
+    male_pheromone_7_t: float = 0.0
     heat_nociception: float = 0.0
     custom_currents_pA: Mapping[int | str, float] | None = None
 
