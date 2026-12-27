@@ -283,14 +283,7 @@ class HeadlessVNCMotorPort:
         self.enable_cs_feedback = bool(enable_cs_feedback)
         self.dt_ms = float(dt_ms)
         self._seed = int(seed)
-
-        dt = self.dt_ms
-        self._stp_fac_dec = np.exp(-dt / _TAU_FAC_MS)
-        self._stp_rec_dec = np.exp(-dt / _TAU_REC_MS)
-        self._iia_dec = math.exp(-dt / 7.0)
-        self._iib_dec = math.exp(-dt / 2.8)
-        self._des_dec = math.exp(-dt / 24.0)
-        self._ca_dec = np.exp(-dt / _TAU_CA_MS)
+        self._recompute_dt_decays()
 
         self._engine: Any | None = None
         self._mn_flat_idx = np.empty(0, dtype=np.int64)
@@ -329,6 +322,15 @@ class HeadlessVNCMotorPort:
         if engine is not None:
             self.bind_engine(engine)
         self.reset()
+
+    def _recompute_dt_decays(self) -> None:
+        dt = self.dt_ms
+        self._stp_fac_dec = np.exp(-dt / _TAU_FAC_MS)
+        self._stp_rec_dec = np.exp(-dt / _TAU_REC_MS)
+        self._iia_dec = math.exp(-dt / 7.0)
+        self._iib_dec = math.exp(-dt / 2.8)
+        self._des_dec = math.exp(-dt / 24.0)
+        self._ca_dec = np.exp(-dt / _TAU_CA_MS)
 
     def _rebuild_readout_union(self) -> None:
         parts: list[np.ndarray] = []
@@ -1813,7 +1815,10 @@ class HeadlessVNCMotorPort:
         if "enable_proprioception" in d:
             self.enable_proprioception = bool(int(np.asarray(d["enable_proprioception"]).item()))
         if "dt_ms" in d:
-            self.dt_ms = float(np.asarray(d["dt_ms"]).item())
+            new_dt = float(np.asarray(d["dt_ms"]).item())
+            if new_dt != self.dt_ms:
+                self.dt_ms = new_dt
+                self._recompute_dt_decays()
         if "seed" in d:
             self._seed = int(np.asarray(d["seed"]).item())
         for attr, key in (
@@ -1830,8 +1835,6 @@ class HeadlessVNCMotorPort:
             ("muscle_force_uN", "muscle_force_uN"),
             ("_ttm_act", "ttm_act"),
             ("jump_force_uN", "jump_force_uN"),
-            ("_in09a_rate_hz_6", "in09a_rate_hz_6"),
-            ("_in19a_rate_hz_6", "in19a_rate_hz_6"),
             ("_active_flex_ec", "active_flex_ec"),
             ("_active_ext_ec", "active_ext_ec"),
             ("_q_ft", "q_ft"),
@@ -1883,13 +1886,27 @@ class HeadlessVNCMotorPort:
             self.enable_cs_feedback = True
         if "oa_eff_rate_hz" in d:
             self._oa_eff_rate_hz = float(np.asarray(d["oa_eff_rate_hz"]).item())
-        if "in09_19_rate_hz" in d:
-            self._in09_19_rate_hz = float(np.asarray(d["in09_19_rate_hz"]).item())
+        if "in09a_rate_hz_6" in d:
+            self._in09a_rate_hz_6[:] = np.asarray(d["in09a_rate_hz_6"], dtype=np.float64).reshape(6)
+        else:
+            self._in09a_rate_hz_6.fill(0.0)
+        if "in19a_rate_hz_6" in d:
+            self._in19a_rate_hz_6[:] = np.asarray(d["in19a_rate_hz_6"], dtype=np.float64).reshape(6)
+        else:
+            self._in19a_rate_hz_6.fill(0.0)
+        for k in self._premotor_rates_hz:
+            self._premotor_rates_hz[k] = 0.0
         if "premotor_rates_hz" in d:
             pr = np.asarray(d["premotor_rates_hz"], dtype=np.float64).ravel()
             for i, k in enumerate(PREMOTOR_IN_NAMES_7):
                 if i < pr.size:
                     self._premotor_rates_hz[k] = float(pr[i])
+        if "in09_19_rate_hz" in d:
+            self._in09_19_rate_hz = float(np.asarray(d["in09_19_rate_hz"]).item())
+        else:
+            self._in09_19_rate_hz = float(self._premotor_rates_hz.get("IN09A", 0.0))
+        for k in self._eff_rates_hz:
+            self._eff_rates_hz[k] = 0.0
         if "eff_keys" in d and "eff_rates" in d:
             keys = [str(k) for k in np.asarray(d["eff_keys"]).ravel()]
             vals = np.asarray(d["eff_rates"], dtype=np.float64).ravel()

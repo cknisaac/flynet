@@ -4997,9 +4997,6 @@ class MuJoCoFlyBodyPort:
             ("ltm_activation", "ltm_activation"),
             ("_ttm_act", "ttm_act"),
             ("_jump_leg_uN", "jump_leg_uN"),
-            ("_in09a_rate_hz_6", "in09a_rate_hz_6"),
-            ("_in19a_rate_hz_6", "in19a_rate_hz_6"),
-            ("_leg_mn_rate_hz", "leg_mn_rate_hz"),
             ("_active_flex_ec", "active_flex_ec"),
             ("_active_ext_ec", "active_ext_ec"),
             ("_body_dust_5", "body_dust_5"),
@@ -5217,13 +5214,31 @@ class MuJoCoFlyBodyPort:
             self._oa_eff_rate_hz = float(np.asarray(d["oa_eff_rate_hz"]).item())
         if "in09_19_rate_hz" in d:
             self._in09_19_rate_hz = float(np.asarray(d["in09_19_rate_hz"]).item())
+        if "in09a_rate_hz_6" in d:
+            self._in09a_rate_hz_6[:] = np.asarray(d["in09a_rate_hz_6"], dtype=np.float64).reshape(6)
+        else:
+            self._in09a_rate_hz_6.fill(0.0)
+        if "in19a_rate_hz_6" in d:
+            self._in19a_rate_hz_6[:] = np.asarray(d["in19a_rate_hz_6"], dtype=np.float64).reshape(6)
+        else:
+            self._in19a_rate_hz_6.fill(0.0)
+        if "leg_mn_rate_hz" in d:
+            self._leg_mn_rate_hz[:] = np.asarray(d["leg_mn_rate_hz"], dtype=np.float64).reshape(6)
+        else:
+            self._leg_mn_rate_hz.fill(0.0)
         if "last_had_spike_stream" in d:
             self._last_had_spike_stream = bool(int(np.asarray(d["last_had_spike_stream"]).item()))
+        else:
+            self._last_had_spike_stream = False
+        for k in self._premotor_rates_hz:
+            self._premotor_rates_hz[k] = 0.0
         if "premotor_rates_hz" in d:
             pr = np.asarray(d["premotor_rates_hz"], dtype=np.float64).ravel()
             for i, k in enumerate(PREMOTOR_IN_NAMES_7):
                 if i < pr.size:
                     self._premotor_rates_hz[k] = float(pr[i])
+        if "in09_19_rate_hz" not in d:
+            self._in09_19_rate_hz = float(self._premotor_rates_hz.get("IN09A", 0.0))
         if "groom_phase_rad" in d:
             self._groom_phase_rad = float(np.asarray(d["groom_phase_rad"]).item())
         if "groom_bout_phase_rad" in d:
@@ -5232,6 +5247,8 @@ class MuJoCoFlyBodyPort:
             self._groom_bout_phase_rad = 0.0
         if "groom_neural_fraction" in d:
             self._groom_neural_fraction = float(np.asarray(d["groom_neural_fraction"]).item())
+        else:
+            self._groom_neural_fraction = 0.0
         z_restored = -1
         for z_i in range(5):
             if self._groom_act_5[z_i] > 0.22:
@@ -5324,6 +5341,8 @@ class MuJoCoFlyBodyPort:
                     self._wing_freq_hz,
                     self._haltere_amp_rad,
                 ) = [float(x) for x in sc[:22]]
+        for k in self._aux_rates_hz:
+            self._aux_rates_hz[k] = 0.0
         if "aux_keys" in d and "aux_rates" in d:
             keys = [str(k) for k in np.asarray(d["aux_keys"]).ravel()]
             vals = np.asarray(d["aux_rates"], dtype=np.float64).ravel()

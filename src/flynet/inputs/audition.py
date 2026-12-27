@@ -1250,8 +1250,12 @@ class HopfStereoAristaPort:
 
         if antennal_contact is not None:
             ac = np.asarray(antennal_contact, dtype=np.float64).reshape(-1)
-            ac_lr = np.array([ac[0], ac[0] if ac.size == 1 else ac[1]], dtype=np.float64)
-            ac_lr = np.clip(ac_lr, 0.0, 1.0)
+            if ac.size == 0:
+                ac_lr = np.zeros(2, dtype=np.float64)
+            else:
+                ac = np.nan_to_num(ac, nan=0.0, posinf=1.0, neginf=0.0)
+                ac_lr = np.array([ac[0], ac[0] if ac.size == 1 else ac[1]], dtype=np.float64)
+                ac_lr = np.clip(ac_lr, 0.0, 1.0)
         else:
             ac_lr = np.zeros(2, dtype=np.float64)
         over_def = np.maximum(0.0, np.abs(d_tonic) - c.jo_f_deflection_thresh)

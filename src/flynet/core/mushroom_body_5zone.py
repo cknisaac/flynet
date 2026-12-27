@@ -1493,6 +1493,7 @@ class MushroomBody5Zone(nn.Module):
             self.edge_lab.zero_()
             self._mp1_osc_gate_t.zero_()
             self.mp1_osc_gate = 0.0
+            self._step_counter = 0
 
         if reset_weights:
             self.edge_w.fill_(self.w_init)

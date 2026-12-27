@@ -2,8 +2,9 @@
 
 Implements:
   1. `CompoundEyeVisionPort` (v2.0):
-     - Accepts grayscale `(H, W)`, RGB `(H, W, 3)`, RGB+UV `(H, W, 4)` (`uint8` or `float32`),
-       OR direct `(2, 721)` / `(2, 721, 3)` / `(2, 721, 4)` bilateral hexagonal ommatidial arrays.
+     - Accepts grayscale `(H, W)`, RGB `(H, W, 3)` (`uint8` or `float32`), `float32` RGB+UV `(H, W, 4)`
+       (`uint8` `(H, W, 4)` RGBA ignores alpha channel 3), OR direct `(2, 721)` / `(2, 721, 3)` / `(2, 721, 4)`
+       bilateral hexagonal ommatidial arrays.
      - *In vivo* *Drosophila* `Rh1-Rh6` spectral sensitivity curves (Sharkey et al. *Sci. Rep.* 2020),
        `70:30` yellow/pale stochastic `spineless` ommatidial mosaic (`R7p: Rh3, R8p: Rh5`;
        `R7y: Rh4, R8y: Rh6`; Wernet et al. *Nature* 2006), and dorsal-third `Rh3+Rh4` co-expression
@@ -1235,20 +1236,24 @@ class CompoundEyeVisionPort:
                     f"Vision checkpoint enable_male_love_spot={saved_ls} mismatches active port ({self.cfg.enable_male_love_spot})"
                 )
         for k in self._state_tensor_names:
+            tgt = getattr(self, k)
             if k in d:
                 arr = np.asarray(d[k], dtype=np.float32)
-                tgt = getattr(self, k)
                 tgt.copy_(torch.from_numpy(arr.copy()).to(device=self.device, dtype=tgt.dtype).reshape(tgt.shape))
-        if "v_lpi" not in d and "v_lpi" in self._dark_snapshot:
-            self.v_lpi.copy_(self._dark_snapshot["v_lpi"])
+            elif k in self._dark_snapshot:
+                tgt.copy_(self._dark_snapshot[k])
+        if "_pc1_arousal_lp" not in d:
+            self._pc1_arousal_lp.zero_()
         if "r_lpi_eq" in d:
             rl_arr = np.asarray(d["r_lpi_eq"], dtype=np.float32).reshape(self.r_lpi_eq.shape)
             self.r_lpi_eq.copy_(torch.from_numpy(rl_arr.copy()).to(device=self.device, dtype=self.r_lpi_eq.dtype))
         else:
             self.r_lpi_eq.copy_(self._r_lpi_eq_dark)
-        if "v_dm9" in d and "v_dm9_p" not in d:
-            self.v_dm9_p.copy_(self.v_dm9)
-            self.v_dm9_y.copy_(self.v_dm9)
+        if "v_dm9" in d:
+            if "v_dm9_p" not in d:
+                self.v_dm9_p.copy_(self.v_dm9)
+            if "v_dm9_y" not in d:
+                self.v_dm9_y.copy_(self.v_dm9)
         if "is_yellow_col" in d:
             y_arr = np.asarray(d["is_yellow_col"], dtype=np.uint8).reshape(self.is_yellow_col.shape) != 0
             self.is_yellow_col.copy_(torch.from_numpy(y_arr.copy()).to(device=self.device, dtype=torch.bool))
@@ -1262,9 +1267,18 @@ class CompoundEyeVisionPort:
         self._refresh_chromatic_views()
         if "last_tau_bump_ms" in d:
             self._last_tau_bump_t.fill_(float(np.asarray(d["last_tau_bump_ms"]).reshape(-1)[0]))
+        else:
+            self._last_tau_bump_t.fill_(8.5)
         if "rng_state" in d:
-            rng_arr = np.asarray(d["rng_state"], dtype=np.uint8).copy()
-            self._gen.set_state(torch.from_numpy(rng_arr))
+            rng_arr = np.asarray(d["rng_state"], dtype=np.uint8).reshape(-1).copy()
+            rng_t = torch.from_numpy(rng_arr)
+            if rng_t.numel() == self._gen.get_state().numel():
+                try:
+                    self._gen.set_state(rng_t)
+                except RuntimeError:
+                    self._gen.manual_seed(int(self.seed))
+            else:
+                self._gen.manual_seed(int(self.seed))
 
     state_dict = state_dict_numpy
     load_state_dict = load_state_dict_numpy
@@ -2055,7 +2069,7 @@ class CompoundEyeVisionPort:
         if saccade_omega_ec_rad_s is None or self._lptc_ec_idx.numel() == 0:
             return self._zero_t
         om = np.asarray(saccade_omega_ec_rad_s, dtype=np.float32).reshape(-1)
-        if om.size < 3 or float(np.linalg.norm(om[:3])) <= 1e-4:
+        if om.size < 3 or not np.all(np.isfinite(om[:3])) or float(np.linalg.norm(om[:3])) <= 1e-4:
             return self._zero_t
         om_t = torch.as_tensor(om[:3], dtype=torch.float32, device=self.device)
         # Signed non-shunting gain-matched predictive cancellation (Kim, Fitzgerald & Maimon 2015; Kim et al. 2017):
@@ -3274,12 +3288,37 @@ class DorsalOcelliPort:
             arr = np.asarray(ocelli, dtype=np.float64).reshape(-1)
             if arr.size != 3:
                 raise ValueError(f"Expected (3,) [L, C, R] ocelli irradiance, got shape {np.asarray(ocelli).shape}")
-            return np.clip(arr, 0.0, 1.0)
+            return np.clip(np.nan_to_num(arr, nan=0.0, posinf=1.0, neginf=0.0), 0.0, 1.0)
 
         if vision is not None:
-            im = vision.detach().cpu().numpy() if isinstance(vision, torch.Tensor) else np.asarray(vision)
-            im = (im.astype(np.float64) / 255.0) if np.issubdtype(im.dtype, np.integer) else im.astype(np.float64)
-            im = np.clip(im, 0.0, 1.0)
+            im_raw = vision.detach().cpu().numpy() if isinstance(vision, torch.Tensor) else np.asarray(vision)
+            is_float_input = bool(np.issubdtype(im_raw.dtype, np.floating))
+            im = (im_raw.astype(np.float64) / 255.0) if np.issubdtype(im_raw.dtype, np.integer) else im_raw.astype(np.float64)
+            im = np.clip(np.nan_to_num(im, nan=0.0, posinf=1.0, neginf=0.0), 0.0, 1.0)
+
+            if im.ndim == 3:
+                # Dual-peak ocellar Rh2 (420 nm violet-blue) + UV-sensitizing (360 nm) template (Hu 1978; Pollock & Benzer 1988).
+                # Parity with CompoundEyeVisionPort: channel 3 is UV only for float RGB+UV inputs (uint8 RGBA alpha is ignored).
+                if im.shape[2] == 4:
+                    if is_float_input:
+                        im = 0.02 * im[:, :, 0] + 0.16 * im[:, :, 1] + 0.48 * im[:, :, 2] + 0.34 * im[:, :, 3]
+                    else:
+                        im = 0.02 * im[:, :, 0] + 0.18 * im[:, :, 1] + 0.80 * im[:, :, 2]
+                elif im.shape[2] == 3:
+                    im = 0.02 * im[:, :, 0] + 0.18 * im[:, :, 1] + 0.80 * im[:, :, 2]
+                elif im.shape[2] == 1:
+                    im = im[:, :, 0]
+                elif im.shape[0] == 4:
+                    if is_float_input:
+                        im = 0.02 * im[0] + 0.16 * im[1] + 0.48 * im[2] + 0.34 * im[3]
+                    else:
+                        im = 0.02 * im[0] + 0.18 * im[1] + 0.80 * im[2]
+                elif im.shape[0] == 3:
+                    im = 0.02 * im[0] + 0.18 * im[1] + 0.80 * im[2]
+                elif im.shape[0] == 1:
+                    im = im[0]
+                else:
+                    im = im.mean(axis=-1)
 
             if im.ndim == 2 and im.shape == (2, N_HEX_COLS):
                 dorsal = _HEX_Y_REL > 0.45
@@ -3289,22 +3328,6 @@ class DorsalOcelliPort:
                 i_c = 0.5 * (float(im[0, ant_med].mean()) + float(im[1, ant_med].mean()))
                 return np.array([i_l, i_c, i_r], dtype=np.float64)
 
-            if im.ndim == 3:
-                # Dual-peak ocellar Rh2 (420 nm violet-blue) + UV-sensitizing (360 nm) template (Hu 1978; Pollock & Benzer 1988)
-                if im.shape[2] == 4:
-                    im = 0.02 * im[:, :, 0] + 0.16 * im[:, :, 1] + 0.48 * im[:, :, 2] + 0.34 * im[:, :, 3]
-                elif im.shape[2] == 3:
-                    im = 0.02 * im[:, :, 0] + 0.18 * im[:, :, 1] + 0.80 * im[:, :, 2]
-                elif im.shape[2] == 1:
-                    im = im[:, :, 0]
-                elif im.shape[0] == 4:
-                    im = 0.02 * im[0] + 0.16 * im[1] + 0.48 * im[2] + 0.34 * im[3]
-                elif im.shape[0] == 3:
-                    im = 0.02 * im[0] + 0.18 * im[1] + 0.80 * im[2]
-                elif im.shape[0] == 1:
-                    im = im[0]
-                else:
-                    im = im.mean(axis=-1)
             if im.ndim == 2 and min(im.shape) >= 2:
                 w_l, w_c, w_r = self._get_dorsal_rf(im.shape[0], im.shape[1])
                 return np.array([
@@ -3313,7 +3336,17 @@ class DorsalOcelliPort:
                     float((im * w_r).sum()),
                 ], dtype=np.float64)
 
-        if R_head_world is not None or (
+        r_hw_valid: np.ndarray | None = None
+        if R_head_world is not None:
+            r_raw = (
+                R_head_world.detach().cpu().numpy().astype(np.float64)
+                if isinstance(R_head_world, torch.Tensor)
+                else np.asarray(R_head_world, dtype=np.float64)
+            )
+            if r_raw.size == 9 and np.all(np.isfinite(r_raw)):
+                r_hw_valid = r_raw.reshape(3, 3)
+
+        if r_hw_valid is not None or (
             body_pose
             and isinstance(body_pose, Mapping)
             and any(k in body_pose for k in ("thorax_quat", "quat", "head_angles_rad"))
@@ -3326,21 +3359,17 @@ class DorsalOcelliPort:
                     or ("quat" in body_pose and body_pose["quat"] is not None)
                 )
             )
-            if R_head_world is None and not has_world_quat:
+            if r_hw_valid is None and not has_world_quat:
                 ha = np.asarray(body_pose["head_angles_rad"], dtype=np.float64).reshape(-1)
-                if ha.size >= 3:
+                if ha.size >= 3 and np.all(np.isfinite(ha[:3])):
                     pitch_r, roll_r = float(ha[1]), float(ha[2])
                     i_l = float(np.clip(0.35 - 0.28 * math.sin(roll_r) + 0.10 * math.sin(pitch_r), 0.0, 1.0))
                     i_r = float(np.clip(0.35 + 0.28 * math.sin(roll_r) + 0.10 * math.sin(pitch_r), 0.0, 1.0))
                     i_c = float(np.clip(0.35 - 0.28 * math.sin(pitch_r), 0.0, 1.0))
                     return np.array([i_l, i_c, i_r], dtype=np.float64)
             else:
-                if R_head_world is not None:
-                    r_hw = (
-                        R_head_world.detach().cpu().numpy().astype(np.float64)
-                        if isinstance(R_head_world, torch.Tensor)
-                        else np.asarray(R_head_world, dtype=np.float64)
-                    ).reshape(3, 3)
+                if r_hw_valid is not None:
+                    r_hw = r_hw_valid
                 else:
                     r_hw = (
                         _quat_to_rotmat_np(body_pose["thorax_quat"])
@@ -3349,16 +3378,17 @@ class DorsalOcelliPort:
                     )
                     if "head_angles_rad" in body_pose and body_pose["head_angles_rad"] is not None:
                         ha = np.asarray(body_pose["head_angles_rad"], dtype=np.float64).reshape(-1)
-                        if ha.size >= 3:
+                        if ha.size >= 3 and np.all(np.isfinite(ha[:3])):
                             r_hw = r_hw @ _euler_ypr_to_rotmat_np(float(ha[0]), float(ha[1]), float(ha[2]))
-                # World zenith [0, 0, 1] expressed in 3D head frame -> exact world-frame ocellar pitch & roll
-                z_head = r_hw[2, :]  # R_head_world^T @ [0, 0, 1]^T
-                pitch_w = math.asin(float(np.clip(-z_head[0], -1.0, 1.0)))
-                roll_w = math.atan2(float(z_head[1]), float(z_head[2]))
-                i_l = float(np.clip(0.35 - 0.28 * math.sin(roll_w) + 0.10 * math.sin(pitch_w), 0.0, 1.0))
-                i_r = float(np.clip(0.35 + 0.28 * math.sin(roll_w) + 0.10 * math.sin(pitch_w), 0.0, 1.0))
-                i_c = float(np.clip(0.35 - 0.28 * math.sin(pitch_w), 0.0, 1.0))
-                return np.array([i_l, i_c, i_r], dtype=np.float64)
+                if np.all(np.isfinite(r_hw)):
+                    # World zenith [0, 0, 1] expressed in 3D head frame -> exact world-frame ocellar pitch & roll
+                    z_head = r_hw[2, :]  # R_head_world^T @ [0, 0, 1]^T
+                    pitch_w = math.asin(float(np.clip(-z_head[0], -1.0, 1.0)))
+                    roll_w = math.atan2(float(z_head[1]), float(z_head[2]))
+                    i_l = float(np.clip(0.35 - 0.28 * math.sin(roll_w) + 0.10 * math.sin(pitch_w), 0.0, 1.0))
+                    i_r = float(np.clip(0.35 + 0.28 * math.sin(roll_w) + 0.10 * math.sin(pitch_w), 0.0, 1.0))
+                    i_c = float(np.clip(0.35 - 0.28 * math.sin(pitch_w), 0.0, 1.0))
+                    return np.array([i_l, i_c, i_r], dtype=np.float64)
 
         return np.array([0.35, 0.35, 0.35], dtype=np.float64)
 

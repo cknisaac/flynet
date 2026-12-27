@@ -1926,8 +1926,12 @@ class MaleCNSEngine:
         self._ext_i_opto_rev.zero_()
         self._ext_g_opto_cl.zero_()
         self._has_ext_opto = False
+        self._ge_mod.zero_()
+        self._gk_extra.zero_()
         self._gk_extra_ext.zero_()
         self._has_gk_ext = False
+        self._gk_dend_mod.zero_()
+        self._axo_presyn_gate.fill_(1.0)
         self._glia_injected_ek_leak = False
 
         self._tree_active_this_step = False

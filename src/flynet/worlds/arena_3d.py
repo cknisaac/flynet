@@ -1447,6 +1447,42 @@ def evaluate_odor_plume_3d(
 class FlyArena3D:
     """Closed-loop 3D *Drosophila* neuroethology arena with RGB+UV vision, plumes & thermo/hygro."""
 
+    @staticmethod
+    def _clone_landmark(lm: VisualLandmark) -> VisualLandmark:
+        return VisualLandmark(
+            kind=lm.kind,
+            pos_mm=lm.pos_mm,
+            radius_mm=lm.radius_mm,
+            height_mm=lm.height_mm,
+            vel_mm_s=lm.vel_mm_s,
+            color_rgbuv=lm.color_rgbuv,
+            loom_l_over_v_ms=lm.loom_l_over_v_ms,
+            loom_stop_dist_mm=lm.loom_stop_dist_mm,
+            name=lm.name,
+        )
+
+    @staticmethod
+    def _clone_food_patch(fp: FoodPatch) -> FoodPatch:
+        return FoodPatch(
+            pos_mm=fp.pos_mm,
+            radius_mm=fp.radius_mm,
+            height_mm=fp.height_mm,
+            odor=dict(fp.odor),
+            source_strength=fp.source_strength,
+            sucrose=fp.sucrose,
+            water=fp.water,
+            bitter=fp.bitter,
+            salt_mM=fp.salt_mM,
+            amino_acid=fp.amino_acid,
+            fatty_acid=fp.fatty_acid,
+            sour_acid=fp.sour_acid,
+            hardness=fp.hardness,
+            humidity_boost=fp.humidity_boost,
+            color_rgbuv=fp.color_rgbuv,
+            depletion_rate=fp.depletion_rate,
+            name=fp.name,
+        )
+
     def __init__(
         self,
         config: Arena3DConfig | None = None,
@@ -1460,6 +1496,8 @@ class FlyArena3D:
         self.landmarks: list[VisualLandmark] = list(landmarks)
         self.food_patches: list[FoodPatch] = list(food_patches)
         self.thermal_zones: list[ThermalZone] = list(thermal_zones)
+        self._initial_landmarks: list[VisualLandmark] = [self._clone_landmark(lm) for lm in self.landmarks]
+        self._initial_food_patches: list[FoodPatch] = [self._clone_food_patch(fp) for fp in self.food_patches]
 
         self.raycaster = FastPanoramicRaycaster(
             shape=self.config.render_shape,
@@ -1472,11 +1510,12 @@ class FlyArena3D:
         self.sim_time_ms: float = 0.0
         self.step_count: int = 0
         self._prev_escape_jump: float = 0.0
-        self.pose: FlyPose3D = (
+        self._initial_pose: FlyPose3D = (
             initial_pose.copy()
             if initial_pose is not None
             else FlyPose3D(z_mm=self.config.stand_height_mm)
         )
+        self.pose: FlyPose3D = self._initial_pose.copy()
 
     @property
     def wind_vec_mps(self) -> tuple[float, float, float]:
@@ -1502,10 +1541,14 @@ class FlyArena3D:
 
     def add_landmark(self, landmark: VisualLandmark) -> VisualLandmark:
         self.landmarks.append(landmark)
+        if self.step_count == 0 and self.sim_time_ms == 0.0:
+            self._initial_landmarks.append(self._clone_landmark(landmark))
         return landmark
 
     def add_food_patch(self, patch: FoodPatch) -> FoodPatch:
         self.food_patches.append(patch)
+        if self.step_count == 0 and self.sim_time_ms == 0.0:
+            self._initial_food_patches.append(self._clone_food_patch(patch))
         return patch
 
     def add_thermal_zone(self, zone: ThermalZone) -> ThermalZone:
@@ -1513,16 +1556,18 @@ class FlyArena3D:
         return zone
 
     def reset(self, *, pose: FlyPose3D | None = None) -> None:
-        """Reset RNG, clock, wind field, and active fly pose."""
+        """Reset RNG, clock, wind field, initial scene objects, and active fly pose."""
         self._rng = np.random.default_rng(self.config.seed)
         self.wind_world_m_s = np.asarray(self.config.wind_vec_mps, dtype=np.float64).copy()
+        self.landmarks = [self._clone_landmark(lm) for lm in self._initial_landmarks]
+        self.food_patches = [self._clone_food_patch(fp) for fp in self._initial_food_patches]
         self.sim_time_ms = 0.0
         self.step_count = 0
         self._prev_escape_jump = 0.0
         self.pose = (
             pose.copy()
             if pose is not None
-            else FlyPose3D(z_mm=self.config.stand_height_mm)
+            else self._initial_pose.copy()
         )
 
     # -------------------------------------------------------------------
@@ -1784,14 +1829,21 @@ class FlyArena3D:
         *,
         in_world_frame: bool = False,
     ) -> tuple[float, float, float]:
-        """Compute airflow vector relative to fly velocity, in head frame (default) or world frame."""
+        """Compute airflow vector relative to fly velocity, in thorax/body frame (default) or world frame.
+
+        When ``in_world_frame=False``, transforms into the thorax/body frame
+        (``pose.body_rotmat().T @ (w_world - v_fly)``) rather than the head frame, because
+        ``FlyNet.step()`` and ``HopfStereoAristaPort`` apply the neck ``head_angles_rad``
+        rotation once across all body modes (avoiding double-rotation in ``dn_direct`` and
+        ``mujoco_treadmill``).
+        """
         v_fly_mps = pose.vel_mm_s * 1e-3
         w_rel_world = self.wind_world_m_s - v_fly_mps
         if in_world_frame:
             return (float(w_rel_world[0]), float(w_rel_world[1]), float(w_rel_world[2]))
-        r_head = pose.head_rotmat()
-        w_head = r_head.T @ w_rel_world
-        return (float(w_head[0]), float(w_head[1]), float(w_head[2]))
+        r_body = pose.body_rotmat()
+        w_body = r_body.T @ w_rel_world
+        return (float(w_body[0]), float(w_body[1]), float(w_body[2]))
 
     def sense_for_pose(
         self,

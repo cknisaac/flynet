@@ -961,9 +961,7 @@ class GliaMetabolismSleepEngine:
     @property
     def er5_slow_wave_power(self) -> float:
         """Emergent `0.7-1.1 Hz` `ER5` slow-wave burst power in `[0, 1]` (suppressed by visual `TuBu -> ExR1` light)."""
-        val = float(self._er5_aux_t[2].item())
-        self._last_delta_power = val
-        return val
+        return float(self._er5_aux_t[2].item())
 
     @property
     def er5_delta_power(self) -> float:
@@ -973,9 +971,7 @@ class GliaMetabolismSleepEngine:
     @property
     def er5_slow_wave_hz(self) -> float:
         """Emergent instantaneous zero-crossing frequency (Hz) of the `ER5` slow-wave oscillation (`~0.7-1.1 Hz`)."""
-        val = float(self._er5_aux_t[3].item())
-        self._last_er5_sw_hz = val
-        return val
+        return float(self._er5_aux_t[3].item())
 
     @property
     def exr1_wake_rate_hz(self) -> float:

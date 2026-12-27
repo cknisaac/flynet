@@ -1,12 +1,13 @@
 """Top-level unified FlyNet SDK (`FlyNet` & `list_presets`).
 
-Couples the single-animal intact adult male Drosophila CNS (`Janelia MaleCNS v1.0`)
+Couples the single-animal intact adult Drosophila CNS (`Janelia MaleCNS v1.0`
+with `sex="male"|"female"` `fru`/`dsx` sexually dimorphic circuits)
 with multi-modal sensory ports, natural sensory RL (`GRN/Nociceptor -> SEZ -> PAM/PPL1`),
 5-zone compartmental Mushroom Body plasticity + `DPM/Orb2` LTM consolidation,
 Pan-CNS plasticity (Central Complex `ER->EPG` multi-cue fusion, Antennal Lobe `LN->PN`, VNC reflex),
 16-region 4-subtype Glial `[K+]_o` / `ATP` shuttle & `dFB/R5` `Sandman` homeostatic sleep,
 3-compartment hemolymph/thermal/tracheal viscera & dual M/E circadian clock,
-32-neuropeptide GPCR matrix & unified male social state,
+32-neuropeptide GPCR matrix & unified male/female (`sex="male"|"female"` `fru`/`dsx`) social state,
 optional `25 µs` `Para` `Na+` Hodgkin-Huxley action-potential waveforms + ephaptic coupling,
 virtual optogenetics & pharmacology, and swappable `57-DOF` 3D MuJoCo / VNC / Direct-DN bodies.
 """
@@ -1253,7 +1254,9 @@ class FlyNet:
             )
             self.opto.step_1ms(self.engine)
             if hasattr(self.body_port, "set_bristle_touch") and (
-                s.bristle_touch is not None or float(np.max(self.world_port.last_bristle_drive_10)) > 0.0
+                s.bristle_touch is not None
+                or float(np.max(self.world_port.last_bristle_drive_10)) > 0.0
+                or float(np.max(getattr(self.body_port, "_bristle_drive_10", 0.0))) > 0.0
             ):
                 self.body_port.set_bristle_touch(self.world_port.last_bristle_drive_10)
             eff_temp_c = float(s.temperature_c) + float(self.opto.optical_heating_delta_c)
@@ -1768,6 +1771,10 @@ class FlyNet:
             pep._scale_g_girk_nS.copy_(g_ls_tgt)
             pep._tgt_inv_cs_dt.copy_(pep.dt_ms / torch.clamp(c_s_tgt, min=1e-6))
 
+        # 4. Refresh SpatialNeuromodulatorGrid unipolar arbor release CSRs & invalidate CUDA Graph
+        if self.spatial_neuromod is not None and hasattr(self.spatial_neuromod, "rebuild_from_engine"):
+            self.spatial_neuromod.rebuild_from_engine(eng, peptides=self.peptides)
+
     def load(self, path: str | Path) -> None:
         """Restore complete whole-organism state from `.npz` with exact `0.0` drift (supports v2 & legacy v1)."""
         target = Path(path)
@@ -1800,18 +1807,12 @@ class FlyNet:
                 saved_ind_seed is not None and saved_ind_cfg != self.engine.individuality_config
             ):
                 clean_tables, _ = load_preset_tables(self.preset, data_dir=self.config.data_dir)
-                rep = apply_developmental_variability(
+                apply_developmental_variability(
                     self,
                     saved_ind_seed,
                     saved_ind_cfg,
                     baseline_tables=clean_tables,
                 )
-                self.engine.individual_seed = saved_ind_seed
-                self.engine.individuality_config = saved_ind_cfg
-                self.engine.individuality_report = rep
-                self.config.individual_seed = saved_ind_seed
-                self.config.individuality_config = saved_ind_cfg
-                self._refresh_individualized_derived_caches()
 
             # 1. Core MaleCNSEngine (force=True temperature + exact staged eng_ext__* + homeo_step_mod)
             eng_tensors: dict[str, torch.Tensor] = {}

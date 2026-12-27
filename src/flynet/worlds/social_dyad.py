@@ -531,6 +531,12 @@ class TwoFlyDyad:
         self._fem_apn1_ema: float = 0.0
         self._fem_pc1a_ema: float = 0.0
 
+        # Sync initial mated post-copulatory Sex Peptide state into any native sex="female" organism
+        if self._female_mated:
+            for fly, sex in ((self.fly_a, self.sex_a), (self.fly_b, self.sex_b)):
+                if sex == "female" and _has_native_female_circuit(fly):
+                    self._deliver_native_female_sex_peptide(fly, equilibrate_silencing=True)
+
         # Snapshot scalars carried across steps for exact simultaneous causality & 0.0-drift checkpoints:
         # [wing_l, wing_r, flight_power_uW, body_pulse_env, body_sine_env, prev_escape_jump]
         self._snap_a: np.ndarray = np.zeros(6, dtype=np.float64)
@@ -751,6 +757,33 @@ class TwoFlyDyad:
         return True
 
     @staticmethod
+    def _deliver_native_female_sex_peptide(fly: Any, *, equilibrate_silencing: bool = False) -> None:
+        """Deliver male seminal Sex Peptide (SP) to a native `sex="female"` FlyNet organism."""
+        if not _has_native_female_circuit(fly):
+            return
+        visc = getattr(fly, "viscera", None)
+        cur_sp = float(getattr(visc, "sex_peptide_level", 0.0)) if visc is not None else 0.0
+        fly_cfg_sex = str(getattr(getattr(fly, "config", None), "sex", "female")).strip().lower()
+        if cur_sp < 0.99:
+            if hasattr(fly, "deliver_sex_peptide") and fly_cfg_sex == "female":
+                fly.deliver_sex_peptide(1.0)
+            elif visc is not None and getattr(visc, "sex", None) == "female" and hasattr(visc, "deliver_sex_peptide"):
+                visc.deliver_sex_peptide(1.0)
+        if equilibrate_silencing:
+            if visc is not None and getattr(visc, "sex", None) == "female":
+                sp_v = float(getattr(visc, "sex_peptide_level", 0.0))
+                if sp_v > 0.0:
+                    sil_eq = 1.0 - (1.0 / (1.0 + (sp_v / 0.25) ** 2))
+                    if hasattr(visc, "_spr_sag_silencing"):
+                        visc._spr_sag_silencing = max(float(visc._spr_sag_silencing), sil_eq)
+                    if hasattr(visc, "_mating_drive"):
+                        visc._mating_drive = max(0.0, min(1.0, 1.0 - float(visc._spr_sag_silencing)))
+            pep = getattr(fly, "peptides", None)
+            if pep is not None and hasattr(pep, "_female_state"):
+                pep._female_state[0] = 0.0
+                pep._female_state[2] = 0.0
+
+    @staticmethod
     def _mean_group_rate_hz(fly: Any, idx_t: torch.Tensor | None) -> float:
         if idx_t is None or idx_t.numel() == 0:
             return 0.0
@@ -803,6 +836,8 @@ class TwoFlyDyad:
 
         if use_native_female and (native_vpo is not None or native_rec is not None):
             rec_raw = max(native_vpo or 0.0, native_rec or 0.0) - 0.50 * (native_rej or 0.0)
+            if self._female_mated:
+                rec_raw = min(rec_raw, 0.10)
             self._female_receptivity = float(np.clip(rec_raw, 0.0, 1.0))
         else:
             # Biological fallback on single-sex connectome: integrate female Hopf 35 ms IPI resonance +
@@ -857,6 +892,8 @@ class TwoFlyDyad:
                 self._female_mated = True
                 if pep_m is not None and hasattr(pep_m, "infuse_peptide"):
                     pep_m.infuse_peptide("Crz", 1.5)
+                if use_native_female:
+                    self._deliver_native_female_sex_peptide(fly_f, equilibrate_silencing=False)
 
         return float(self._female_receptivity), bool(self._copulation_accepted)
 
@@ -898,6 +935,9 @@ class TwoFlyDyad:
         body_b = self._build_conspecific_body(pose_b0, self.sex_b, self.fly_b, self._snap_b, bearing_b_to_a, fly_id=1)
         body_a = self._build_conspecific_body(pose_a0, self.sex_a, self.fly_a, self._snap_a, bearing_a_to_b, fly_id=0)
 
+        # `mujoco_terrain` supplies thorax `quat` + neck `head_angles_rad`, so world wind is rotated
+        # directly inside `FlyNet.step()`. Other body modes supply only `head_angles_rad`, so
+        # `sense_for_pose(..., wind_in_world_frame=False)` transforms into thorax frame to avoid double neck rotation.
         wind_world_a = getattr(getattr(self.fly_a, "config", None), "body", "") == "mujoco_terrain"
         wind_world_b = getattr(getattr(self.fly_b, "config", None), "body", "") == "mujoco_terrain"
 

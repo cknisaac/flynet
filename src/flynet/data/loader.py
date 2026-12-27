@@ -1,4 +1,4 @@
-"""MaleCNS v1.0 dataset discovery, public GCS downloader, and 3-preset compiler (v2.0).
+"""MaleCNS v1.0 dataset discovery, public GCS downloader, and 3-preset compiler (v1.5).
 
 Discovers local `data/malecns_v1/` (or `FLYNET_DATA_DIR`), optionally downloads
 the official Janelia MaleCNS v1.0 feather tables from Google Cloud Storage, and
@@ -6,7 +6,7 @@ compiles fast binary `.npz` simulation tables + JSON organ atlases for all three
 FlyNet presets:
   - `"full_malecns"` : All 164,587 traced neurons (incl. 4,109 R1-R8 + 89,384 EM optic lobe)
   - `"fast_75k"`     : 71,094 non-optic intact CNS neurons (all VPNs + central brain + VNC)
-  - `"lite_6k"`      : ~6,900 real EM-extracted subcircuit preserving every sensory, RL, MB,
+  - `"lite_6k"`      : 9,075-neuron real EM-extracted subcircuit preserving every sensory, RL, MB,
                        Fan-Shaped Body (FC2/hDeltaB/PFN), neuroendocrine, DN & 14-pool VNC port
 """
 from __future__ import annotations
@@ -879,7 +879,7 @@ def _select_preset_indices(
     if preset != "lite_6k":
         raise ValueError(f"Unknown preset: {preset!r}. Expected one of {VALID_PRESETS}")
 
-    # --- `lite_6k` v2.0: Functionally complete EM subcircuit (~6,950 neurons) ---
+    # --- `lite_6k` v1.5: Functionally complete EM subcircuit (9,075 neurons) ---
     keep = np.zeros(n, dtype=bool)
     tot_syn = in_syn_all + out_syn_all
 
@@ -2846,7 +2846,7 @@ def build_all_presets(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="flynet-setup",
-        description="Download Janelia MaleCNS v1.0 connectome tables and compile FlyNet v2.0 presets.",
+        description="Download Janelia MaleCNS v1.0 connectome tables and compile FlyNet v1.5 presets.",
     )
     parser.add_argument("--data-dir", type=str, default=None, help="Target data directory (default: data/malecns_v1 or $FLYNET_DATA_DIR)")
     parser.add_argument("--download", action="store_true", help="Download official MaleCNS v1.0 feathers from Janelia public GCS")

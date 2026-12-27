@@ -1478,7 +1478,8 @@ class WorldAndNaturalRLPort:
         # Strictly somatotopic 6-leg tactile routing onto per-leg SNta (`tactile_ta`) — ZERO LgAG/head-BM cross-bleed!
         g_tact_mean = 0.0
         if tactile is not None:
-            t_vec = np.clip(np.asarray(tactile, dtype=np.float64).reshape(-1), 0.0, 1.0)
+            t_raw = np.asarray(tactile, dtype=np.float64).reshape(-1)
+            t_vec = np.clip(np.nan_to_num(t_raw, nan=0.0, posinf=1.0, neginf=0.0), 0.0, 1.0)
             if t_vec.size < 6:
                 padded = np.zeros(6, dtype=np.float64)
                 padded[: t_vec.size] = t_vec
@@ -1533,7 +1534,8 @@ class WorldAndNaturalRLPort:
                 if idx is not None:
                     u[idx] = max(u[idx], min(1.0, val))
             return u
-        arr = np.nan_to_num(np.asarray(bristle_touch, dtype=np.float64).reshape(-1), nan=0.0, posinf=1.0, neginf=0.0)
+        raw = np.asarray(bristle_touch, dtype=np.float64).reshape(-1)
+        arr = np.where(np.isfinite(raw), raw, 0.0)
         n = min(10, arr.size)
         if n > 0:
             u[:n] = np.clip(arr[:n], 0.0, 1.0)

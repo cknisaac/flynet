@@ -3639,6 +3639,7 @@ class VisceraEndocrineCircadianEngine:
             "sez_cpg_vec": sez_vec,
             "immune_ee_jh_vec": imm_vec,
             "female_repro_vec": fem_vec,
+            "cached_has_peptides": torch.tensor([1 if self._cached_has_peptides else 0], dtype=torch.int8),
         }
         if self._cached_neural_batch is not None:
             # Self-delimiting bridge trailer preserves 0.0 drift even through v1.3 2-key checkpoint callers,
@@ -3798,10 +3799,18 @@ class VisceraEndocrineCircadianEngine:
             else:
                 batch = raw_batch
             self._cached_neural_batch = batch
-            self._cached_has_peptides = len(batch) >= 17
+            if "cached_has_peptides" in state:
+                chp = state["cached_has_peptides"]
+                self._cached_has_peptides = bool(int(chp.reshape(-1)[0].item()) != 0)
+            else:
+                self._cached_has_peptides = len(batch) >= 17
         else:
             self._cached_neural_batch = None
-            self._cached_has_peptides = False
+            if "cached_has_peptides" in state:
+                chp = state["cached_has_peptides"]
+                self._cached_has_peptides = bool(int(chp.reshape(-1)[0].item()) != 0)
+            else:
+                self._cached_has_peptides = False
 
         has_explicit_v14 = (
             "sez_cpg_vec" in state or "immune_ee_jh_vec" in state or "female_repro_vec" in state
@@ -3828,5 +3837,31 @@ class VisceraEndocrineCircadianEngine:
                 setattr(self, k, float(val))
             for k, val in zip(_FEMALE_REPRO_KEYS, bridged_v14[n_s + n_i :]):
                 setattr(self, k, float(val))
-        self._sez_mn11_drive = 0.0
-        self._sez_mn12_drive = 0.0
+        # Recompute instantaneous anti-phase MN11/MN12 readout drives coherently from restored sez_cpg_vec
+        is_pumping = (self._cib_pump_hz > 0.05) and (
+            self._cib_phase_timer_ms > 0.0
+            or (self._cib_vol_nL > 0.01 and self._in1_persist_drive > 0.05)
+        )
+        if is_pumping:
+            anorexia_g = 1.0 - 0.65 * self._upd3_cytokine
+            coma_g = 1.0 - 0.95 * self._chill_coma_state
+            cpg_in1 = 0.65 * self._in1_persist_drive * (1.0 - self._satiety_shutoff) * anorexia_g * coma_g
+            cpg_pump = _clamp(self._cib_pump_hz / 6.0, 0.0, 1.0) * (1.0 - self._satiety_shutoff) * anorexia_g * coma_g
+            cpg_est = _clamp(max(cpg_in1, cpg_pump), 0.0, 1.0)
+            if cpg_est > 0.06:
+                if self._cib_phase_state < 0.5:
+                    frac = _clamp(self._cib_phase_rad / math.pi, 0.0, 1.0)
+                    env = min(1.0, 0.35 + 1.35 * math.sin(math.pi * frac))
+                    self._sez_mn12_drive = cpg_est * env
+                    self._sez_mn11_drive = 0.0
+                else:
+                    frac = _clamp((self._cib_phase_rad - math.pi) / math.pi, 0.0, 1.0)
+                    env = min(1.0, 0.35 + 1.35 * math.sin(math.pi * frac))
+                    self._sez_mn11_drive = cpg_est * env
+                    self._sez_mn12_drive = 0.0
+            else:
+                self._sez_mn11_drive = 0.0
+                self._sez_mn12_drive = 0.0
+        else:
+            self._sez_mn11_drive = 0.0
+            self._sez_mn12_drive = 0.0

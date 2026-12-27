@@ -1138,6 +1138,15 @@ class SpatialNeuromodulatorGrid:
         src_unique_np = peptides._src_unique_idx.detach().cpu().numpy().astype(np.int64)
         rel_step_np = peptides._rel_step.detach().cpu().numpy().astype(np.float32)
 
+        # Match release quantum to this grid's peptide update interval even when it differs from `peptides.update_interval_ms`
+        cfg_int = max(1, int(self.config.peptide_update_interval_ms))
+        pep_int = max(1, int(getattr(peptides, "update_interval_ms", cfg_int)))
+        pep_dt_ms = float(getattr(peptides, "dt_ms", self.dt_ms))
+        if cfg_int == pep_int and abs(self.dt_ms - pep_dt_ms) < 1e-12:
+            interval_scale = 1.0
+        else:
+            interval_scale = (self.dt_ms * float(cfg_int)) / max(1e-12, pep_dt_ms * float(pep_int))
+
         n_edges = int(len(src_u_np))
         dst_flat: list[int] = []
         edge_cols: list[int] = []
@@ -1148,7 +1157,7 @@ class SpatialNeuromodulatorGrid:
             g_id = int(src_unique_np[u_loc])
             vox_i = int(self.neuron_voxel_idx_np[g_id])
             # Scale slightly so voxel-local concentration reflects spatially concentrated release
-            w_eff = float(src_w_np[e_i]) * float(rel_step_np[p_id])
+            w_eff = float(src_w_np[e_i]) * float(rel_step_np[p_id]) * interval_scale
             if w_eff > 0.0:
                 dst_flat.append(vox_i * NUM_NEUROPEPTIDES + p_id)
                 edge_cols.append(e_i)
@@ -1159,6 +1168,38 @@ class SpatialNeuromodulatorGrid:
         )
         self._pep_bound_matrix = peptides
         self._pep_has_sources = int(self._pep_dst_flat.numel()) > 0
+
+    @torch.no_grad()
+    def rebuild_from_engine(
+        self,
+        engine: MaleCNSEngine | None = None,
+        *,
+        peptides: NeuropeptideGPCRMatrix | None = None,
+    ) -> None:
+        """Rebuild arbor release CSR operators from updated `engine.tables_np` and invalidate CUDA Graph."""
+        if engine is not None:
+            self.engine = engine
+        self._build_sources_arbors_and_targets()
+        dev = self.device
+        if self._mono_sp_buf.numel() != self._n_mono_cols:
+            self._mono_sp_buf = torch.zeros(self._n_mono_cols, dtype=torch.float32, device=dev)
+            self._mono_gr_buf = torch.zeros(self._n_mono_cols, dtype=torch.float32, device=dev)
+            self._mono_col_buf = torch.zeros((self._n_mono_cols, 1), dtype=torch.float32, device=dev)
+        if self._nos_sp_buf.numel() != self.num_nos_sources:
+            self._nos_sp_buf = torch.zeros(self.num_nos_sources, dtype=torch.float32, device=dev)
+            self._nos_hill_col = torch.zeros((self.num_nos_sources, 1), dtype=torch.float32, device=dev)
+            self.nos_rate_hz = torch.zeros(self.num_nos_sources, dtype=torch.float32, device=dev)
+        m_gather = int(self._gather_vox_idx.numel())
+        if self._c_target_buf.shape[0] != m_gather:
+            self._c_target_buf = torch.zeros((m_gather, NUM_SPECIES), dtype=torch.float32, device=dev)
+        torch.index_select(self.c_grid, 0, self._gather_vox_idx, out=self._c_target_buf)
+        if self.c_pep_grid is not None:
+            pep_target = peptides if peptides is not None else self._pep_bound_matrix
+            if pep_target is not None:
+                self._bind_peptide_sources(pep_target)
+        # Invalidate captured CUDA Graph because CSR tensor addresses were replaced
+        self._cg = None
+        self._cg_eng = None
 
     # -----------------------------------------------------------------------
     # 4. Core Zero-Allocation Coalesced PDE Step & Win32-Safe CUDAGraph
@@ -1571,6 +1612,8 @@ class SpatialNeuromodulatorGrid:
             if not bool(self.tissue_mask_np[v0]):
                 t_xyz = self._vnc_tissue_xyz if in_vnc else self._brain_tissue_xyz
                 t_lin = self._vnc_tissue_lin if in_vnc else self._brain_tissue_lin
+                if len(t_lin) == 0:
+                    return 0.0
                 v0 = int(t_lin[int(np.argmin(np.sum((t_xyz - pt[None, :]) ** 2, axis=1)))])
             v_arr = np.array([v0], dtype=np.int64)
             w_arr = np.array([1.0], dtype=np.float32)

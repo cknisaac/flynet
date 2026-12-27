@@ -958,8 +958,6 @@ class PanCNSPlasticity:
         self.cx_bump_phase_est[0] = 1.0
         self.cx_bump_phase_est[1] = 0.0
         self.pfna_wind_vec_allo.zero_()
-        self.pfl_rates_3.zero_()
-        self.pi_food_state.zero_()
         self._cx_bump_seeded = False
         self._wind_ref_rad = None
         self.cx_rng.manual_seed(self._cx_seed)

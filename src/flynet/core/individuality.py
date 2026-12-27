@@ -1307,13 +1307,14 @@ def sync_tables_to_engine(
     pan_plasticity: Any | None = None,
     glia: Any | None = None,
     hh_solver: Any | None = None,
+    spatial_neuromod: Any | None = None,
 ) -> None:
     """Synchronize individualized ``tables_np`` into a live ``MaleCNSEngine`` and subsystems.
 
     Updates ``w_tri_gpu``, ``km_orig_w``, ``w_ort_gpu``, all biophysical leak and
     active-channel tensors, ``_v_th_base``, OU noise drifts, and any attached
     ``MultiBranchDendriticTree``, ``PanCNSPlasticity``, ``GliaMetabolismSleepEngine``,
-    and ``SubMsHHEphapticSolver`` structural caches.
+    ``SubMsHHEphapticSolver``, and ``SpatialNeuromodulatorGrid`` structural caches.
     """
     import torch
 
@@ -1497,6 +1498,10 @@ def sync_tables_to_engine(
         if hh._eph_neuron_idx.numel() > 0:
             hh._eph_g_ld.copy_(engine.g_ld.squeeze(1).index_select(0, hh._eph_neuron_idx))
 
+    # 7. Synchronize SpatialNeuromodulatorGrid unipolar arbor release CSRs & invalidate CUDA Graph
+    if spatial_neuromod is not None and hasattr(spatial_neuromod, "rebuild_from_engine"):
+        spatial_neuromod.rebuild_from_engine(engine)
+
 
 def apply_developmental_variability(
     target: Any,
@@ -1520,8 +1525,9 @@ def apply_developmental_variability(
     is_flynet = hasattr(target, "engine") and hasattr(target.engine, "tables_np")
     engine = target.engine if is_flynet else target
     base = baseline_tables if baseline_tables is not None else engine.tables_np
+    cfg = IndividualityConfig.from_mapping(config) if individual_seed is not None else None
     tables_out, report = apply_developmental_variability_tables(
-        base, individual_seed=individual_seed, config=config
+        base, individual_seed=individual_seed, config=cfg
     )
     if individual_seed is not None or baseline_tables is not None:
         sync_tables_to_engine(
@@ -1531,7 +1537,18 @@ def apply_developmental_variability(
             pan_plasticity=getattr(target, "pan_plasticity", None) if is_flynet else None,
             glia=getattr(target, "glia", None) if is_flynet else None,
             hh_solver=getattr(target, "hh_solver", None) if is_flynet else getattr(engine, "_hh_solver", None),
+            spatial_neuromod=getattr(target, "spatial_neuromod", None) if is_flynet else None,
         )
+        engine.individual_seed = int(individual_seed) if individual_seed is not None else None
+        engine.individuality_config = cfg if individual_seed is not None else None
+        engine.individuality_report = report
+        if is_flynet:
+            if hasattr(target, "config"):
+                target.config.individual_seed = engine.individual_seed
+                target.config.individuality_config = engine.individuality_config
+            refresh_fn = getattr(target, "_refresh_individualized_derived_caches", None)
+            if callable(refresh_fn):
+                refresh_fn()
     return report
 
 

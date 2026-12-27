@@ -10,7 +10,7 @@ This cookbook shows you how to bridge **any external task, game, simulator, or h
 
 Think like a neuroethologist designing an arena for a real fruit fly:
 
-1. **Map world state → `SensoryInput`**: Put visual scenes onto the fly's retina (`vision`), directional sounds into its stereo aristae (`audio`), chemical/semantic cues into its 51 olfactory glomeruli (`odor`), and task goals/hazards into natural **`sugar` / `water`** (reward) and **`bitter` / `heat_nociception`** (punishment).
+1. **Map world state → `SensoryInput`**: Put visual scenes onto the fly's retina (`vision`), directional sounds into its stereo aristae (`audio`), chemical/semantic cues into its 53 `DoOR 2.0` olfactory glomeruli (`odor`, with backward-compatible `(51,)` vector support), and task goals/hazards into natural **`sugar` / `water`** (reward) and **`bitter` / `heat_nociception`** (punishment).
 2. **Step the organism**: Call `res = fly.step(...)`.
 3. **Map `MotorOutput` → world actions**: Read continuous locomotion (`res.forward`, `res.turn`, `res.lateral`), reflexes (`res.escape`, `res.motor.freeze_halt`, `res.motor.proboscis_extension`), per-leg forces (`res.leg_flexion`, `res.leg_contacts`), or bind any specific brain neuron population via `fly.register_output_channel(...)`.
 4. **Consolidate memory between episodes**: Call `fly.rest(seconds=2.0)` to let `DPM` (`5-HT`) and `Orb2` consolidate short-term Mushroom Body traces into long-term memory, and `fly.freeze_plasticity(True)` during evaluation.
@@ -132,7 +132,7 @@ Physical robots and simulated micro-rovers map directly onto `FlyNet`'s sensory 
 | Monocular / panoramic camera | `vision` (`(H, W, 3)`) | `R1–R8` → optic lobe → `LC4/LC10/LPLC/LPTC` |
 | Ambient light / sky photodiode array | `ocelli` (`(3,)`) | Dorsal ocelli (`OCG/OCC/DNp28`) roll/pitch stabilization |
 | Dual MEMS microphones | `audio` (`(K, 2)` @ 16 kHz) | Stereo Hopf arista → `JO-A/B` → `aPN1` |
-| MOX / chemical gas sensors | `odor` (`dict` or `(51,)`) | 51-glomerulus `ORN` → Antennal Lobe → Mushroom Body |
+| MOX / chemical gas sensors | `odor` (`dict`, `(53,)`, or legacy `(51,)`) | 53-glomerulus `DoOR 2.0` `ORN` → Antennal Lobe → Mushroom Body |
 | Anemometer / optical-flow drift | `wind_vec` (`(wx, wy)` m/s) | Antennal `JO-C/E` → Central Complex wind heading |
 | Thermistor / hygrometer | `temperature_c`, `humidity_rel` | `VP1–VP5` thermo/hygrosensors + `TrpA1` heat avoidance |
 | Foot pressure / bumper switches | `tactile` (`(6,)`) | Tarsal mechanosensors & `FeCO` reflexes |
@@ -157,8 +157,8 @@ def obs_to_sensory(obs) -> SensoryInput:
         return SensoryInput(vision=obs)
     # Example: encode a low-dimensional state vector into odor + wind + vision
     vec = np.asarray(obs, dtype=np.float32).ravel()
-    odor_vec = np.zeros(51, dtype=np.float32)
-    odor_vec[: min(51, vec.size)] = np.clip(0.5 + 0.5 * np.tanh(vec[:51]), 0.0, 1.0)
+    odor_vec = np.zeros(53, dtype=np.float32)  # 53 DoOR 2.0 glomeruli (legacy (51,) also supported)
+    odor_vec[: min(53, vec.size)] = np.clip(0.5 + 0.5 * np.tanh(vec[:53]), 0.0, 1.0)
     return SensoryInput(odor=odor_vec)
 
 def motor_to_action(res):
@@ -345,4 +345,4 @@ print(f"pi_food_memory={res.telemetry.pi_food_memory:.3f}  homing={res.telemetry
   - `pam_reward_da` and `ppl1_aversive_da` confirm your natural reinforcement signals are actually reaching the Mushroom Body.
   - `orb2_ltm_mean` rising after `fly.rest(...)` confirms long-term memory consolidation took place.
   - `cx_bump_strength`, `cx_heading_rad`, `pi_food_memory`, and `pi_homing_active` confirm the `EPG` heading compass and automatic sucrose-drop `FC2 → PFL2/PFL3` path-integration homing are active.
-  - `er5_slow_wave_hz`, `cibarial_pump_hz`, `nemuri_level`, `jh_hormone`, `hsp70_level`, `chill_coma_paralysis`, `female_receptivity_state`, and `oviposition_drive` expose live `v1.5.0` whole-organism states (and `res.motor.body_pose` exposes `cs_tr_strain_6`, `cs_ti_unload_6`, `groom_active_zone`, `groom_bout_mode`, and `bristle_scratch_leg_6` on MuJoCo/VNC bodies).
+  - `er5_slow_wave_hz`, `cibarial_pump_hz`, `nemuri_level`, `jh_hormone`, `hsp70_level`, `chill_coma_paralysis`, `female_receptivity_state`, and `oviposition_drive` expose live `v1.5.0` whole-organism states (and `res.motor.body_pose` exposes `cs_tr_strain_6` & `cs_ti_unload_6` on both `MuJoCo` & `VNC` bodies, plus `groom_active_zone`, `groom_bout_mode`, and `bristle_scratch_leg_6` on `MuJoCo` bodies via `MuJoCoFlyBodyPort`).
