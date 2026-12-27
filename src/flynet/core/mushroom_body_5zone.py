@@ -85,6 +85,8 @@ def _fused_mb_5zone_edge_cascade(
     edge_side: torch.Tensor,
     edge_has_dan_bool: torch.Tensor,
     edge_is_ab: torch.Tensor,
+    edge_is_apbp_ap: torch.Tensor,
+    edge_is_apbp_m: torch.Tensor,
     edge_is_ltm: torch.Tensor,
     edge_k_nuc: torch.Tensor,
     edge_inv_tau_cons: torch.Tensor,
@@ -166,6 +168,7 @@ def _fused_mb_5zone_edge_cascade(
     plast_gate = ws["plast_gate"]
     g_dpm = ws["g_dpm"]
     replay_e = ws["replay_e"]
+    apbp_gate = ws["apbp_gate"]
     g_cons = ws["g_cons"]
     w_n = ws["w_n"]
     t1 = ws["t1"]
@@ -192,6 +195,9 @@ def _fused_mb_5zone_edge_cascade(
     s_q_ip3_dn = cg_s[14]
     s_q_rac1 = cg_s[15]
     s_q_lab = cg_s[16]
+    s_g_metab = cg_s[17]
+    s_g_ap = cg_s[18]
+    s_g_m = cg_s[19]
 
     inv_w_max = 1.0 / w_max
     inv_w_init = 1.0 / w_init
@@ -432,9 +438,15 @@ def _fused_mb_5zone_edge_cascade(
 
     torch.mul(r_cam, edge_is_ab, out=replay_e)
     replay_e.mul_(s_replay).add_(1.0)
+    # Chouhan et al. (Nature 2021) fed-sleep KCa'b'-ap vs starved-awake dNPF KCa'b'-m consolidation switch
+    torch.mul(edge_is_apbp_ap, s_g_ap, out=apbp_gate)
+    apbp_gate.sub_(edge_is_apbp_ap)
+    torch.mul(edge_is_apbp_m, s_g_m, out=t1)
+    t1.sub_(edge_is_apbp_m)
+    apbp_gate.add_(t1).add_(1.0)
     torch.index_select(recall_gate_mbon, 0, edge_mbon, out=t4)  # recall_gate_e
     torch.mul(t4, g_dpm, out=g_cons)
-    g_cons.mul_(replay_e)
+    g_cons.mul_(replay_e).mul_(apbp_gate)
 
     torch.sub(w_n, w_init, out=t1)
     t1.abs_()
@@ -461,7 +473,7 @@ def _fused_mb_5zone_edge_cascade(
     t3.mul_(t5).mul_(g_dpm).mul_(s_atp).mul_(2.2).clamp_(0.0, 1.0)  # g_recon
     t3.neg_().add_(1.0).clamp_(0.0, 1.0).mul_(edge_lab).mul_(edge_orb2).mul_(k_ubiq)
     t5.copy_(edge_orb2).neg_().add_(1.0)
-    t2.mul_(edge_k_nuc).mul_(g_cons).mul_(t1).mul_(t5)
+    t2.mul_(edge_k_nuc).mul_(g_cons).mul_(t1).mul_(t5).mul_(s_g_metab)
     torch.mul(edge_orb2, edge_orb2, out=t1)
     t1.mul_(t5).mul_(k_orb2_self)
     t2.add_(t1).sub_(t3)
@@ -474,7 +486,7 @@ def _fused_mb_5zone_edge_cascade(
     # Slow consolidation anchor w_slow
     torch.mul(g_dpm, orb2_cons_eps, out=t1)
     t1.add_(edge_arm, alpha=0.35).add_(edge_orb2, alpha=1.0 - orb2_cons_eps)
-    t1.mul_(t4).mul_(replay_e).mul_(edge_inv_tau_cons).mul_(s_dt).neg_().exp_()
+    t1.mul_(t4).mul_(replay_e).mul_(apbp_gate).mul_(edge_inv_tau_cons).mul_(s_dt).neg_().exp_()
     t1.neg_().add_(1.0)
     torch.sub(edge_w, edge_w_slow, out=t2)
     t2.mul_(t1)
@@ -583,7 +595,12 @@ MB5ZONE_DEFAULTS: Final[dict[str, float]] = {
     "rpe_extinction_gain_ns": 2.85,
     "soc_fbn_gain_ns": 1.65,
     "tau_v_fast_ms": 120.0,
+    "tau_v_block_ms": 240.0,
+    "tau_v_block_off_ms": 360.0,
     "tau_v_slow_ms": 1600.0,
+    "rpe_block_g_inh_ns": 9.50,
+    "rpe_block_g_k_ns": 3.20,
+    "rpe_block_presyn_k": 5.50,
     "tau_lhon_rate_ms": 35.0,
     "lh_valence_w_lh": 0.45,
     "lh_valence_w_mb": 0.85,
@@ -613,6 +630,11 @@ MB5ZONE_DEFAULTS: Final[dict[str, float]] = {
     "k_dop2r_gi": 2.2,
     "mvp2_shunt_gamma": 0.65,
     "mvp2_dop2r_gk_max_ns": 2.40,
+    "mvp2_dop2r_fast_mix": 0.75,
+    "mvp2_hunger_exc_ns": 0.85,
+    "mvp2_satiety_mp1_exc_ns": 1.65,
+    "mvp2_dnpf_mp1_inh_ns": 2.40,
+    "mvp2_conflict_g_inh_ns": 5.50,
     "relief_pam_gain_ns": 0.55,
     # Weight evolution, Handler (2019) IP3R ER-Ca2+ relief LTP, Yamada (2024) cGMP LTP & Felsenberg (2018) reconsolidation
     "k_ltd": 26.0,
@@ -657,6 +679,9 @@ MB5ZONE_DEFAULTS: Final[dict[str, float]] = {
     "k_orb2_self": 0.50,
     "k_orb2_deg": 0.06,
     "orb2_cons_eps": 0.15,
+    # Starvation metabolic LTM triage threshold & slope (Placais & Preat Science 2013)
+    "starve_ltm_e_half": 0.28,
+    "starve_ltm_e_slope": 0.045,
 }
 
 
@@ -686,6 +711,7 @@ class MushroomBody5Zone(nn.Module):
         "dan_nos",
         "dan_dop2r_trace",
         "gk_dan_dop2r",
+        "dan_rpe_brake",
         "mbon_rate_hz",
         "mbon_base_hz",
         "c_da_mbon",
@@ -701,11 +727,16 @@ class MushroomBody5Zone(nn.Module):
         "ppl1_fast_hz",
         "ppl1_slow_hz",
         "pam_fast_hz",
+        "pam_nonsoc_fast_hz",
         "v_app_fast",
+        "v_app_block",
         "v_app_slow",
         "v_avd_fast",
+        "v_avd_block",
         "v_avd_slow",
         "soc_hub_rate_hz",
+        "fbn_block_rate_hz",
+        "fbn_omiss_rate_hz",
         "lhon_app_rate_hz",
         "lhon_avd_rate_hz",
         "mbon_app_rate_hz",
@@ -730,15 +761,24 @@ class MushroomBody5Zone(nn.Module):
     _V13_ZERO_COMPAT_BUFFERS: Final[tuple[str, ...]] = (
         "edge_etrace",
         "pam_fast_hz",
+        "pam_nonsoc_fast_hz",
         "v_app_fast",
+        "v_app_block",
         "v_app_slow",
         "v_avd_fast",
+        "v_avd_block",
         "v_avd_slow",
         "soc_hub_rate_hz",
+        "fbn_block_rate_hz",
+        "fbn_omiss_rate_hz",
         "lhon_app_rate_hz",
         "lhon_avd_rate_hz",
         "mbon_app_rate_hz",
         "mbon_avd_rate_hz",
+    )
+
+    _V15_ONES_COMPAT_BUFFERS: Final[tuple[str, ...]] = (
+        "dan_rpe_brake",
     )
 
     def __init__(
@@ -833,8 +873,14 @@ class MushroomBody5Zone(nn.Module):
         mbon11_r_loc = np.array([i for i in mbon11_loc if mbon_side_lr[i] == 1], dtype=np.int64)
         mbon12_l_loc = np.array([i for i in mbon12_loc if mbon_side_lr[i] == 0], dtype=np.int64)
         mbon12_r_loc = np.array([i for i in mbon12_loc if mbon_side_lr[i] == 1], dtype=np.int64)
-        mvp2_tgt_types = {"MBON01", "MBON02", "MBON03", "MBON04", "MBON06", "MBON07", "MBON14", "MBON18", "MBON19"}
-        mvp2_tgt_w = np.array([1.0 if mt in mvp2_tgt_types else 0.0 for mt in mbon_types], dtype=np.float32)
+        # Selective avoidance-only MVP2 (MBON11) feedforward GABAergic targets (Perisse 2016; Sayin 2019; Siju 2020)
+        mvp2_avd_core = {"MBON01", "MBON02", "MBON03", "MBON04", "MBON05", "MBON24", "MBON29", "MBON30"}
+        mvp2_tgt_w = np.array(
+            [1.0 if mt in mvp2_avd_core else (0.55 if mt == "MBON07" else 0.0) for mt in mbon_types],
+            dtype=np.float32,
+        )
+        mvp2_leg_types = {"MBON01", "MBON02", "MBON03", "MBON04", "MBON06", "MBON07", "MBON14", "MBON18", "MBON19"}
+        mvp2_leg_w = np.array([1.0 if mt in mvp2_leg_types else 0.0 for mt in mbon_types], dtype=np.float32)
         self.register_buffer("mbon11_loc", torch.from_numpy(mbon11_loc).to(device=dev, dtype=torch.long))
         self.register_buffer("mbon11_l_loc", torch.from_numpy(mbon11_l_loc).to(device=dev, dtype=torch.long))
         self.register_buffer("mbon11_r_loc", torch.from_numpy(mbon11_r_loc).to(device=dev, dtype=torch.long))
@@ -843,6 +889,7 @@ class MushroomBody5Zone(nn.Module):
         self.register_buffer("mbon12_l_loc", torch.from_numpy(mbon12_l_loc).to(device=dev, dtype=torch.long))
         self.register_buffer("mbon12_r_loc", torch.from_numpy(mbon12_r_loc).to(device=dev, dtype=torch.long))
         self.register_buffer("mvp2_target_mask", torch.from_numpy(mvp2_tgt_w).to(device=dev, dtype=dtype))
+        self.register_buffer("_mvp2_legacy_mask", torch.from_numpy(mvp2_leg_w).to(device=dev, dtype=dtype))
         self._has_mbon11_l: bool = int(len(mbon11_l_loc)) > 0
         self._has_mbon11_r: bool = int(len(mbon11_r_loc)) > 0
         self._has_mbon12_l: bool = int(len(mbon12_l_loc)) > 0
@@ -860,7 +907,9 @@ class MushroomBody5Zone(nn.Module):
                     return torch.from_numpy(np.unique(np.concatenate(non_empty))).to(device=dev, dtype=torch.long)
             return torch.zeros(0, dtype=torch.long, device=dev)
 
-        self.soc_hub_global_i = _resolve_group("", ("SMP108", "CRE011", "SMP353", "SMP354", "AVLP749m"))
+        self.soc_hub_global_i = _resolve_group("", ("SMP108", "CRE011", "SMP177", "AVLP749m"))
+        self.fbn_block_global_i = _resolve_group("", ("CRE042", "LHCENT3", "CRE055"))
+        self.fbn_omiss_ppl1_global_i = _resolve_group("", ("SMP353", "SMP354", "CRE027"))
         self.lhon_app_global_i = _resolve_group("idx_LHON_approach", ("LHON_approach", "LHPD2a1", "LHPD2b1"))
         self.lhon_avd_global_i = _resolve_group("idx_LHON_avoid", ("LHON_avoid", "LHAV4d1", "LHPV4b3", "LHAV7a7"))
         self.lh_mb_conv_global_i = _resolve_group("idx_LH_MB_conv", ("LH_MB_conv", "CRE011", "AVLP749m"))
@@ -870,6 +919,8 @@ class MushroomBody5Zone(nn.Module):
         kc_sides = np.array([1 if engine.sides[int(g)] == "R" else 0 for g in t["idx_KC"]], dtype=np.int64)
         kc_is_ab_np = np.array([ct.startswith("KCab") for ct in kc_types], dtype=bool)
         kc_is_apbp_np = np.array([ct.startswith(("KCa'b'", "KCapbp", "KCa`b`")) for ct in kc_types], dtype=bool)
+        kc_is_apbp_ap_np = np.array([ct.startswith(("KCa'b'-ap", "KCapbp-ap", "KCa`b`-ap")) for ct in kc_types], dtype=bool)
+        kc_is_apbp_m_np = np.array([ct.startswith(("KCa'b'-m", "KCapbp-m", "KCa`b`-m")) for ct in kc_types], dtype=bool)
         kc_is_visual_np = np.array([ct.startswith(("KCg-d", "KCab-p", "KCg-s")) for ct in kc_types], dtype=bool)
         kc_ddat_reg = np.array([0 if ct.startswith("KCg") else 2 for ct in kc_types], dtype=np.int64)
 
@@ -887,6 +938,8 @@ class MushroomBody5Zone(nn.Module):
         edge_side_np = mbon_side_lr[km_mbon_np]
         edge_is_ab_np = kc_is_ab_np[km_kc_np]
         edge_is_apbp_np = kc_is_apbp_np[km_kc_np]
+        edge_is_apbp_ap_np = kc_is_apbp_ap_np[km_kc_np]
+        edge_is_apbp_m_np = kc_is_apbp_m_np[km_kc_np]
         edge_is_ltm_np = mbon_is_ltm[km_mbon_np] * edge_is_ab_np.astype(np.float32)
         edge_tau_cons_np = mbon_tau_cons[km_mbon_np]
         # Strictly zero Orb2 prion nucleation outside KCab LTM compartments!
@@ -905,6 +958,8 @@ class MushroomBody5Zone(nn.Module):
         self.register_buffer("edge_beta", torch.from_numpy(edge_beta_np).to(device=dev, dtype=dtype))
         self.register_buffer("edge_is_ab", torch.from_numpy(edge_is_ab_np.astype(np.float32)).to(device=dev, dtype=dtype))
         self.register_buffer("edge_is_apbp", torch.from_numpy(edge_is_apbp_np.astype(np.float32)).to(device=dev, dtype=dtype))
+        self.register_buffer("edge_is_apbp_ap", torch.from_numpy(edge_is_apbp_ap_np.astype(np.float32)).to(device=dev, dtype=dtype))
+        self.register_buffer("edge_is_apbp_m", torch.from_numpy(edge_is_apbp_m_np.astype(np.float32)).to(device=dev, dtype=dtype))
         self.register_buffer("edge_is_ltm", torch.from_numpy(edge_is_ltm_np).to(device=dev, dtype=dtype))
 
         # Per-DAN family (PAM/PPL1/MP1) & Aso 2019 NOS+ mask
@@ -938,7 +993,7 @@ class MushroomBody5Zone(nn.Module):
                 [1.0 if (dt_.startswith("PPL1") and dt_ != "PPL106") else 0.0 for dt_ in dan_types],
                 dtype=np.float32,
             )
-        # Parallel Extinction Without Erasure (Felsenberg 2017/2018): Zone-4 PAM01/02/04/05/06 (g5/b'2/b2, zero a1) & Zone-0/1 PPL101/105
+        # Parallel Extinction Without Erasure (Felsenberg 2017/2018): Zone-4 PAM01/02/04/05/06 (g5/b'2/b2, zero a1) & Zone-0/1 PPL101/102/105
         dan_pam_ext = np.array(
             [1.0 if dt_ in ("PAM01", "PAM02", "PAM04", "PAM05", "PAM06") else 0.0 for dt_ in dan_types],
             dtype=np.float32,
@@ -946,11 +1001,14 @@ class MushroomBody5Zone(nn.Module):
         if float(dan_pam_ext.sum()) == 0.0:
             dan_pam_ext = dan_pam_soc.copy()
         dan_ppl1_ext = np.array(
-            [1.0 if dt_ in ("PPL101", "PPL105") else 0.0 for dt_ in dan_types],
+            [1.0 if dt_ in ("PPL101", "PPL102", "PPL105") else 0.0 for dt_ in dan_types],
             dtype=np.float32,
         )
         if float(dan_ppl1_ext.sum()) == 0.0:
             dan_ppl1_ext = dan_ppl1_soc.copy()
+        dan_pam_nonsoc = np.clip(dan_pam - dan_pam_soc, 0.0, 1.0).astype(np.float32)
+        if float(dan_pam_nonsoc.sum()) == 0.0:
+            dan_pam_nonsoc = dan_pam.copy()
         dan_nos = np.array(
             [1.0 if dt_ in NOS_STRONG_DANS else (0.2 if dt_ in NOS_MODERATE_DANS else 0.0) for dt_ in dan_types],
             dtype=np.float32,
@@ -961,6 +1019,7 @@ class MushroomBody5Zone(nn.Module):
         self.register_buffer("dan_pam_relief_mask", torch.from_numpy(dan_pam_relief).to(device=dev, dtype=dtype))
         self.register_buffer("dan_ppl1_recon_mask", torch.from_numpy(dan_ppl1_recon).to(device=dev, dtype=dtype))
         self.register_buffer("dan_pam_soc_mask", torch.from_numpy(dan_pam_soc).to(device=dev, dtype=dtype))
+        self.register_buffer("dan_pam_nonsoc_mask", torch.from_numpy(dan_pam_nonsoc).to(device=dev, dtype=dtype))
         self.register_buffer("dan_ppl1_soc_mask", torch.from_numpy(dan_ppl1_soc).to(device=dev, dtype=dtype))
         self.register_buffer("dan_pam_ext_mask", torch.from_numpy(dan_pam_ext).to(device=dev, dtype=dtype))
         self.register_buffer("dan_ppl1_ext_mask", torch.from_numpy(dan_ppl1_ext).to(device=dev, dtype=dtype))
@@ -1073,6 +1132,8 @@ class MushroomBody5Zone(nn.Module):
         self.q_efwd = q_ms(params["tau_efwd_ms"])
         self.q_etrace = q_ms(params["tau_etrace_ms"])
         self.q_v_fast = q_ms(params["tau_v_fast_ms"])
+        self.q_v_block = q_ms(params["tau_v_block_ms"])
+        self.q_v_block_off = q_ms(params["tau_v_block_off_ms"])
         self.q_v_slow = q_ms(params["tau_v_slow_ms"])
         self.q_lhon_rate = q_ms(params["tau_lhon_rate_ms"])
         self.q_gq_up = q_ms(params["tau_gq_up_ms"])
@@ -1134,6 +1195,7 @@ class MushroomBody5Zone(nn.Module):
         self.register_buffer("dan_nos", torch.zeros(self.n_dan, dtype=dtype, device=dev))
         self.register_buffer("dan_dop2r_trace", torch.zeros(self.n_dan, dtype=dtype, device=dev))
         self.register_buffer("gk_dan_dop2r", torch.zeros(self.n_dan, dtype=dtype, device=dev))
+        self.register_buffer("dan_rpe_brake", torch.ones(self.n_dan, dtype=dtype, device=dev))
         self.register_buffer("mbon_rate_hz", torch.zeros(self.n_mbon, dtype=dtype, device=dev))
         self.register_buffer("mbon_base_hz", torch.full((self.n_mbon,), 6.0, dtype=dtype, device=dev))
 
@@ -1151,11 +1213,16 @@ class MushroomBody5Zone(nn.Module):
         self.register_buffer("ppl1_fast_hz", torch.zeros(1, dtype=dtype, device=dev))
         self.register_buffer("ppl1_slow_hz", torch.zeros(1, dtype=dtype, device=dev))
         self.register_buffer("pam_fast_hz", torch.zeros(1, dtype=dtype, device=dev))
+        self.register_buffer("pam_nonsoc_fast_hz", torch.zeros(1, dtype=dtype, device=dev))
         self.register_buffer("v_app_fast", torch.zeros(1, dtype=dtype, device=dev))
+        self.register_buffer("v_app_block", torch.zeros(1, dtype=dtype, device=dev))
         self.register_buffer("v_app_slow", torch.zeros(1, dtype=dtype, device=dev))
         self.register_buffer("v_avd_fast", torch.zeros(1, dtype=dtype, device=dev))
+        self.register_buffer("v_avd_block", torch.zeros(1, dtype=dtype, device=dev))
         self.register_buffer("v_avd_slow", torch.zeros(1, dtype=dtype, device=dev))
         self.register_buffer("soc_hub_rate_hz", torch.zeros(1, dtype=dtype, device=dev))
+        self.register_buffer("fbn_block_rate_hz", torch.zeros(1, dtype=dtype, device=dev))
+        self.register_buffer("fbn_omiss_rate_hz", torch.zeros(1, dtype=dtype, device=dev))
         self.register_buffer("lhon_app_rate_hz", torch.zeros(1, dtype=dtype, device=dev))
         self.register_buffer("lhon_avd_rate_hz", torch.zeros(1, dtype=dtype, device=dev))
         self.register_buffer("mbon_app_rate_hz", torch.zeros(1, dtype=dtype, device=dev))
@@ -1212,6 +1279,7 @@ class MushroomBody5Zone(nn.Module):
             "plast_gate": torch.empty(self.n_edges, dtype=dtype, device=dev),
             "g_dpm": torch.empty(self.n_edges, dtype=dtype, device=dev),
             "replay_e": torch.empty(self.n_edges, dtype=dtype, device=dev),
+            "apbp_gate": torch.empty(self.n_edges, dtype=dtype, device=dev),
             "g_cons": torch.empty(self.n_edges, dtype=dtype, device=dev),
             "w_n": torch.empty(self.n_edges, dtype=dtype, device=dev),
             "t1": torch.empty(self.n_edges, dtype=dtype, device=dev),
@@ -1221,8 +1289,8 @@ class MushroomBody5Zone(nn.Module):
             "t5": torch.empty(self.n_edges, dtype=dtype, device=dev),
             "b1": torch.empty(self.n_edges, dtype=torch.bool, device=dev),
         }
-        self._cg_scalars_cpu: torch.Tensor = torch.zeros(17, dtype=dtype, device="cpu")
-        self._cg_scalars: torch.Tensor = torch.zeros(17, dtype=dtype, device=dev)
+        self._cg_scalars_cpu: torch.Tensor = torch.zeros(20, dtype=dtype, device="cpu")
+        self._cg_scalars: torch.Tensor = torch.zeros(20, dtype=dtype, device=dev)
         self._enable_cuda_graph: bool = (dev.type == "cuda") and (self.n_edges > 0)
         self._cuda_graph: torch.cuda.CUDAGraph | None = None
         self._cuda_graph_failed: bool = False
@@ -1381,6 +1449,7 @@ class MushroomBody5Zone(nn.Module):
             self.dan_nos.zero_()
             self.dan_dop2r_trace.zero_()
             self.gk_dan_dop2r.zero_()
+            self.dan_rpe_brake.fill_(1.0)
             self.mbon_rate_hz.zero_()
             self.mbon_base_hz.fill_(6.0)
 
@@ -1398,11 +1467,16 @@ class MushroomBody5Zone(nn.Module):
             self.ppl1_fast_hz.zero_()
             self.ppl1_slow_hz.zero_()
             self.pam_fast_hz.zero_()
+            self.pam_nonsoc_fast_hz.zero_()
             self.v_app_fast.zero_()
+            self.v_app_block.zero_()
             self.v_app_slow.zero_()
             self.v_avd_fast.zero_()
+            self.v_avd_block.zero_()
             self.v_avd_slow.zero_()
             self.soc_hub_rate_hz.zero_()
+            self.fbn_block_rate_hz.zero_()
+            self.fbn_omiss_rate_hz.zero_()
             self.lhon_app_rate_hz.zero_()
             self.lhon_avd_rate_hz.zero_()
             self.mbon_app_rate_hz.zero_()
@@ -1454,6 +1528,9 @@ class MushroomBody5Zone(nn.Module):
         clock_amp: float = 0.0,
         pdf_occ: float = 0.60,
         ecdysone_20e: float = 0.12,
+        hunger_drive: float | None = None,
+        dnpf_level: float | None = None,
+        energy_reserve: float | None = None,
     ) -> torch.Tensor:
         """Advance 5-zone compartmental MB plasticity, RPE feedback & spacing cascade by 1.0 ms."""
         eng = self._engine if engine is None else engine
@@ -1577,7 +1654,14 @@ class MushroomBody5Zone(nn.Module):
 
         autorec_brake = 1.0 / (1.0 + 0.35 * self.gk_dan_dop2r)
         da_rel_scale = p_da_synth * p_ca_rel
-        release_d = (float(p["gamma_da_uM"]) * da_rel_scale) * u_next * self.dan_x * autorec_brake * (dan_sp * fac_axo + local_evoked)
+        release_d = (
+            (float(p["gamma_da_uM"]) * da_rel_scale)
+            * u_next
+            * self.dan_x
+            * autorec_brake
+            * self.dan_rpe_brake
+            * (dan_sp * fac_axo + local_evoked)
+        )
         x_next = (1.0 - self.q_da_rec * (1.0 - self.dan_x) - u_next * self.dan_x * s_rel).clamp(0.0, 1.0)
         self.dan_u.copy_(u_next)
         self.dan_x.copy_(x_next)
@@ -1592,6 +1676,9 @@ class MushroomBody5Zone(nn.Module):
             pam_cnt = self.dan_pam_mask.sum().clamp_min(1.0)
             pam_inst_hz = (dan_sp * self.dan_pam_mask).sum() / (pam_cnt * dt)
             self.pam_fast_hz.mul_(self.q_ppl1_fast).add_(pam_inst_hz, alpha=1.0 - self.q_ppl1_fast)
+            pam_nonsoc_cnt = self.dan_pam_nonsoc_mask.sum().clamp_min(1.0)
+            pam_nonsoc_inst_hz = (dan_sp * self.dan_pam_nonsoc_mask).sum() / (pam_nonsoc_cnt * dt)
+            self.pam_nonsoc_fast_hz.mul_(self.q_mbon_rpe).add_(pam_nonsoc_inst_hz, alpha=1.0 - self.q_mbon_rpe)
             if eng is not None:
                 # Vogt et al. (eLife 2015): Shock termination (PPL1 sAHP pause below slow trace) triggers PAM-g5/b'2a relief rebound!
                 # Zero-sync GPU clamp (eliminates `.item()` CUDA pipeline stall!)
@@ -1612,6 +1699,12 @@ class MushroomBody5Zone(nn.Module):
             if self.soc_hub_global_i.numel() > 0:
                 hub_inst = eng.last_spikes.index_select(0, self.soc_hub_global_i).mean() * inv_dt
                 self.soc_hub_rate_hz.mul_(self.q_mbon_rpe).add_(hub_inst, alpha=1.0 - self.q_mbon_rpe)
+            if self.fbn_block_global_i.numel() > 0:
+                fbn_blk_inst = eng.last_spikes.index_select(0, self.fbn_block_global_i).mean() * inv_dt
+                self.fbn_block_rate_hz.mul_(self.q_mbon_rpe).add_(fbn_blk_inst, alpha=1.0 - self.q_mbon_rpe)
+            if self.fbn_omiss_ppl1_global_i.numel() > 0:
+                fbn_om_inst = eng.last_spikes.index_select(0, self.fbn_omiss_ppl1_global_i).mean() * inv_dt
+                self.fbn_omiss_rate_hz.mul_(self.q_mbon_rpe).add_(fbn_om_inst, alpha=1.0 - self.q_mbon_rpe)
             if self.lhon_app_global_i.numel() > 0:
                 lh_app_inst = eng.last_spikes.index_select(0, self.lhon_app_global_i).mean() * inv_dt
                 self.lhon_app_rate_hz.mul_(self.q_lhon_rate).add_(lh_app_inst, alpha=1.0 - self.q_lhon_rate)
@@ -1624,8 +1717,9 @@ class MushroomBody5Zone(nn.Module):
             self.mbon_rate_hz.mul_(self.q_mbon_rpe).add_(mbon_sp * (1.0 / dt), alpha=1.0 - self.q_mbon_rpe)
             self.mbon_base_hz.mul_(0.9998).add_(self.mbon_rate_hz, alpha=0.0002)
 
-            # Intralobar MBON11 (MVP2) feedforward GABAergic shunting onto b'2 & a/b MBONs (Perisse et al. 2016)
+            # Intralobar MBON11 (MVP2) feedforward GABAergic shunting onto avoidance MBONs (Perisse 2016; Sayin 2019; Siju 2020)
             # Uses precomputed static L/R masks (ZERO `.any().item()` syncs!)
+            mvp2_state_active = (hunger_drive is not None) or (dnpf_level is not None)
             if self.mbon11_loc.numel() > 0:
                 r11_l = (
                     self.mbon_rate_hz.index_select(0, self.mbon11_l_loc).mean()
@@ -1640,19 +1734,53 @@ class MushroomBody5Zone(nn.Module):
                 self.mvp2_rate_lr_hz[0] = r11_l
                 self.mvp2_rate_lr_hz[1] = r11_r
                 r_mvp2_per_mbon = self.mvp2_rate_lr_hz.index_select(0, self.mbon_side_lr_t)
-                mvp2_frac = r_mvp2_per_mbon / (r_mvp2_per_mbon + 22.0)
-                self.mvp2_shunt_mbon.copy_(float(p["mvp2_shunt_gamma"]) * self.mvp2_target_mask * mvp2_frac)
-                g_shunt_mvp2 = 3.5 * self.mvp2_target_mask * mvp2_frac
+                if mvp2_state_active:
+                    mvp2_frac = r_mvp2_per_mbon / (r_mvp2_per_mbon + 18.0)
+                    self.mvp2_shunt_mbon.copy_(float(p["mvp2_shunt_gamma"]) * self.mvp2_target_mask * mvp2_frac)
+                    g_shunt_mvp2 = float(p["mvp2_conflict_g_inh_ns"]) * self.mvp2_target_mask * mvp2_frac
+                else:
+                    mvp2_frac = r_mvp2_per_mbon / (r_mvp2_per_mbon + 22.0)
+                    self.mvp2_shunt_mbon.copy_(float(p["mvp2_shunt_gamma"]) * self._mvp2_legacy_mask * mvp2_frac)
+                    g_shunt_mvp2 = 3.5 * self._mvp2_legacy_mask * mvp2_frac
                 eng.add_external_conductance(
                     self.mbon_global_i,
                     g_inh_nS=(0.70 * p_rdl) * g_shunt_mvp2,
                     g_k_nS=0.30 * g_shunt_mvp2,
                 )
 
-                # Reversible Satiety MP1 (PPL101) -> MBON11 postsynaptic Dop2R Gi/GIRK inhibition (Krashes et al. Cell 2009)!
+                # Reversible Satiety MP1 (PPL101) -> MBON11 postsynaptic Dop2R Gi/GIRK inhibition (Krashes 2009; Perisse 2016)
                 da_b11 = self.da_base_mbon.index_select(0, self.mbon11_loc)
-                gk_d2_mvp2 = float(p["mvp2_dop2r_gk_max_ns"]) * (da_b11 / (da_b11 + 0.06))
+                if mvp2_state_active:
+                    da_f11 = self.c_da_mbon.index_select(0, self.mbon11_loc)
+                    da_eff11 = torch.maximum(da_b11, float(p["mvp2_dop2r_fast_mix"]) * da_f11)
+                else:
+                    da_eff11 = da_b11
+                gk_d2_mvp2 = float(p["mvp2_dop2r_gk_max_ns"]) * (da_eff11 / (da_eff11 + 0.06))
                 eng.add_external_conductance(self.mbon11_global_i, g_k_nS=gk_d2_mvp2)
+
+            # Hunger / dNPF satiety gating of PPL101 (MP1) and odor-gated MBON11 (MVP2) excitability (Perisse 2016; Sayin 2019; Siju 2020)
+            if mvp2_state_active:
+                h_val = (
+                    max(0.0, min(1.0, float(hunger_drive)))
+                    if hunger_drive is not None
+                    else max(0.0, min(1.0, float(dnpf_level)))
+                )
+                npf_val = (
+                    max(0.0, min(1.0, float(dnpf_level)))
+                    if dnpf_level is not None
+                    else h_val
+                )
+                sat_val = max(0.0, min(1.0, 1.0 - 0.65 * h_val - 0.35 * npf_val))
+                eng.add_external_conductance(
+                    self.dan_global_i,
+                    g_exc_nS=(float(p["mvp2_satiety_mp1_exc_ns"]) * sat_val) * self.dan_mp1_mask,
+                    g_inh_nS=(float(p["mvp2_dnpf_mp1_inh_ns"]) * npf_val) * self.dan_mp1_mask,
+                )
+                if self.mbon11_global_i.numel() > 0:
+                    kc_act_mean_t = self.kc_act_trace.mean() if self.n_kc > 0 else mbon_sp.new_zeros(())
+                    odor_gate_t = torch.clamp((kc_act_mean_t - 0.004) * (1.0 / 0.015), 0.0, 1.0)
+                    g_exc_mvp2_t = (float(p["mvp2_hunger_exc_ns"]) * npf_val) * odor_gate_t
+                    eng.add_external_conductance(self.mbon11_global_i, g_exc_nS=g_exc_mvp2_t)
 
             if self.mbon12_loc.numel() > 0 and mbon12_gate_override is None:
                 r12_l = (
@@ -1674,38 +1802,79 @@ class MushroomBody5Zone(nn.Module):
             self.mbon_avd_rate_hz.copy_(r_avd.reshape(1))
             m12_mean = self.mbon12_recon_lr.mean()
 
-            # Temporal-Difference Learned-Value Decomposition (Yamada 2023 SOC vs Felsenberg 2017/2018 Parallel Extinction)
+            # Temporal-Difference Learned-Value Decomposition (Yamada 2023 SOC; Eschbach 2020 RPE Blocking; Felsenberg 2017/2018 Extinction)
             # 1.1 Hz deadband rejects single-spike rest jitter and naive balanced odors; /6.5 scales sparse-KC MBON imbalance cleanly!
             v_app_inst = torch.clamp((r_app - r_avd - 1.1) / 6.5, 0.0, 1.5)
             v_avd_inst = torch.clamp((r_avd - r_app - 1.1) / 6.5, 0.0, 1.5)
             self.v_app_fast.mul_(self.q_v_fast).add_(v_app_inst, alpha=1.0 - self.q_v_fast)
+            vab_up = self.v_app_block * self.q_v_block + v_app_inst * (1.0 - self.q_v_block)
+            vab_dn = self.v_app_block * self.q_v_block_off + v_app_inst * (1.0 - self.q_v_block_off)
+            self.v_app_block.copy_(torch.where(v_app_inst > self.v_app_block, vab_up, vab_dn))
             self.v_app_slow.mul_(self.q_v_slow).add_(v_app_inst, alpha=1.0 - self.q_v_slow)
             self.v_avd_fast.mul_(self.q_v_fast).add_(v_avd_inst, alpha=1.0 - self.q_v_fast)
+            vvb_up = self.v_avd_block * self.q_v_block + v_avd_inst * (1.0 - self.q_v_block)
+            vvb_dn = self.v_avd_block * self.q_v_block_off + v_avd_inst * (1.0 - self.q_v_block_off)
+            self.v_avd_block.copy_(torch.where(v_avd_inst > self.v_avd_block, vvb_up, vvb_dn))
             self.v_avd_slow.mul_(self.q_v_slow).add_(v_avd_inst, alpha=1.0 - self.q_v_slow)
 
+            # Separate external primary reward US (non-SOC PAM dendritic cholinergic US drive + spike rate)
+            # from SOC bursts (PAM01/02/06/08 only), so strong FBN blocking (PAM -> 0 Hz) never misclassifies
+            # a blocked primary US delivery as reward omission!
+            pam_omiss_present = torch.clamp((self.pam_fast_hz - 4.0) / 5.0, 0.0, 1.0)
+            pam_ext_rate = torch.clamp((self.pam_nonsoc_fast_hz - 8.5) / 8.0, 0.0, 1.0)
+            if hasattr(eng, "g_ach_fast"):
+                pam_ge_dend = eng.g_ach_fast.squeeze(1).index_select(0, self.dan_global_i)
+                pam_us_dend = (pam_ge_dend * self.dan_pam_nonsoc_mask).sum() / self.dan_pam_nonsoc_mask.sum().clamp_min(1.0)
+                pam_ext_us = torch.maximum(pam_ext_rate, torch.clamp((pam_us_dend - 0.65) / 0.85, 0.0, 1.0))
+            else:
+                pam_ext_us = pam_ext_rate
+            pam_omiss_block = torch.maximum(pam_omiss_present, pam_ext_us)
+            ppl1_us_present = torch.clamp((self.ppl1_fast_hz - 12.0) / 12.0, 0.0, 1.0)
+
             # 1. Phasic TD value-onset teaching burst -> SAME-valence student DANs (Second-Order Conditioning!)
-            #    Modulated by live SMP108/CRE011/SMP353/354/AVLP749m hub rate; strictly spares PAM11 (a1) & PPL106 (a3)!
-            soc_app = torch.clamp((self.v_app_fast - self.v_app_slow - 0.04) * 3.2, 0.0, 1.4)
+            #    Modulated by live SMP108/CRE011/SMP177/AVLP749m hub rate; strictly spares PAM11 (a1) & PPL106 (a3)!
+            #    Closed-loop MBON -> FBN -> DAN Rescorla-Wagner RPE Blocking & Omitted-Reward Negative RPE:
+            soc_app = torch.clamp((self.v_app_fast - self.v_app_slow - 0.04) * 3.2, 0.0, 0.28)
             soc_avd = torch.clamp((self.v_avd_fast - self.v_avd_slow - 0.04) * 3.2, 0.0, 1.4)
+            onset_app = torch.clamp(((self.v_app_fast - self.v_app_block) / (self.v_app_fast + 0.02) - 0.16) * 6.0, 0.0, 1.0)
+            onset_avd = torch.clamp(((self.v_avd_fast - self.v_avd_block) / (self.v_avd_fast + 0.02) - 0.16) * 6.0, 0.0, 1.0)
+
+            p_app = torch.clamp((self.v_app_block - 0.06) / 0.38, 0.0, 1.5)
+            p_avd = torch.clamp((self.v_avd_block - 0.06) / 0.38, 0.0, 1.5)
+            fbn_blk_gain = 1.0 + 0.35 * torch.clamp(self.fbn_block_rate_hz / 25.0, 0.0, 1.2)
+            fbn_omiss_gain = 1.0 + 0.35 * torch.clamp(self.fbn_omiss_rate_hz / 25.0, 0.0, 1.2)
+
+            b_app = p_app * torch.maximum(pam_ext_us, 1.0 - onset_app) * fbn_blk_gain
+            b_avd = p_avd * torch.maximum(ppl1_us_present, 1.0 - onset_avd) * fbn_blk_gain
+
+            # Appetitive SOC burst is suppressed during primary US or active FBN blocking so SOC never anti-blocks compound CS1+CS2+US!
             hub_gain = 1.0 + 0.35 * torch.clamp(self.soc_hub_rate_hz / 25.0, 0.0, 1.2)
+            soc_app_gate = (1.0 - pam_ext_us) * torch.clamp(1.0 - 1.5 * b_app, 0.0, 1.0)
             g_soc_exc = float(p["soc_fbn_gain_ns"]) * hub_gain * (
-                soc_app * self.dan_pam_soc_mask + soc_avd * self.dan_ppl1_soc_mask
+                (soc_app * soc_app_gate) * self.dan_pam_soc_mask + soc_avd * self.dan_ppl1_soc_mask
             )
 
-            # 2. Sustained Omission RPE -> Parallel Opposing-Compartment Extinction Without Erasure
-            #    Active ONLY after initial SOC onset transient settles AND when matching primary US is ABSENT!
-            pam_us_present = torch.clamp((self.pam_fast_hz - 12.0) / 12.0, 0.0, 1.0)
-            ppl1_us_present = torch.clamp((self.ppl1_fast_hz - 12.0) / 12.0, 0.0, 1.0)
+            v_omiss_app = torch.maximum(self.v_app_slow, 0.85 * self.v_app_block)
+            omiss_app_delay = torch.clamp((self.v_app_slow - 0.03) / 0.04, 0.0, 1.0)
             omiss_app = (
-                torch.clamp(self.v_app_slow - 0.06, 0.0, 1.5)
-                * torch.clamp(1.0 - 1.4 * soc_app, 0.0, 1.0)
-                * (1.0 - pam_us_present)
+                2.10
+                * torch.clamp(v_omiss_app - 0.065, 0.0, 1.5)
+                * (1.0 - onset_app)
+                * omiss_app_delay
+                * (1.0 - pam_omiss_block)
+                * fbn_omiss_gain
             )
             omiss_avd = (
                 torch.clamp(self.v_avd_slow - 0.06, 0.0, 1.5)
                 * torch.clamp(1.0 - 1.4 * soc_avd, 0.0, 1.0)
                 * (1.0 - ppl1_us_present)
             )
+
+            if self.fbn_block_global_i.numel() > 0:
+                eng.add_external_conductance(self.fbn_block_global_i, g_exc_nS=2.2 * (p_app + p_avd))
+            if self.fbn_omiss_ppl1_global_i.numel() > 0:
+                eng.add_external_conductance(self.fbn_omiss_ppl1_global_i, g_exc_nS=2.2 * omiss_app)
+
             g_ext_exc = float(p["rpe_extinction_gain_ns"]) * (
                 omiss_app * self.dan_ppl1_ext_mask
                 + omiss_avd * self.dan_pam_ext_mask
@@ -1713,10 +1882,17 @@ class MushroomBody5Zone(nn.Module):
                     omiss_app * self.dan_ppl1_recon_mask + 0.5 * omiss_avd * self.dan_pam_relief_mask
                 )
             )
-            # Kamin blocking: sustained predicted valence inhibits SAME-valence DANs (sparing phasic SOC onset!)
+            # Kamin blocking & reward-omission pause: inhibit SAME-valence DANs (active during predicted US, sparing phasic SOC onset!)
+            g_blk_vec = b_app * self.dan_pam_mask + b_avd * self.dan_ppl1_mask
             g_rpe_inh = float(p["rpe_fbn_gain_ns"]) * (
                 omiss_app * self.dan_pam_mask + omiss_avd * self.dan_ppl1_mask
-            )
+            ) + float(p["rpe_block_g_inh_ns"]) * g_blk_vec
+            g_rpe_k = float(p["rpe_block_g_k_ns"]) * g_blk_vec
+
+            # Causal 1-step presynaptic GABA_B axonal brake onto predicted-US DAN release (spares phasic SOC onset since b_app == 0 there!)
+            rpe_brake_drv = b_app * self.dan_pam_mask + b_avd * ppl1_us_present * self.dan_ppl1_mask
+            self.dan_rpe_brake.copy_(1.0 / (1.0 + float(p["rpe_block_presyn_k"]) * rpe_brake_drv))
+
             # Locomotor AN behavioral-state broadcast onto MB DAN excitability (Zolin et al. Nature 2021; 0.0 at rest)
             an_bg = getattr(eng, "an_broadcast_gains", None)
             if an_bg is not None and an_bg.numel() >= 3:
@@ -1724,7 +1900,7 @@ class MushroomBody5Zone(nn.Module):
                 g_dan_exc_tot = g_soc_exc + g_ext_exc + g_an_dan
             else:
                 g_dan_exc_tot = g_soc_exc + g_ext_exc
-            eng.add_external_conductance(self.dan_global_i, g_exc_nS=g_dan_exc_tot, g_inh_nS=g_rpe_inh)
+            eng.add_external_conductance(self.dan_global_i, g_exc_nS=g_dan_exc_tot, g_inh_nS=g_rpe_inh, g_k_nS=g_rpe_k)
 
         k_diff = float(p["ddat_k_diff_s"])
         if da_mbon_override is None:
@@ -1797,21 +1973,31 @@ class MushroomBody5Zone(nn.Module):
             ecdysone_ltm_gain = max(0.65, min(1.85, 1.0 + 0.85 * (e20_f - 0.12) / 0.88))
             e20_deg_factor = 1.0 - 0.15 * e20_exc
 
+        atp_gate_f = max(0.0, min(1.0, float(atp_ltm_gate)))
+        if energy_reserve is None:
+            g_metab = atp_gate_f
+        else:
+            e_half = float(p["starve_ltm_e_half"])
+            e_slope = max(1e-6, float(p["starve_ltm_e_slope"]))
+            z_e = max(-40.0, min(40.0, (float(energy_reserve) - e_half) / e_slope))
+            g_metab = atp_gate_f / (1.0 + math.exp(-z_e))
+
         r_pdf = max(0.0, min(1.2, float(pdf_occ)))
-        creb_gain_eff = float(p["creb_gain_s"]) * (0.55 + 0.75 * r_pdf) * ecdysone_ltm_gain
+        creb_gain_eff = float(p["creb_gain_s"]) * (0.55 + 0.75 * r_pdf) * ecdysone_ltm_gain * (0.15 + 0.85 * g_metab)
         self.kc_creb.mul_(self.q_creb).add_(perk_wave, alpha=creb_gain_eff * dt)
         creb_exc = torch.clamp(self.kc_creb - float(p["creb_spaced_thresh"]), min=0.0)
         creb_4 = (creb_exc * creb_exc) ** 2
-        spaced_orb2a = creb_4 / (creb_4 + 0.12 ** 4)
+        spaced_raw = creb_4 / (creb_4 + 0.12 ** 4)
+        spaced_orb2a = spaced_raw * g_metab
         basal_seed = float(p["basal_orb2a_seed"])
         orb2a_target = (basal_seed + (1.0 - basal_seed) * spaced_orb2a) * ecdysone_ltm_gain
         self.kc_orb2a_seed.copy_(torch.maximum(self.kc_orb2a_seed * self.q_creb, orb2a_target))
 
-        # Post-spaced-training 0.15 Hz MP1 (PPL101) oscillation inhibits ARM & gates LTM (Plaçais et al. 2012, 2017)
-        mean_spaced_t = (spaced_orb2a * self.kc_is_ab_f).max() if self.n_kc > 0 else cam_max_kc.new_zeros(())
+        # Post-spaced-training 0.15 Hz MP1 (PPL101) oscillation inhibits ARM & gates LTM (Plaçais et al. 2012, 2013, 2017)
+        mean_spaced_t = (spaced_raw * self.kc_is_ab_f).max() if self.n_kc > 0 else cam_max_kc.new_zeros(())
         sim_t_s = float(self._step_counter) * dt
         osc_wave = 0.5 * (1.0 + math.sin(2.0 * math.pi * float(p["mp1_osc_freq_hz"]) * sim_t_s))
-        self._mp1_osc_gate_t.copy_(mean_spaced_t * float(0.45 + 0.55 * osc_wave))
+        self._mp1_osc_gate_t.copy_(mean_spaced_t * float((0.45 + 0.55 * osc_wave) * g_metab))
         if eng is not None and self.n_dan > 0:
             eng.add_external_conductance(self.dan_global_i, g_exc_nS=0.55 * self._mp1_osc_gate_t * self.dan_mp1_mask)
 
@@ -1865,9 +2051,22 @@ class MushroomBody5Zone(nn.Module):
             k_rut_eff = float(p["k_rut"]) * circ_mb * dope_camp
             k_orb2_deg_eff = self.k_orb2_deg * max(0.65, min(1.35, 1.30 - 0.50 * r_pdf)) * e20_deg_factor
             replay_boost = (3.2 * max(0.0, float(replay_ripple_wave))) if int(sleep_stage) == 3 else 0.0
+            if energy_reserve is None and dnpf_level is None:
+                g_ap = 1.0
+                g_m = 1.0
+            else:
+                s_slp = 1.0 if int(sleep_stage) >= 1 else 0.0
+                rip_f = max(0.0, float(replay_ripple_wave))
+                if energy_reserve is not None:
+                    f_fed = max(0.0, min(1.0, (float(energy_reserve) - 0.35) / 0.25))
+                else:
+                    f_fed = 1.0 - max(0.0, min(1.0, float(dnpf_level)))
+                npf_c = max(0.0, min(1.0, float(dnpf_level))) if dnpf_level is not None else (1.0 - f_fed)
+                g_ap = f_fed * (0.10 + 1.90 * s_slp * (1.0 + 0.8 * rip_f)) + 0.15 * (1.0 - f_fed)
+                g_m = 0.10 + 2.20 * npf_c * (1.0 - 0.70 * f_fed) + 0.45 * s_slp * (1.0 - npf_c)
 
             sc = self._cg_scalars_cpu
-            sc[0] = max(0.0, min(1.0, float(atp_ltm_gate)))
+            sc[0] = atp_gate_f
             sc[1] = replay_boost
             sc[2] = k_rut_eff
             sc[3] = k_orb2_deg_eff
@@ -1884,6 +2083,9 @@ class MushroomBody5Zone(nn.Module):
             sc[14] = q_ip3_dn_e
             sc[15] = q_rac1_e
             sc[16] = q_lab_e
+            sc[17] = g_metab
+            sc[18] = g_ap
+            sc[19] = g_m
             self._cg_scalars.copy_(sc)
 
             self._run_edge_cascade()
@@ -1950,6 +2152,8 @@ class MushroomBody5Zone(nn.Module):
             self.edge_side,
             self._edge_has_dan_bool,
             self.edge_is_ab,
+            self.edge_is_apbp_ap,
+            self.edge_is_apbp_m,
             self.edge_is_ltm,
             self.edge_k_nuc,
             self._edge_inv_tau_cons,
@@ -2060,10 +2264,14 @@ class MushroomBody5Zone(nn.Module):
     def load_state_dict(self, state: dict[str, Any], strict: bool = False) -> None:
         """Restore dynamic MB buffers in-place (preserving tensor pointers & v1.2 backward compatibility)."""
         bufs = state["buffers"] if "buffers" in state else state
-        # Zero-init v1.3 buffers first so legacy v1.2 checkpoints load cleanly with exact defaults
+        # Zero-init v1.3+/v1.5 zero-default buffers and ones-init ones-default buffers
+        # so legacy v1.2-v1.4 checkpoints load cleanly with exact defaults
         for k in self._V13_ZERO_COMPAT_BUFFERS:
             if k not in bufs:
                 getattr(self, k).zero_()
+        for k in self._V15_ONES_COMPAT_BUFFERS:
+            if k not in bufs:
+                getattr(self, k).fill_(1.0)
         missing: list[str] = []
         for k in self._DYNAMIC_BUFFER_NAMES:
             if k in bufs:
@@ -2083,6 +2291,7 @@ class MushroomBody5Zone(nn.Module):
         if "edge_update_interval_ms" in state:
             self.edge_update_interval_ms = max(1, int(state["edge_update_interval_ms"]))
         self.mp1_osc_gate = float(self._mp1_osc_gate_t.item())
-        self._refresh_multipliers_()
+        if "mult_buf" not in bufs:
+            self._refresh_multipliers_()
         if self._engine is not None:
             self._engine.apply_kc_mbon_multipliers(self.mult_buf)

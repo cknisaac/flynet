@@ -104,6 +104,7 @@ class SensoryInput:
     cva_pheromone: float = 0.0
     protein_ingest: float = 0.0
     crowding_drive: float = 0.0
+    bristle_touch: Mapping[str, float] | np.ndarray | Sequence[float] | None = None
 
 
 @dataclass
@@ -186,6 +187,8 @@ class NeuralTelemetry:
     chill_coma_paralysis: float = 0.0
     female_receptivity_state: float = 0.0
     oviposition_drive: float = 0.0
+    pi_food_memory: float = 0.0
+    pi_homing_active: bool = False
 
 
 @dataclass

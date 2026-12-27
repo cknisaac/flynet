@@ -331,6 +331,27 @@ def _build_sensillum_ephaptic_tables() -> tuple[list[tuple[np.ndarray, np.ndarra
 
 _SENSILLUM_EPHAPTIC_TABLES, _GLOM_HAS_SENSILLUM = _build_sensillum_ephaptic_tables()
 
+# Canonical 10 bilateral somatotopic cuticular mechanosensory bristle sites
+BRISTLE_SITES_10: tuple[str, ...] = (
+    "eye_head_L", "eye_head_R",
+    "antenna_L", "antenna_R",
+    "notum_L", "notum_R",
+    "wing_margin_L", "wing_margin_R",
+    "abdomen_L", "abdomen_R",
+)
+_BRISTLE_SITE_ALIAS: dict[str, int] = {
+    "eye_head_l": 0, "eye_l": 0, "eyes_l": 0, "head_l": 0, "eyes_head_l": 0,
+    "eye_head_r": 1, "eye_r": 1, "eyes_r": 1, "head_r": 1, "eyes_head_r": 1,
+    "antenna_l": 2, "ant_l": 2, "antennae_l": 2,
+    "antenna_r": 3, "ant_r": 3, "antennae_r": 3,
+    "notum_l": 4, "thorax_l": 4,
+    "notum_r": 5, "thorax_r": 5,
+    "wing_margin_l": 6, "wing_l": 6, "wings_l": 6,
+    "wing_margin_r": 7, "wing_r": 7, "wings_r": 7,
+    "abdomen_l": 8, "abd_l": 8,
+    "abdomen_r": 9, "abd_r": 9,
+}
+
 
 @dataclass
 class WorldRLConfig:
@@ -429,6 +450,7 @@ class WorldAndNaturalRLPort:
         self._orn_slot_counts: np.ndarray = np.zeros(106, dtype=np.int64)
         self._leg_tactile_sn: list[np.ndarray] = [np.zeros(0, dtype=np.int64) for _ in range(6)]
         self._leg_grn_sn: list[np.ndarray] = [np.zeros(0, dtype=np.int64) for _ in range(6)]
+        self._bristle_site_indices: list[np.ndarray] = [np.zeros(0, dtype=np.int64) for _ in range(10)]
         self._bindings: dict[str, np.ndarray] = {}
         self.reset()
 
@@ -469,8 +491,12 @@ class WorldAndNaturalRLPort:
         self._drh_fast = 0.0
         self._drh_adapt = 0.0
 
-        # 6-leg somatotopic tactile adaptation state
+        # 6-leg somatotopic tactile adaptation state & 10-site NOMPC bristle habituation state
         self._tactile_adapt = np.zeros(6, dtype=np.float64)
+        self._bm_adapt_10 = np.zeros(10, dtype=np.float64)
+        self._bm_hab_10 = np.ones(10, dtype=np.float64)
+        self._bm_prev_10 = np.zeros(10, dtype=np.float64)
+        self.last_bristle_drive_10 = np.zeros(10, dtype=np.float64)
 
         # 8-chemical & contact-pheromone kinetic envelopes
         self._sweet_state = 0.0
@@ -539,6 +565,10 @@ class WorldAndNaturalRLPort:
                 dtype=np.float64,
             ),
             "tactile_adapt": self._tactile_adapt.copy(),
+            "bm_adapt_10": self._bm_adapt_10.copy(),
+            "bm_hab_10": self._bm_hab_10.copy(),
+            "bm_prev_10": self._bm_prev_10.copy(),
+            "bm_last_drive_10": self.last_bristle_drive_10.copy(),
             "gust_us_state": np.array(
                 [
                     self._sweet_state, self._water_state, self._bitter_state,
@@ -610,6 +640,22 @@ class WorldAndNaturalRLPort:
                 self._dt_sac_adapt = float(ts[8])
         if "tactile_adapt" in d:
             self._tactile_adapt = np.asarray(d["tactile_adapt"], dtype=np.float64).reshape(6).copy()
+        if "bm_adapt_10" in d:
+            self._bm_adapt_10 = np.asarray(d["bm_adapt_10"], dtype=np.float64).reshape(10).copy()
+        else:
+            self._bm_adapt_10 = np.zeros(10, dtype=np.float64)
+        if "bm_hab_10" in d:
+            self._bm_hab_10 = np.asarray(d["bm_hab_10"], dtype=np.float64).reshape(10).copy()
+        else:
+            self._bm_hab_10 = np.ones(10, dtype=np.float64)
+        if "bm_prev_10" in d:
+            self._bm_prev_10 = np.asarray(d["bm_prev_10"], dtype=np.float64).reshape(10).copy()
+        else:
+            self._bm_prev_10 = np.zeros(10, dtype=np.float64)
+        if "bm_last_drive_10" in d:
+            self.last_bristle_drive_10 = np.asarray(d["bm_last_drive_10"], dtype=np.float64).reshape(10).copy()
+        else:
+            self.last_bristle_drive_10 = np.zeros(10, dtype=np.float64)
         if "gust_us_state" in d:
             gs = np.asarray(d["gust_us_state"], dtype=np.float64).reshape(-1)
             if gs.size >= 15:
@@ -630,6 +676,23 @@ class WorldAndNaturalRLPort:
             if len(idx) > 0:
                 return idx
         return np.zeros(0, dtype=np.int64)
+
+    def _resolve_union(self, engine: Any, queries: Sequence[str], side: str | None = None) -> np.ndarray:
+        parts: list[np.ndarray] = []
+        for q in queries:
+            try:
+                res = engine.resolve_indices(q, side=side)
+            except TypeError:
+                try:
+                    res = engine.resolve_indices(q)
+                except Exception:
+                    continue
+            except Exception:
+                continue
+            arr = np.asarray(res, dtype=np.int64).reshape(-1)
+            if arr.size > 0:
+                parts.append(arr)
+        return np.unique(np.concatenate(parts)) if parts else np.zeros(0, dtype=np.int64)
 
     def _ensure_engine_bindings(self, engine: Any) -> None:
         eid = id(engine)
@@ -718,22 +781,80 @@ class WorldAndNaturalRLPort:
         vp4 = self._resolve_first_nonempty(engine, ("HRN_VP4", "VP4"))
         vp5 = self._resolve_first_nonempty(engine, ("HRN_VP5", "VP5"))
 
-        # 3. Strictly Somatotopic 6-Leg SNta Tactile (`tactile_ta`) & Head/Mouthpart Bristles
+        # 3. Strictly Somatotopic 6-Leg SNta Tactile (`tactile_ta`) & 10-Site Bilateral Mechanosensory Bristles
         self._leg_tactile_sn = [np.zeros(0, dtype=np.int64) for _ in range(6)]
+        t3_bristle_lr = [np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int64)]
         if hasattr(engine, "get_leg_sn_channels"):
             sn_map = engine.get_leg_sn_channels()
             for l_i, lname in enumerate(LEG_NAMES_6):
                 ch_dict = sn_map.get(lname, {})
                 self._leg_tactile_sn[l_i] = np.asarray(ch_dict.get("tactile_ta", []), dtype=np.int64)
+            t3_bristle_lr[0] = np.asarray(sn_map.get("T3_L", {}).get("bristle", []), dtype=np.int64)
+            t3_bristle_lr[1] = np.asarray(sn_map.get("T3_R", {}).get("bristle", []), dtype=np.int64)
 
-        bm_eye_head = np.unique(
-            np.concatenate(
-                [
-                    np.asarray(engine.resolve_indices(q), dtype=np.int64)
-                    for q in ("BM_InOm", "BM_Vt_PoOc", "BM_vOcci_vPoOr", "BM_Vib")
-                ]
-            )
+        tables_np = getattr(engine, "tables_np", None)
+        sn_leg_id_arr = tables_np.get("sn_leg_id", None) if isinstance(tables_np, dict) else None
+
+        bm_sites: list[np.ndarray] = [np.zeros(0, dtype=np.int64) for _ in range(10)]
+        for s_i, sd in ((0, "L"), (1, "R")):
+            # Eye / head mechanosensory bristles (automatic fallback when pruned in compact presets)
+            eye_s = self._resolve_union(engine, ("BM_InOm", "BM_Vt_PoOc", "BM_vOcci_vPoOr", "BM_Vib"), side=sd)
+            if eye_s.size == 0:
+                eye_s = self._resolve_union(engine, ("BM_Taste", "DNg15"), side=sd)
+            bm_sites[0 + s_i] = eye_s
+
+            # Antennal grooming mechanosensory Johnston's Organ F-subgroup
+            bm_sites[2 + s_i] = self._resolve_union(engine, ("JO-F",), side=sd)
+
+            # Thorax / notum macrochaete bristles (non-leg SNta04/06/07/11/14/18; fallback T2 SNta + AN17A076 + DNg35)
+            notum_s = self._resolve_union(engine, ("SNta04", "SNta06", "SNta07", "SNta11", "SNta14", "SNta18"), side=sd)
+            if notum_s.size > 0 and sn_leg_id_arr is not None:
+                valid_mask = (notum_s < len(sn_leg_id_arr)) & (sn_leg_id_arr[np.minimum(notum_s, len(sn_leg_id_arr) - 1)] == -1)
+                non_leg = notum_s[valid_mask]
+                if non_leg.size > 0:
+                    notum_s = non_leg
+            if notum_s.size == 0:
+                t2_leg_idx = 1 if s_i == 0 else 3
+                fb_parts = [p for p in (self._leg_tactile_sn[t2_leg_idx], self._resolve_union(engine, ("AN17A076", "DNg35"), side=sd)) if p.size > 0]
+                notum_s = np.unique(np.concatenate(fb_parts)) if fb_parts else np.zeros(0, dtype=np.int64)
+            bm_sites[4 + s_i] = notum_s
+
+            # Wing-margin mechanosensory & gustatory-mechanosensory bristles (WG + SNpp16/19)
+            bm_sites[6 + s_i] = self._resolve_union(engine, ("WG", "SNpp16", "SNpp19"), side=sd)
+
+            # Abdomen mechanosensory bristles (SNxx03/04/14; fallback T3 bristle + DNp13)
+            abd_s = self._resolve_union(engine, ("SNxx03", "SNxx04", "SNxx14"), side=sd)
+            if abd_s.size == 0:
+                fb_abd = [p for p in (t3_bristle_lr[s_i], self._resolve_union(engine, ("DNp13",), side=sd)) if p.size > 0]
+                abd_s = np.unique(np.concatenate(fb_abd)) if fb_abd else np.zeros(0, dtype=np.int64)
+            bm_sites[8 + s_i] = abd_s
+
+        self._bristle_site_indices = bm_sites
+
+        bm_eye_head_primary = self._resolve_union(engine, ("BM_InOm", "BM_Vt_PoOc", "BM_vOcci_vPoOr", "BM_Vib"))
+        bm_eye_head = bm_eye_head_primary if bm_eye_head_primary.size > 0 else np.unique(np.concatenate([bm_sites[0], bm_sites[1]]))
+        bm_notum = np.unique(np.concatenate([bm_sites[4], bm_sites[5]])) if (bm_sites[4].size + bm_sites[5].size) > 0 else np.zeros(0, dtype=np.int64)
+        bm_wing_margin = np.unique(np.concatenate([bm_sites[6], bm_sites[7]])) if (bm_sites[6].size + bm_sites[7].size) > 0 else np.zeros(0, dtype=np.int64)
+        bm_abdomen = np.unique(np.concatenate([bm_sites[8], bm_sites[9]])) if (bm_sites[8].size + bm_sites[9].size) > 0 else np.zeros(0, dtype=np.int64)
+        bm_escape_dn = self._resolve_union(engine, ("DNp01", "DNp02", "DNp04", "DNp11"))
+
+        groom_ant_q = (
+            "DN_groom", "DNg62", "DNge078", "aDN1", "aDN2", "DNg11",
+            "DNg12_a", "DNg12_b", "DNg12_c", "DNg12_d", "DNg12_e", "DNg12_f", "DNg12_g", "DNg12_h",
+            "DNg12",
         )
+        groom_post_dn_l = self._resolve_union(engine, ("DNp13", "DNb01", "DNg27"), side="L")
+        groom_post_dn_r = self._resolve_union(engine, ("DNp13", "DNb01", "DNg27"), side="R")
+        groom_post_dn_all = np.unique(np.concatenate([groom_post_dn_l, groom_post_dn_r])) if (groom_post_dn_l.size + groom_post_dn_r.size) > 0 else self._resolve_union(engine, ("DNp13", "DNb01", "DNg27"))
+        groom_ant_dn_l = self._resolve_union(engine, groom_ant_q, side="L")
+        groom_ant_dn_r = self._resolve_union(engine, groom_ant_q, side="R")
+        if groom_post_dn_all.size > 0:
+            groom_ant_dn_l = np.setdiff1d(groom_ant_dn_l, groom_post_dn_all, assume_unique=True)
+            groom_ant_dn_r = np.setdiff1d(groom_ant_dn_r, groom_post_dn_all, assume_unique=True)
+        groom_ant_dn_all = np.unique(np.concatenate([groom_ant_dn_l, groom_ant_dn_r])) if (groom_ant_dn_l.size + groom_ant_dn_r.size) > 0 else np.zeros(0, dtype=np.int64)
+        groom_post_abd = self._resolve_union(engine, ("DNp13",))
+        groom_post_wing = self._resolve_union(engine, ("DNb01", "DNg27"))
+
         bm_labellar_outer = np.unique(
             np.concatenate(
                 [
@@ -805,6 +926,12 @@ class WorldAndNaturalRLPort:
             "vp1d": vp1d, "vp1l": vp1l, "vp1m": vp1m, "vp2": vp2,
             "vp3a": vp3a, "vp3b": vp3b, "vp4": vp4, "vp5": vp5,
             "bm_eye_head": bm_eye_head, "bm_mouth_tex": bm_mouth_tex,
+            "bm_notum": bm_notum, "bm_wing_margin": bm_wing_margin,
+            "bm_abdomen": bm_abdomen, "bm_escape_dn": bm_escape_dn,
+            "groom_ant_dn_l": groom_ant_dn_l, "groom_ant_dn_r": groom_ant_dn_r,
+            "groom_ant_dn_all": groom_ant_dn_all,
+            "groom_post_dn_l": groom_post_dn_l, "groom_post_dn_r": groom_post_dn_r,
+            "groom_post_abd": groom_post_abd, "groom_post_wing": groom_post_wing,
             "bm_labellar_outer": bm_labellar_outer, "bm_peg_inner": bm_peg_inner,
             "bm_pharynx_flow": bm_pharynx_flow,
             "grn_sweet_lb1": grn_sweet_lb1, "grn_water_lb3": grn_water_lb3,
@@ -1391,6 +1518,138 @@ class WorldAndNaturalRLPort:
             "g_tactile_mean_nS": g_tact_mean,
         }
 
+    @staticmethod
+    def _parse_bristle_touch(bristle_touch: Mapping[str, float] | np.ndarray | Sequence[float] | None) -> np.ndarray:
+        """Parse 10-site bilateral somatotopic bristle deflections into `(10,) float64` in `[0, 1]`."""
+        u = np.zeros(10, dtype=np.float64)
+        if bristle_touch is None:
+            return u
+        if isinstance(bristle_touch, Mapping):
+            for raw_k, raw_v in bristle_touch.items():
+                val = float(raw_v)
+                if not math.isfinite(val) or val <= 0.0:
+                    continue
+                idx = _BRISTLE_SITE_ALIAS.get(str(raw_k).strip().lower())
+                if idx is not None:
+                    u[idx] = max(u[idx], min(1.0, val))
+            return u
+        arr = np.nan_to_num(np.asarray(bristle_touch, dtype=np.float64).reshape(-1), nan=0.0, posinf=1.0, neginf=0.0)
+        n = min(10, arr.size)
+        if n > 0:
+            u[:n] = np.clip(arr[:n], 0.0, 1.0)
+        return u
+
+    def _step_bristle_somatosensory_1ms(
+        self,
+        engine: Any,
+        *,
+        bristle_touch: Mapping[str, float] | np.ndarray | Sequence[float] | None = None,
+        tactile: np.ndarray | Sequence[float] | None = None,
+        head_dust: float = 0.0,
+        abdomen_dust: float = 0.0,
+        thorax_dust: float = 0.0,
+        wing_dust: float = 0.0,
+    ) -> dict[str, Any]:
+        """Advance 10-site phasic-tonic NOMPC bristle transduction, Corfas-Dudai habituation & escape routing."""
+        c = self.cfg
+        b = self._bindings
+
+        u = self._parse_bristle_touch(bristle_touch)
+        e = np.maximum(0.0, u - self._bm_prev_10)
+
+        # Fast NOMPC phasic-tonic transduction (tau_adapt = 35 ms)
+        a_bm = -math.expm1(-1.0 / 35.0)
+        self._bm_adapt_10 += a_bm * (u - self._bm_adapt_10)
+        r_nompc = np.clip(0.35 * u + 0.95 * np.maximum(0.0, u - self._bm_adapt_10), 0.0, 1.2)
+
+        # Heterotypic dishabituation (Corfas & Dudai 1989): strong novel onset at site j != k restores site k
+        strong_onset = e > 0.35
+        n_strong = int(np.sum(strong_onset))
+        if n_strong > 0:
+            for k in range(10):
+                other_strong = (n_strong - (1 if strong_onset[k] else 0)) > 0
+                if other_strong and e[k] < 0.05:
+                    self._bm_hab_10[k] = min(1.0, self._bm_hab_10[k] + 0.78 * (1.0 - self._bm_hab_10[k]))
+
+        # Effective bristle drive uses current habituation state before updating synaptic depression
+        drive_10 = r_nompc * self._bm_hab_10
+        self.last_bristle_drive_10[:] = drive_10
+
+        # Site-specific central habituation on rising edges (e_k > 0.20) + slow spontaneous recovery (tau = 18 s)
+        for k in range(10):
+            if e[k] > 0.20:
+                self._bm_hab_10[k] = max(0.15, self._bm_hab_10[k] - 0.14 * (self._bm_hab_10[k] - 0.10))
+        self._bm_hab_10 = np.clip(self._bm_hab_10 + (1.0 - self._bm_hab_10) / 18000.0, 0.15, 1.0)
+        self._bm_prev_10[:] = u
+
+        # Somatotopic conductance injection onto 10 bilateral bristle sites
+        g_bm_max = 0.0
+        for k in range(10):
+            dk = float(drive_10[k])
+            if dk <= 1e-4:
+                continue
+            gk = 8.5 * dk
+            if gk > g_bm_max:
+                g_bm_max = gk
+            idx_k = self._bristle_site_indices[k]
+            if idx_k.size > 0:
+                engine.add_external_conductance(idx_k, g_exc_nS=float(gk))
+            # Gentle ipsilateral ascending grooming DN relay for anterior vs posterior bristle drives
+            if k in (0, 2) and b["groom_ant_dn_l"].size > 0:
+                engine.add_external_conductance(b["groom_ant_dn_l"], g_exc_nS=float(2.2 * dk))
+            elif k in (1, 3) and b["groom_ant_dn_r"].size > 0:
+                engine.add_external_conductance(b["groom_ant_dn_r"], g_exc_nS=float(2.2 * dk))
+            elif k in (6, 8) and b["groom_post_dn_l"].size > 0:
+                engine.add_external_conductance(b["groom_post_dn_l"], g_exc_nS=float(2.2 * dk))
+            elif k in (7, 9) and b["groom_post_dn_r"].size > 0:
+                engine.add_external_conductance(b["groom_post_dn_r"], g_exc_nS=float(2.2 * dk))
+
+        # Tonic non-habituating dust afferents for head, abdomen, thorax & wing grooming zones
+        hd = float(np.clip(head_dust, 0.0, 1.0))
+        ad = float(np.clip(abdomen_dust, 0.0, 1.0))
+        td = float(np.clip(thorax_dust, 0.0, 1.0))
+        wd = float(np.clip(wing_dust, 0.0, 1.0))
+        if hd > 1e-4 and b["groom_ant_dn_all"].size > 0:
+            engine.add_external_conductance(b["groom_ant_dn_all"], g_exc_nS=float(2.8 * hd))
+        if ad > 1e-4:
+            if b["bm_abdomen"].size > 0:
+                # Keep DNp13 on its calibrated relay conductance so anterior suppression can gate it cleanly
+                abd_sn = (
+                    np.setdiff1d(b["bm_abdomen"], b["groom_post_abd"], assume_unique=True)
+                    if b["groom_post_abd"].size > 0
+                    else b["bm_abdomen"]
+                )
+                if abd_sn.size > 0:
+                    engine.add_external_conductance(abd_sn, g_exc_nS=float(c.tactile_g_exc_max_ns * ad))
+            if b["groom_post_abd"].size > 0:
+                engine.add_external_conductance(b["groom_post_abd"], g_exc_nS=float(2.4 * ad))
+        if td > 1e-4 and b["bm_notum"].size > 0:
+            engine.add_external_conductance(b["bm_notum"], g_exc_nS=float(c.tactile_g_exc_max_ns * td))
+        if wd > 1e-4 and b["groom_post_wing"].size > 0:
+            engine.add_external_conductance(b["groom_post_wing"], g_exc_nS=float(2.4 * wd))
+
+        # High-intensity sharp impact escape reflex -> DNp01/DNp02/DNp04/DNp11
+        sharp_bristle_impact = bool(np.any((u >= 0.85) & (e >= 0.60)))
+        bilateral_tarsal_jolt = False
+        if tactile is not None:
+            t_arr = np.clip(np.asarray(tactile, dtype=np.float64).reshape(-1), 0.0, 1.0)
+            if t_arr.size >= 6:
+                t_l_max = float(max(t_arr[0], t_arr[1], t_arr[4]))
+                t_r_max = float(max(t_arr[2], t_arr[3], t_arr[5]))
+                t_rise_max = float(np.max(np.maximum(0.0, t_arr[:6] - self._tactile_adapt)))
+                bilateral_tarsal_jolt = (t_l_max >= 0.85) and (t_r_max >= 0.85) and (t_rise_max >= 0.55)
+        g_esc = 0.0
+        if (sharp_bristle_impact or bilateral_tarsal_jolt) and b["bm_escape_dn"].size > 0:
+            g_esc = 6.5
+            engine.add_external_conductance(b["bm_escape_dn"], g_exc_nS=g_esc)
+
+        return {
+            "bristle_drive_10": drive_10.copy(),
+            "bristle_hab_10": self._bm_hab_10.copy(),
+            "g_bristle_max_nS": float(g_bm_max),
+            "g_bristle_escape_nS": float(g_esc),
+        }
+
     def _step_gustation_pheromones_and_rl_1ms(
         self,
         engine: Any,
@@ -1641,7 +1900,10 @@ class WorldAndNaturalRLPort:
         swallowing_gate: float = 0.0,
         food_hardness: float = 0.20,
         head_dust: float = 0.0,
+        abdomen_dust: float = 0.0,
+        thorax_dust: float = 0.0,
         wing_dust: float = 0.0,
+        bristle_touch: Mapping[str, float] | np.ndarray | Sequence[float] | None = None,
         circadian_orn_gain: float = 1.0,
         sensory_gate: float = 1.0,
         wind_vec: Sequence[float] | None = None,
@@ -1672,6 +1934,15 @@ class WorldAndNaturalRLPort:
             tactile=tactile,
             head_dust=head_dust,
             wind_vec=wind_vec,
+        )
+        bm_info = self._step_bristle_somatosensory_1ms(
+            engine,
+            bristle_touch=bristle_touch,
+            tactile=tactile,
+            head_dust=head_dust,
+            abdomen_dust=abdomen_dust,
+            thorax_dust=thorax_dust,
+            wing_dust=wing_dust,
         )
         rl_info = self._step_gustation_pheromones_and_rl_1ms(
             engine,
@@ -1715,6 +1986,7 @@ class WorldAndNaturalRLPort:
         return {
             **olf_info,
             **th_info,
+            **bm_info,
             **rl_info,
             "n_custom_current_targets": n_custom,
         }

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "flynet"
-version = "1.4.0"
+version = "1.5.0"
 description = "Biologically grounded whole-organism adult Drosophila melanogaster (MaleCNS v1.0) spiking & graded connectome simulator with plug-and-play sensory, RL, optogenetic, and 3D biomechanical ports."
 readme = "README.md"
 requires-python = ">=3.10"

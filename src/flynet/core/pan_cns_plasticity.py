@@ -34,8 +34,11 @@ from typing import Any, Final
 import numpy as np
 import torch
 
+from flynet.core.malecns_engine import _EPG_WEDGE_ORDER
+
 _ER_COMPASS_RE: Final[re.Pattern[str]] = re.compile(r"^ER(?:1|2|3|4|6)(?:$|[_a-zA-Z])", re.IGNORECASE)
 _ER_TYPE_RE: Final[re.Pattern[str]] = _ER_COMPASS_RE  # Backward-compat alias (excludes ER5 sleep homeostat & ExR!)
+_PB_GLOM_RE: Final[re.Pattern[str]] = re.compile(r"_([LR][1-9])(?:_|$)")
 _ALLN_TYPE_RE: Final[re.Pattern[str]] = re.compile(
     r"^(?:lLN|l2LN|vLN|v2LN|il3LN|AL[-_]?LN|ALLN|ALIN|LN60\b)",
     re.IGNORECASE,
@@ -123,11 +126,24 @@ PAN_CNS_PLASTICITY_DEFAULTS: Final[dict[str, float]] = {
     "fb_rate_half_hz": 22.0,
     "fb_k_goal_s": 4.20,
     "fb_norm_alpha": 0.35,
-    "pfn_vel_gain_ns": 2.80,
-    "pfnv_vel_gain_ns": 6.02,       # 2.15x PFNd gain compensating 20 PFNv vs 40 PFNd -> hDeltaB EM ratio!
+    "pfn_vel_gain_ns": 3.20,
+    "pfnv_vel_gain_ns": 6.40,       # Compensates 20 PFNv vs 40 PFNd -> hDeltaB EM ratio
     "pfn_base_carrier_ns": 0.35,    # Resting PFN carrier tone enabling stationary compass phase readout
+    "hdeltab_phasor_gain_ns": 3.80, # 4-quadrant PFNd/PFNv -> hDeltaB world-centric travel vector drive
     "pi_tau_s": 300.0,              # Fan-Shaped Body path-integration memory decay (Stone et al. 2017)
-    "pi_fc2_homing_gain_ns": 2.85,  # Context-gated -H/||H|| homing projection onto FC2 goal columns
+    "pi_food_tau_s": 45.0,          # Post-sucrose local-search memory decay (Kim & Dickinson 2017)
+    "pi_excursion_thresh": 0.28,    # Normalized excursion radius (~7 mm) arming automatic homing
+    "pi_fc2_homing_gain_ns": 4.20,  # Context-gated -H/||H|| homing projection onto FC2 goal columns
+    # 4b. CX PFL3_L/R Cosine Goal Comparator & PFL2 180-deg Anti-Goal Brake (Pires 2024; Westeinde 2024)
+    "pfl_tau_rate_ms": 20.0,
+    "pfl3_coinc_gain_ns": 4.20,
+    "pfl2_coinc_gain_ns": 5.20,
+    "pfl3_lal_gain_ns": 3.40,
+    "pfl3_steer_gain_ns": 4.80,
+    "pfl3_contra_glucl_ns": 3.50,
+    "pfl2_dna03_gain_ns": 6.20,
+    "pfl2_fwd_brake_ns": 6.00,
+    "pfl2_turn_gain_boost": 0.90,
     # 5. Mushroom Body `KC -> APL` `Dop2R`-Gated Associative LTD (Liu & Davis 2009)
     "ka_w_min": 0.45,
     "ka_w_max": 1.25,
@@ -204,6 +220,10 @@ class PanCNSPlasticity:
         self._q_vnc_pre = q_ms(params["vnc_tau_pre_ms"])
         self._q_vnc_ca = q_ms(params["vnc_tau_ca_ms"])
         self._q_fb_trace = q_ms(params["fb_tau_trace_ms"])
+        self._q_pfl_rate = q_ms(params["pfl_tau_rate_ms"])
+        self._q_pi_zero = q_ms(25.0)
+        self._q_pi_food_charge = q_ms(20.0)
+        self._q_pi_food_decay = math.exp(-(self.dt_ms * 1e-3) / max(1.0, float(params["pi_food_tau_s"])))
 
         dev = self.device
         dtype = torch.float32
@@ -259,6 +279,11 @@ class PanCNSPlasticity:
 
         # Home-vector allocentric path-integration trace across `hDeltaB` / `FC2` columns
         self.home_vec_xy = torch.zeros(2, dtype=dtype, device=dev)
+        # Live filtered firing rates (Hz) for `[PFL3_L, PFL3_R, PFL2]` and sucrose homing `[memory, active]`
+        self.pfl_rates_3 = torch.zeros(3, dtype=dtype, device=dev)
+        self.pi_food_state = torch.zeros(2, dtype=dtype, device=dev)
+        self._zero_scalar = torch.zeros((), dtype=dtype, device=dev)
+        self._one_scalar = torch.ones((), dtype=dtype, device=dev)
 
         self._last_cx_gate: float = float(params["cx_gate_base"])
         self._last_cx_gate_t: torch.Tensor | None = None
@@ -567,22 +592,144 @@ class PanCNSPlasticity:
             self.hdeltab_global_i = torch.from_numpy(hdb_np).to(device=dev, dtype=torch.long)
             self.hdeltab_cos = torch.from_numpy(np.cos(hdb_angles)).to(device=dev, dtype=torch.float32)
             self.hdeltab_sin = torch.from_numpy(np.sin(hdb_angles)).to(device=dev, dtype=torch.float32)
+            if np.any(hdb_cols >= 1):
+                u_cols, u_cnts = np.unique(hdb_cols, return_counts=True)
+                cnt_map = dict(zip(u_cols.tolist(), u_cnts.tolist()))
+                w_col = np.array([1.0 / float(cnt_map[int(c)]) for c in hdb_cols], dtype=np.float32)
+            else:
+                w_col = np.ones(len(hdb_np), dtype=np.float32)
+            self.hdeltab_col_w = torch.from_numpy(w_col).to(device=dev, dtype=torch.float32)
         else:
             self.hdeltab_col_ids_np = np.zeros(0, dtype=np.int64)
             self.hdeltab_angles_np = np.zeros(0, dtype=np.float32)
             self.hdeltab_global_i = torch.zeros(0, dtype=torch.long, device=dev)
             self.hdeltab_cos = torch.zeros(0, dtype=torch.float32, device=dev)
             self.hdeltab_sin = torch.zeros(0, dtype=torch.float32, device=dev)
+            self.hdeltab_col_w = torch.zeros(0, dtype=torch.float32, device=dev)
 
         # Translational velocity basis populations `PFNd_L/R`, `PFNv_L/R` & Airflow vector `PFNa_L/R -> hDeltaC -> FC2`
-        self.pfnd_l = torch.from_numpy(np.asarray(engine.resolve_indices("PFNd", side="left"), dtype=np.int64)).to(device=dev, dtype=torch.long)
-        self.pfnd_r = torch.from_numpy(np.asarray(engine.resolve_indices("PFNd", side="right"), dtype=np.int64)).to(device=dev, dtype=torch.long)
-        self.pfnv_l = torch.from_numpy(np.asarray(engine.resolve_indices("PFNv", side="left"), dtype=np.int64)).to(device=dev, dtype=torch.long)
-        self.pfnv_r = torch.from_numpy(np.asarray(engine.resolve_indices("PFNv", side="right"), dtype=np.int64)).to(device=dev, dtype=torch.long)
+        pfnd_l_np = np.asarray(engine.resolve_indices("PFNd", side="left"), dtype=np.int64)
+        pfnd_r_np = np.asarray(engine.resolve_indices("PFNd", side="right"), dtype=np.int64)
+        pfnv_l_np = np.asarray(engine.resolve_indices("PFNv", side="left"), dtype=np.int64)
+        pfnv_r_np = np.asarray(engine.resolve_indices("PFNv", side="right"), dtype=np.int64)
+        self.pfnd_l = torch.from_numpy(pfnd_l_np).to(device=dev, dtype=torch.long)
+        self.pfnd_r = torch.from_numpy(pfnd_r_np).to(device=dev, dtype=torch.long)
+        self.pfnv_l = torch.from_numpy(pfnv_l_np).to(device=dev, dtype=torch.long)
+        self.pfnv_r = torch.from_numpy(pfnv_r_np).to(device=dev, dtype=torch.long)
         self.pfna_l = torch.from_numpy(np.asarray(engine.resolve_indices("PFNa", side="left"), dtype=np.int64)).to(device=dev, dtype=torch.long)
         self.pfna_r = torch.from_numpy(np.asarray(engine.resolve_indices("PFNa", side="right"), dtype=np.int64)).to(device=dev, dtype=torch.long)
         self.lnoa_l = torch.from_numpy(np.asarray(engine.resolve_indices("LNOa", side="left"), dtype=np.int64)).to(device=dev, dtype=torch.long)
         self.lnoa_r = torch.from_numpy(np.asarray(engine.resolve_indices("LNOa", side="right"), dtype=np.int64)).to(device=dev, dtype=torch.long)
+
+        def _extract_pb_angles(idx_arr: np.ndarray) -> np.ndarray:
+            if len(idx_arr) == 0:
+                return np.zeros(0, dtype=np.float32)
+            out_ang = np.empty(len(idx_arr), dtype=np.float32)
+            for k_i, g_i in enumerate(idx_arr):
+                m_pb = _PB_GLOM_RE.search(str(inst_list[int(g_i)]))
+                w_id = _EPG_WEDGE_ORDER.get(m_pb.group(1), k_i % 16) if m_pb else (k_i % 16)
+                out_ang[k_i] = float(-math.pi + (2.0 * math.pi * w_id) / 16.0)
+            return out_ang
+
+        # Precompute GPU PB & wedge-balanced shifted 4-quadrant basis unit vectors for PFNd_L/R & PFNv_L/R
+        for attr_base, idx_arr, delta_deg in (
+            ("pfnd_l", pfnd_l_np, -45.0),
+            ("pfnd_r", pfnd_r_np, +45.0),
+            ("pfnv_l", pfnv_l_np, +135.0),
+            ("pfnv_r", pfnv_r_np, -135.0),
+        ):
+            pb_ang = _extract_pb_angles(idx_arr)
+            sh_ang = pb_ang + math.radians(delta_deg)
+            if len(pb_ang) > 0:
+                ang_bins = np.round(np.degrees(pb_ang), 1)
+                u_b, u_c = np.unique(ang_bins, return_counts=True)
+                b_map = dict(zip(u_b.tolist(), u_c.tolist()))
+                w_pb = np.array([1.0 / float(b_map[float(b)]) for b in ang_bins], dtype=np.float32)
+                w_pb /= max(float(w_pb.sum()), 1e-6)
+            else:
+                w_pb = np.zeros(0, dtype=np.float32)
+            setattr(self, f"{attr_base}_pb_cos", torch.from_numpy(np.cos(pb_ang).astype(np.float32)).to(device=dev))
+            setattr(self, f"{attr_base}_pb_sin", torch.from_numpy(np.sin(pb_ang).astype(np.float32)).to(device=dev))
+            setattr(self, f"{attr_base}_sh_cos", torch.from_numpy((np.cos(sh_ang) * w_pb).astype(np.float32)).to(device=dev))
+            setattr(self, f"{attr_base}_sh_sin", torch.from_numpy((np.sin(sh_ang) * w_pb).astype(np.float32)).to(device=dev))
+
+        # CX Goal-Heading Steering Comparator (`PFL3_L/R`, `PFL2`) & Premotor/DN Targets
+        pfl3_l_np = np.asarray(engine.resolve_indices("PFL3", side="left"), dtype=np.int64)
+        pfl3_r_np = np.asarray(engine.resolve_indices("PFL3", side="right"), dtype=np.int64)
+        pfl2_np = np.asarray(engine.resolve_indices("PFL2"), dtype=np.int64)
+        self.pfl3_l = torch.from_numpy(pfl3_l_np).to(device=dev, dtype=torch.long)
+        self.pfl3_r = torch.from_numpy(pfl3_r_np).to(device=dev, dtype=torch.long)
+        self.pfl2_global_i = torch.from_numpy(pfl2_np).to(device=dev, dtype=torch.long)
+
+        pfl3_l_pb = _extract_pb_angles(pfl3_l_np)
+        pfl3_r_pb = _extract_pb_angles(pfl3_r_np)
+        pfl2_pb = _extract_pb_angles(pfl2_np)
+        pfl3_l_fb, _ = _extract_fb_column_angles(pfl3_l_np, 9)
+        pfl3_r_fb, _ = _extract_fb_column_angles(pfl3_r_np, 9)
+        pfl2_fb, _ = _extract_fb_column_angles(pfl2_np, 9)
+
+        # Auto-calibrate exact PB-vs-FB zero-point offset (~+10.54 deg) without altering `fc2_angles_np`
+        if len(pfl3_l_np) > 0 and len(pfl3_r_np) > 0:
+            diff_l = pfl3_l_pb - pfl3_l_fb
+            diff_r = pfl3_r_pb - pfl3_r_fb
+            mu_l = math.atan2(float(np.mean(np.sin(diff_l))), float(np.mean(np.cos(diff_l))))
+            mu_r = math.atan2(float(np.mean(np.sin(diff_r))), float(np.mean(np.cos(diff_r))))
+            phi_align = 0.5 * (mu_l + mu_r)
+        else:
+            phi_align = 0.0
+        self.pfl_pb_fb_align_rad: float = float(phi_align)
+
+        for attr_base, pb_raw, fb_raw, idx_arr in (
+            ("pfl3_l", pfl3_l_pb, pfl3_l_fb, pfl3_l_np),
+            ("pfl3_r", pfl3_r_pb, pfl3_r_fb, pfl3_r_np),
+            ("pfl2", pfl2_pb, pfl2_fb, pfl2_np),
+        ):
+            pb_al = (pb_raw - phi_align).astype(np.float32)
+            setattr(self, f"{attr_base}_pb_cos", torch.from_numpy(np.cos(pb_al).astype(np.float32)).to(device=dev))
+            setattr(self, f"{attr_base}_pb_sin", torch.from_numpy(np.sin(pb_al).astype(np.float32)).to(device=dev))
+            setattr(self, f"{attr_base}_fb_cos", torch.from_numpy(np.cos(fb_raw).astype(np.float32)).to(device=dev))
+            setattr(self, f"{attr_base}_fb_sin", torch.from_numpy(np.sin(fb_raw).astype(np.float32)).to(device=dev))
+            if len(idx_arr) > 0:
+                _, col_ids_p = _extract_fb_column_angles(idx_arr, 9)
+                if np.any(col_ids_p >= 1):
+                    u_cp, c_cp = np.unique(col_ids_p, return_counts=True)
+                    cm_p = dict(zip(u_cp.tolist(), c_cp.tolist()))
+                    w_p = np.array([1.0 / float(cm_p[int(c)]) for c in col_ids_p], dtype=np.float32)
+                else:
+                    w_p = np.ones(len(idx_arr), dtype=np.float32)
+                w_p /= max(float(w_p.sum()), 1e-6)
+            else:
+                w_p = np.zeros(0, dtype=np.float32)
+            setattr(self, f"{attr_base}_col_w", torch.from_numpy(w_p).to(device=dev, dtype=torch.float32))
+
+        def _res_t(q: str, side: str | None = None) -> torch.Tensor:
+            arr = np.asarray(engine.resolve_indices(q, side=side), dtype=np.int64)
+            return torch.from_numpy(arr).to(device=dev, dtype=torch.long)
+
+        def _union_t(*queries: tuple[str, str | None]) -> torch.Tensor:
+            parts = [np.asarray(engine.resolve_indices(q, side=sd), dtype=np.int64) for q, sd in queries]
+            non_empty = [a for a in parts if len(a) > 0]
+            if not non_empty:
+                return torch.zeros(0, dtype=torch.long, device=dev)
+            return torch.from_numpy(np.unique(np.concatenate(non_empty))).to(device=dev, dtype=torch.long)
+
+        self.lal010_l = _res_t("LAL010", "left")
+        self.lal010_r = _res_t("LAL010", "right")
+        self.lal121_l = _res_t("LAL121", "left")
+        self.lal121_r = _res_t("LAL121", "right")
+        self.lal126_l = _res_t("LAL126", "left")
+        self.lal126_r = _res_t("LAL126", "right")
+        self.dna02_l = _res_t("DNa02", "left")
+        self.dna02_r = _res_t("DNa02", "right")
+        self.dna01_l = _res_t("DNa01", "left")
+        self.dna01_r = _res_t("DNa01", "right")
+        self.dnb01_l = _res_t("DNb01", "left")
+        self.dnb01_r = _res_t("DNb01", "right")
+        self.dna03_global_i = _res_t("DNa03")
+        dn_fwd_np = np.asarray(t.get("idx_DN_forward", engine.resolve_indices("DN_forward")), dtype=np.int64)
+        self.dn_forward_global_i = torch.from_numpy(dn_fwd_np).to(device=dev, dtype=torch.long)
+        self.steer_l = _union_t(("DNa02", "left"), ("DNa01", "left"), ("DNb01", "left"))
+        self.steer_r = _union_t(("DNa02", "right"), ("DNa01", "right"), ("DNb01", "right"))
 
         hdc_np = np.asarray(engine.resolve_indices("hDeltaC"), dtype=np.int64)
         if len(hdc_np) > 0:
@@ -656,6 +803,22 @@ class PanCNSPlasticity:
         w_sky = float(self.cx_sky_grad_weight[0].item())
         return (float(vals[0]), float(vals[1]), float(vals[2]), w_sky)
 
+    @property
+    def pfl_rates_hz(self) -> tuple[float, float, float]:
+        """Current exponentially filtered `(PFL3_L, PFL3_R, PFL2)` firing rates (Hz)."""
+        vals = self.pfl_rates_3.detach().cpu().tolist()
+        return (float(vals[0]), float(vals[1]), float(vals[2]))
+
+    @property
+    def pi_food_memory(self) -> float:
+        """Current post-sucrose local-search memory trace (`0.0..1.0`)."""
+        return float(self.pi_food_state[0].item())
+
+    @property
+    def pi_homing_active(self) -> bool:
+        """Whether automatic excursion-triggered path-integration homing is latched active."""
+        return bool(float(self.pi_food_state[1].item()) > 0.5)
+
     @torch.no_grad()
     def compute_fc2_goal_heading(self, engine: Any | None = None) -> tuple[float, float]:
         """Decode emergent allocentric goal heading `(goal_rad, goal_strength)` from `FC2` column activity."""
@@ -703,7 +866,7 @@ class PanCNSPlasticity:
         el_hdb = eng.e_l.index_select(0, self.hdeltab_global_i).squeeze(1)
         v_hdb = (eng.v_dend_mV.index_select(0, self.hdeltab_global_i) - el_hdb).clamp_min(0.0)
         sp_hdb = eng.last_spikes.index_select(0, self.hdeltab_global_i) * 15.0
-        act = v_hdb + sp_hdb
+        act = (v_hdb + sp_hdb) * self.hdeltab_col_w
         tot = float(act.sum().item())
         if tot <= 1e-6:
             return 0.0, 0.0
@@ -785,6 +948,8 @@ class PanCNSPlasticity:
         self.fbe_r_post.zero_()
         self.ka_r_pre.zero_()
         self.home_vec_xy.zero_()
+        self.pfl_rates_3.zero_()
+        self.pi_food_state.zero_()
         self.cx_cue_weights[0] = 1.0
         self.cx_cue_weights[1] = 0.0
         self.cx_cue_weights[2] = 0.0
@@ -793,6 +958,8 @@ class PanCNSPlasticity:
         self.cx_bump_phase_est[0] = 1.0
         self.cx_bump_phase_est[1] = 0.0
         self.pfna_wind_vec_allo.zero_()
+        self.pfl_rates_3.zero_()
+        self.pi_food_state.zero_()
         self._cx_bump_seeded = False
         self._wind_ref_rad = None
         self.cx_rng.manual_seed(self._cx_seed)
@@ -826,6 +993,7 @@ class PanCNSPlasticity:
         v_fwd: float = 0.0,
         v_lat: float = 0.0,
         homing_gate: float = 0.0,
+        sugar_input: float = 0.0,
         visual_contrast: float | None = None,
         visual_landmark_rad: float | None = None,
         sky_pol_degree: float | None = None,
@@ -1103,59 +1271,225 @@ class PanCNSPlasticity:
             else:
                 self.pfna_wind_vec_allo.mul_(q_w)
 
-        # Exact Lyu, Abbott & Maimon (Nature 2022) & Lu et al. (Nature 2022) 4-basis body-to-world rotation drives:
-        #   - PFNd_L: +45 deg (forward-ipsilateral L)   -> +v_fwd + v_lat
-        #   - PFNd_R: -45 deg (forward-ipsilateral R)   -> +v_fwd - v_lat
-        #   - PFNv_L: -135 deg (backward-CONTRALATERAL R, paired w/ hDeltaB +180 deg shift!) -> -v_fwd - v_lat
-        #   - PFNv_R: +135 deg (backward-CONTRALATERAL L, paired w/ hDeltaB +180 deg shift!) -> -v_fwd + v_lat
+        # 4-Quadrant Heading-Modulated `PFNd/PFNv -> hDeltaB` Velocity Integration, CW-Consistent Path Integration,
+        # Sucrose-Drop Origin Re-Zeroing & `PFL3_L/R` / `PFL2` Goal-Heading Steering (Zero-Sync GPU Phasors)
         if eng is not None:
+            z0 = self._zero_scalar
+            o1 = self._one_scalar
+            rs = self._rate_scale_hz
+            sp_1d_live = eng.last_spikes
+
+            # Pure-GPU EPG unit phasor `(ec, es)` and strength gate `g_e` (zero `.item()` host syncs!)
+            if self.epg_global_i.numel() > 0 and hasattr(eng, "_epg_trace"):
+                epg_act_g = eng._epg_trace
+                epg_tot_g = epg_act_g.sum()
+                epg_safe_g = epg_tot_g.clamp_min(1e-6)
+                ex_g = (epg_act_g * self.epg_cos).sum() / epg_safe_g
+                ey_g = (epg_act_g * self.epg_sin).sum() / epg_safe_g
+                e_str_g = torch.hypot(ex_g, ey_g)
+                e_norm_g = e_str_g.clamp_min(1e-6)
+                ec_g = ex_g / e_norm_g
+                es_g = ey_g / e_norm_g
+                has_epg_g = (epg_tot_g > 1e-6) & (e_str_g > 1e-5)
+                ec_hd = torch.where(has_epg_g, ec_g, o1)
+                es_hd = torch.where(has_epg_g, es_g, z0)
+                g_e = ((e_str_g - 0.15) / 0.30).clamp(0.0, 1.0) * (epg_tot_g > 0.15).to(torch.float32)
+            else:
+                ec_g = z0
+                es_g = z0
+                ec_hd = o1
+                es_hd = z0
+                g_e = z0
+
+            # Lyu, Abbott & Maimon (Nature 2022) & Lu et al. (Nature 2022):
+            # Heading-modulated 4-quadrant `PFNd_L/R` (+45/-45 deg) & `PFNv_L/R` (-135/+135 deg) -> `hDeltaB`
             g_pfn_base = float(p.get("pfn_base_carrier_ns", 0.35))
-            moving = (abs(v_fwd) > 1e-4) or (abs(v_lat) > 1e-4)
+            v_fwd_f = float(v_fwd)
+            v_lat_f = float(v_lat)
+            moving = (abs(v_fwd_f) > 1e-4) or (abs(v_lat_f) > 1e-4)
             if moving:
                 vg_d = float(p["pfn_vel_gain_ns"])
-                vg_v = float(p.get("pfnv_vel_gain_ns", 2.15 * vg_d))
-                proj_p45 = 0.70710678 * (v_fwd + v_lat)
-                proj_m45 = 0.70710678 * (v_fwd - v_lat)
+                vg_v = float(p.get("pfnv_vel_gain_ns", 2.0 * vg_d))
+                proj_p45 = 0.70710678 * (v_fwd_f + v_lat_f)
+                proj_m45 = 0.70710678 * (v_fwd_f - v_lat_f)
 
-                g_dl = min(5.0, g_pfn_base + vg_d * max(0.0, proj_p45))
-                g_dr = min(5.0, g_pfn_base + vg_d * max(0.0, proj_m45))
-                g_vl = min(5.0, g_pfn_base + vg_v * max(0.0, -proj_p45))
-                g_vr = min(5.0, g_pfn_base + vg_v * max(0.0, -proj_m45))
-                if self.pfnd_l.numel() > 0:
-                    eng.add_external_conductance(self.pfnd_l, g_exc_nS=g_dl)
-                if self.pfnd_r.numel() > 0:
-                    eng.add_external_conductance(self.pfnd_r, g_exc_nS=g_dr)
-                if self.pfnv_l.numel() > 0:
-                    eng.add_external_conductance(self.pfnv_l, g_exc_nS=g_vl)
-                if self.pfnv_r.numel() > 0:
-                    eng.add_external_conductance(self.pfnv_r, g_exc_nS=g_vr)
+                amp_dl = g_pfn_base + vg_d * max(0.0, proj_p45)
+                amp_dr = g_pfn_base + vg_d * max(0.0, proj_m45)
+                amp_vl = g_pfn_base + vg_v * max(0.0, -proj_p45)
+                amp_vr = g_pfn_base + vg_v * max(0.0, -proj_m45)
 
-                speed_2d = math.hypot(v_fwd, v_lat)
-                dt_s_1 = self.dt_ms * 1e-3
+                one_minus_ge = 1.0 - g_e
+                vx_p = z0
+                vy_p = z0
+                has_el_eng = hasattr(eng, "e_l")
+                for idx_q, amp_q, pb_c, pb_s, sh_c, sh_s in (
+                    (self.pfnd_l, amp_dl, self.pfnd_l_pb_cos, self.pfnd_l_pb_sin, self.pfnd_l_sh_cos, self.pfnd_l_sh_sin),
+                    (self.pfnd_r, amp_dr, self.pfnd_r_pb_cos, self.pfnd_r_pb_sin, self.pfnd_r_sh_cos, self.pfnd_r_sh_sin),
+                    (self.pfnv_l, amp_vl, self.pfnv_l_pb_cos, self.pfnv_l_pb_sin, self.pfnv_l_sh_cos, self.pfnv_l_sh_sin),
+                    (self.pfnv_r, amp_vr, self.pfnv_r_pb_cos, self.pfnv_r_pb_sin, self.pfnv_r_sh_cos, self.pfnv_r_sh_sin),
+                ):
+                    if idx_q.numel() == 0:
+                        continue
+                    m_pfn = one_minus_ge + g_e * (pb_c * ec_g + pb_s * es_g).clamp_min(0.0).pow(1.2)
+                    eng.add_external_conductance(idx_q, g_exc_nS=amp_q * m_pfn)
+
+                    # Read live `PFNd/v` activity for axo-axonic / dendritic (+180 deg) `hDeltaB` phasor summation
+                    el_q = eng.e_l.index_select(0, idx_q).squeeze(1) if has_el_eng else -58.0
+                    a_q = ((eng.v_dend_mV.index_select(0, idx_q) - el_q - 1.0) / 15.0).clamp_min(0.0) + 1.5 * sp_1d_live.index_select(0, idx_q)
+                    vx_p = vx_p + (a_q * sh_c).sum()
+                    vy_p = vy_p + (a_q * sh_s).sum()
+
+                if self.hdeltab_global_i.numel() > 0:
+                    v_p_norm = torch.hypot(vx_p, vy_p)
+                    v_p_safe = v_p_norm.clamp_min(1e-6)
+                    vx_u = vx_p / v_p_safe
+                    vy_u = vy_p / v_p_safe
+                    g_h = float(p["hdeltab_phasor_gain_ns"]) * (v_p_norm / (v_p_norm + 0.15)) * g_e
+                    cos_h = vx_u * self.hdeltab_cos + vy_u * self.hdeltab_sin
+                    eng.add_external_conductance(
+                        self.hdeltab_global_i,
+                        g_exc_nS=g_h * cos_h.clamp_min(0.0).pow(1.4),
+                        g_inh_nS=(1.8 * g_h) * (-cos_h).clamp_min(0.0),
+                    )
+
+                # CW-consistent CX path integration fused with live `hDeltaB` traveling direction (zero `.item()`!)
+                speed_2d = math.hypot(v_fwd_f, v_lat_f)
                 tau_pi = max(10.0, float(p.get("pi_tau_s", 300.0)))
-                tr_rad, tr_str = self.compute_hdeltab_travel_heading(eng)
-                hd_rad, _ = eng.compute_cx_compass()
-                vx_comp = v_fwd * math.cos(hd_rad) - v_lat * math.sin(hd_rad)
-                vy_comp = v_fwd * math.sin(hd_rad) + v_lat * math.cos(hd_rad)
-                if tr_str > 0.02:
-                    w_hdb = min(1.0, tr_str / 0.12)
-                    vx_allo = w_hdb * (speed_2d * math.cos(tr_rad)) + (1.0 - w_hdb) * vx_comp
-                    vy_allo = w_hdb * (speed_2d * math.sin(tr_rad)) + (1.0 - w_hdb) * vy_comp
+                vx_comp = v_fwd_f * ec_hd + v_lat_f * es_hd
+                vy_comp = v_fwd_f * es_hd - v_lat_f * ec_hd
+                if self.hdeltab_global_i.numel() > 0:
+                    el_hdb = eng.e_l.index_select(0, self.hdeltab_global_i).squeeze(1) if has_el_eng else -58.0
+                    a_hdb = ((eng.v_dend_mV.index_select(0, self.hdeltab_global_i) - el_hdb).clamp_min(0.0) + 15.0 * sp_1d_live.index_select(0, self.hdeltab_global_i)) * self.hdeltab_col_w
+                    tot_hdb = a_hdb.sum()
+                    tot_hdb_safe = tot_hdb.clamp_min(1e-6)
+                    hx_tr = (a_hdb * self.hdeltab_cos).sum() / tot_hdb_safe
+                    hy_tr = (a_hdb * self.hdeltab_sin).sum() / tot_hdb_safe
+                    tr_str = torch.hypot(hx_tr, hy_tr) * (tot_hdb > 1e-6).to(torch.float32)
+                    tr_norm = tr_str.clamp_min(1e-6)
+                    w_hdb = ((tr_str - 0.12) / 0.35).clamp(0.0, 0.60)
+                    vx_allo = w_hdb * (speed_2d * (hx_tr / tr_norm)) + (1.0 - w_hdb) * vx_comp
+                    vy_allo = w_hdb * (speed_2d * (hy_tr / tr_norm)) + (1.0 - w_hdb) * vy_comp
                 else:
                     vx_allo, vy_allo = vx_comp, vy_comp
-                self.home_vec_xy[0] = self.home_vec_xy[0] * (1.0 - dt_s_1 / tau_pi) + vx_allo * dt_s_1
-                self.home_vec_xy[1] = self.home_vec_xy[1] * (1.0 - dt_s_1 / tau_pi) + vy_allo * dt_s_1
+                self.home_vec_xy.mul_(1.0 - dt_s_1 / tau_pi).add_(torch.stack((vx_allo, vy_allo)), alpha=dt_s_1)
 
-            # Context-gated path-integration homing projection `-H / ||H||` onto FC2 goal-heading columns!
-            eta_home = max(0.0, min(1.0, float(homing_gate)))
-            if eta_home > 1e-4 and self.fc2_global_i.numel() > 0:
-                hx = float(self.home_vec_xy[0].item())
-                hy = float(self.home_vec_xy[1].item())
-                h_norm = math.hypot(hx, hy)
-                if h_norm > 1e-5:
-                    g_pi = eta_home * float(p.get("pi_fc2_homing_gain_ns", 2.85)) * math.tanh(h_norm / 0.25)
-                    proj_home = torch.clamp(-(hx * self.fc2_cos + hy * self.fc2_sin) / h_norm, min=0.0)
-                    eng.add_external_conductance(self.fc2_global_i, g_exc_nS=g_pi * proj_home)
+            # Sucrose-drop origin re-zeroing (Behbahani et al. 2021) & automatic excursion homing (Kim & Dickinson 2017)
+            sugar_f = max(0.0, float(sugar_input))
+            if sugar_f >= 0.25:
+                self.home_vec_xy.mul_(self._q_pi_zero)
+                self.pi_food_state[0].mul_(self._q_pi_food_charge).add_(1.0 - self._q_pi_food_charge)
+                self.pi_food_state[1].zero_()
+            else:
+                self.pi_food_state[0].mul_(self._q_pi_food_decay)
+
+            h_norm = torch.hypot(self.home_vec_xy[0], self.home_vec_xy[1])
+            mem_food = self.pi_food_state[0]
+            act_prev = self.pi_food_state[1]
+            ex_thresh = float(p["pi_excursion_thresh"])
+            if sugar_f < 0.05:
+                arm_home = (mem_food > 0.15) & (h_norm >= ex_thresh)
+                disarm_home = (h_norm < 0.06) | (mem_food <= 0.15)
+                act_next = torch.where(disarm_home, z0, torch.where(arm_home, o1, act_prev))
+                self.pi_food_state[1] = act_next
+                sig_ex = torch.sigmoid((h_norm - ex_thresh) / 0.06)
+                sig_hold = torch.sigmoid((h_norm - 0.06) / 0.04)
+                pi_homing_auto = torch.where(act_next > 0.5, torch.maximum(sig_ex, sig_hold), z0)
+            else:
+                self.pi_food_state[1].zero_()
+                pi_homing_auto = z0
+
+            eta_ext = max(0.0, min(1.0, float(homing_gate)))
+            eta_home = torch.clamp(mem_food * pi_homing_auto, min=eta_ext, max=1.0)
+            if self.fc2_global_i.numel() > 0:
+                h_safe = h_norm.clamp_min(1e-6)
+                g_pi = eta_home * float(p["pi_fc2_homing_gain_ns"]) * torch.tanh(h_norm / 0.25) * (h_norm > 1e-5).to(torch.float32)
+                proj_home = (-(self.home_vec_xy[0] * self.fc2_cos + self.home_vec_xy[1] * self.fc2_sin) / h_safe).clamp_min(0.0)
+                eng.add_external_conductance(self.fc2_global_i, g_exc_nS=g_pi * proj_home)
+
+            # Live `PFL3_L/R` Cosine Goal Comparator & `PFL2` 180-deg Anti-Goal Brake -> `LAL010` / `DNa02` / `DNa03` / `DN_forward`
+            q_pfl = self._q_pfl_rate
+            r_l_now = (sp_1d_live.index_select(0, self.pfl3_l) * self.pfl3_l_col_w).sum() * rs if self.pfl3_l.numel() > 0 else z0
+            r_r_now = (sp_1d_live.index_select(0, self.pfl3_r) * self.pfl3_r_col_w).sum() * rs if self.pfl3_r.numel() > 0 else z0
+            r_2_now = sp_1d_live.index_select(0, self.pfl2_global_i).mean() * rs if self.pfl2_global_i.numel() > 0 else z0
+            self.pfl_rates_3.mul_(q_pfl).add_(torch.stack((r_l_now, r_r_now, r_2_now)), alpha=1.0 - q_pfl)
+
+            if self.fc2_global_i.numel() > 0:
+                el_fc2_g = eng.e_l.index_select(0, self.fc2_global_i).squeeze(1) if hasattr(eng, "e_l") else -58.0
+                vd_fc2_g = eng.v_dend_mV.index_select(0, self.fc2_global_i)
+                sp_fc2_g = sp_1d_live.index_select(0, self.fc2_global_i) * 15.0
+                a_fc2_g = (vd_fc2_g - (el_fc2_g + 2.0)).clamp_min(0.0) + sp_fc2_g
+                fc2_tot_g = a_fc2_g.sum()
+                fc2_safe_g = fc2_tot_g.clamp_min(1e-6)
+                fx_g = (a_fc2_g * self.fc2_cos).sum() / fc2_safe_g
+                fy_g = (a_fc2_g * self.fc2_sin).sum() / fc2_safe_g
+                f_str_g = torch.hypot(fx_g, fy_g)
+                f_norm_g = f_str_g.clamp_min(1e-6)
+                fc_g = fx_g / f_norm_g
+                fs_g = fy_g / f_norm_g
+                # Supra-resting goal gate excludes passive E_L equilibration & weak hDeltaB->FC2 walk spillover (`0.0` no-goal drift!)
+                a_fc2_sup = (vd_fc2_g - (el_fc2_g + 6.0)).clamp_min(0.0) + sp_fc2_g
+                fc2_sup_vec = torch.hypot((a_fc2_sup * self.fc2_cos).sum(), (a_fc2_sup * self.fc2_sin).sum())
+                g_f = (
+                    ((f_str_g - 0.15) / 0.35).clamp(0.0, 1.0)
+                    * (fc2_tot_g > 1.0).to(torch.float32)
+                    * ((fc2_sup_vec - 120.0) / 150.0).clamp(0.0, 1.0)
+                )
+                gamma_goal = g_e * g_f
+
+                g_pfl3_k = float(p["pfl3_coinc_gain_ns"]) * gamma_goal
+                if self.pfl3_l.numel() > 0:
+                    u_l3 = 0.5 * ((self.pfl3_l_pb_cos * ec_g + self.pfl3_l_pb_sin * es_g) + (self.pfl3_l_fb_cos * fc_g + self.pfl3_l_fb_sin * fs_g))
+                    eng.add_external_conductance(
+                        self.pfl3_l,
+                        g_exc_nS=g_pfl3_k * (u_l3 - 0.22).clamp_min(0.0).pow(1.6),
+                        g_inh_nS=(1.8 * gamma_goal) * (-u_l3).clamp_min(0.0),
+                    )
+                if self.pfl3_r.numel() > 0:
+                    u_r3 = 0.5 * ((self.pfl3_r_pb_cos * ec_g + self.pfl3_r_pb_sin * es_g) + (self.pfl3_r_fb_cos * fc_g + self.pfl3_r_fb_sin * fs_g))
+                    eng.add_external_conductance(
+                        self.pfl3_r,
+                        g_exc_nS=g_pfl3_k * (u_r3 - 0.22).clamp_min(0.0).pow(1.6),
+                        g_inh_nS=(1.8 * gamma_goal) * (-u_r3).clamp_min(0.0),
+                    )
+                if self.pfl2_global_i.numel() > 0:
+                    g_pfl2_k = float(p["pfl2_coinc_gain_ns"]) * gamma_goal
+                    u_p2 = 0.5 * ((self.pfl2_pb_cos * ec_g + self.pfl2_pb_sin * es_g) + (self.pfl2_fb_cos * fc_g + self.pfl2_fb_sin * fs_g))
+                    eng.add_external_conductance(
+                        self.pfl2_global_i,
+                        g_exc_nS=g_pfl2_k * (u_p2 - 0.32).clamp_min(0.0).pow(1.8),
+                        g_inh_nS=(1.8 * gamma_goal) * (-u_p2).clamp_min(0.0),
+                    )
+
+                # Live `PFL3_L/R` & `PFL2` spike-rate driven premotor steering (`LAL010`, `DNa02/01/DNb01`, `DNa03`, `DN_forward`)
+                d_pfl3 = (self.pfl_rates_3[0] - self.pfl_rates_3[1]) / 20.0
+                u_r_steer = gamma_goal * (d_pfl3 - 0.05).clamp(0.0, 1.6)
+                u_l_steer = gamma_goal * (-d_pfl3 - 0.05).clamp(0.0, 1.6)
+                u_2_anti = gamma_goal * ((self.pfl_rates_3[2] - 2.0) / 22.0).clamp(0.0, 1.5)
+                g_turn_amp = 1.0 + float(p["pfl2_turn_gain_boost"]) * u_2_anti
+
+                lal_k = float(p["pfl3_lal_gain_ns"])
+                steer_k = float(p["pfl3_steer_gain_ns"])
+                glucl_k = float(p["pfl3_contra_glucl_ns"])
+                if self.lal010_r.numel() > 0:
+                    eng.add_external_conductance(self.lal010_r, g_exc_nS=lal_k * u_r_steer + 1.0 * u_2_anti)
+                if self.lal010_l.numel() > 0:
+                    eng.add_external_conductance(self.lal010_l, g_exc_nS=lal_k * u_l_steer + 1.0 * u_2_anti)
+                if self.steer_r.numel() > 0:
+                    eng.add_external_conductance(
+                        self.steer_r,
+                        g_exc_nS=steer_k * g_turn_amp * u_r_steer,
+                        g_glucl_nS=glucl_k * u_l_steer,
+                    )
+                if self.steer_l.numel() > 0:
+                    eng.add_external_conductance(
+                        self.steer_l,
+                        g_exc_nS=steer_k * g_turn_amp * u_l_steer,
+                        g_glucl_nS=glucl_k * u_r_steer,
+                    )
+                if self.dna03_global_i.numel() > 0:
+                    eng.add_external_conductance(self.dna03_global_i, g_exc_nS=float(p["pfl2_dna03_gain_ns"]) * u_2_anti)
+                if self.dn_forward_global_i.numel() > 0:
+                    eng.add_external_conductance(self.dn_forward_global_i, g_inh_nS=float(p["pfl2_fwd_brake_ns"]) * u_2_anti)
 
         if self._frozen:
             self._last_metrics["updated"] = 0.0
@@ -1512,6 +1846,8 @@ class PanCNSPlasticity:
             "ka_r_pre": self.ka_r_pre.detach().cpu().clone(),
             "ka_mult": self.ka_mult.detach().cpu().clone(),
             "home_vec_xy": self.home_vec_xy.detach().cpu().clone(),
+            "pfl_rates_3": self.pfl_rates_3.detach().cpu().clone(),
+            "pi_food_state": self.pi_food_state.detach().cpu().clone(),
             "meta_step_count": torch.tensor([self._step_count], dtype=torch.int64),
             "meta_update_interval_ms": torch.tensor([self.update_interval_ms], dtype=torch.int64),
             "meta_frozen": torch.tensor([1 if self._frozen else 0], dtype=torch.int64),
@@ -1546,6 +1882,8 @@ class PanCNSPlasticity:
         self.cx_bump_phase_est[0] = 1.0
         self.cx_bump_phase_est[1] = 0.0
         self.pfna_wind_vec_allo.zero_()
+        self.pfl_rates_3.zero_()
+        self.pi_food_state.zero_()
         self._cx_bump_seeded = False
         self._wind_ref_rad = None
         self.cx_rng.manual_seed(self._cx_seed)
@@ -1558,7 +1896,7 @@ class PanCNSPlasticity:
             "vnc_r_pre", "vnc_ca_mn", "vnc_mult",
             "fbi_r_pre", "fbi_r_post", "fbi_mult",
             "fbe_r_pre", "fbe_r_post", "fbe_mult",
-            "ka_r_pre", "ka_mult", "home_vec_xy",
+            "ka_r_pre", "ka_mult", "home_vec_xy", "pfl_rates_3", "pi_food_state",
         )
         for name in tensor_names:
             if name not in state:

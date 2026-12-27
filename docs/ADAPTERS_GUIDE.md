@@ -239,9 +239,9 @@ fly.load("trained_agent.npz")
 
 ---
 
-## 8. Native 3D Ethology Worlds, Dimorphism, Individuality, 3D Spatial Neuromodulation & Physiology (`v1.4.0`)
+## 8. Native 3D Ethology Worlds, Dimorphism, Individuality, 3D Spatial Neuromodulation & Physiology (`v1.5.0`)
 
-`FlyNet v1.4.0` ships built-in closed-loop 3D worlds and physiological controls so you can run multi-sensory navigation, social dyads, population heterogeneity, and wet-lab endocrine/immune experiments with zero external graphics dependencies.
+`FlyNet v1.5.0` ships built-in closed-loop 3D worlds, somatotopic mechanosensory controls, automatic sucrose path-integration homing, and physiological interventions so you can run multi-sensory navigation, social dyads, population heterogeneity, and wet-lab endocrine/immune experiments with zero external graphics dependencies.
 
 ### Closed-Loop 3D Ethology Arena (`FlyArena3D`)
 Combine 4-channel RGB+UV panoramic rendering, 3-ocelli dorsal sky cones, turbulent odor plumes, thermal zones, and looming predators in a single step call (`arena.step_fly(...)`):
@@ -317,6 +317,23 @@ sp_info = fly.deliver_sex_peptide(dose=1.0)
 print(f"SP={sp_info['sex_peptide_level']:.2f}  SAG={sp_info['sag_activity']:.2f}")
 ```
 
+### Somatotopic Bristles (`bristle_touch`), Leg Campaniform Load Feedback (`enable_cs_feedback`) & Automatic Sucrose Path-Integration Homing (`v1.5.0`)
+- **`bristle_touch` (10-site bilateral somatotopic scratching)**: Pass a dict over `eye_head_L/R`, `antenna_L/R`, `notum_L/R`, `wing_margin_L/R`, `abdomen_L/R` (or a `(10,)` float array in `[0, 1]`) directly to `fly.step(bristle_touch=...)` or `SensoryInput(bristle_touch=...)` to evoke fast ipsilateral aimed-leg wipes (`eye/antenna → T1`, `notum → T2`, `wing_margin/abdomen → T3`) with site-specific Corfas–Dudai habituation and heterotypic dishabituation.
+- **`enable_cs_feedback` (Campaniform Sensilla ablation toggle)**: Purified leg `TrCS`/`fCS`/`tiCS` stance load reinforcement and unloading-triggered swing transitions are enabled by default (`fly.body_port.enable_cs_feedback = True`) on `mujoco_treadmill`, `mujoco_terrain`, and `vnc_motor`; set `fly.body_port.enable_cs_feedback = False` to run CS-ablation gait controls.
+- **Automatic Sucrose Path-Integration Homing**: In `FlyArena3D` (or any closed loop delivering `sugar >= 0.25`), sucrose taste automatically re-zeros the Central Complex `home_vec_xy` integrator and charges `res.telemetry.pi_food_memory`. Once the fly walks off-food past the excursion threshold (`||home_vec_xy|| >= 0.28`), `res.telemetry.pi_homing_active` automatically turns `True` and projects the home vector onto `FC2 → PFL3/PFL2 → LAL010/DNa02/DNa03` to steer the fly back to the food origin:
+
+```python
+# Somatotopic single-bristle touch (e.g., left thorax/notum -> ipsilateral T2 aimed wipe)
+res = fly.step(bristle_touch={"notum_L": 0.9})
+
+# Optional Campaniform Sensilla (TrCS/fCS/tiCS) load-feedback ablation toggle
+if hasattr(fly.body_port, "enable_cs_feedback"):
+    fly.body_port.enable_cs_feedback = True  # Set False to ablate stance reinforcement & unloading swing
+
+# Inspect live sucrose path-integration homing telemetry during FlyArena3D foraging
+print(f"pi_food_memory={res.telemetry.pi_food_memory:.3f}  homing={res.telemetry.pi_homing_active}")
+```
+
 ---
 
 ## 9. Performance & Debugging Tips
@@ -327,5 +344,5 @@ print(f"SP={sp_info['sex_peptide_level']:.2f}  SAG={sp_info['sag_activity']:.2f}
   - `kc_active_fraction` should sit around `0.03–0.15` during active sensory input (sparse coding).
   - `pam_reward_da` and `ppl1_aversive_da` confirm your natural reinforcement signals are actually reaching the Mushroom Body.
   - `orb2_ltm_mean` rising after `fly.rest(...)` confirms long-term memory consolidation took place.
-  - `cx_bump_strength` and `cx_heading_rad` confirm the `EPG` heading compass is tracking visual/polarization/wind/skylight orientation.
-  - `er5_slow_wave_hz`, `cibarial_pump_hz`, `nemuri_level`, `jh_hormone`, `hsp70_level`, `chill_coma_paralysis`, `female_receptivity_state`, and `oviposition_drive` expose live `v1.4.0` whole-organism states.
+  - `cx_bump_strength`, `cx_heading_rad`, `pi_food_memory`, and `pi_homing_active` confirm the `EPG` heading compass and automatic sucrose-drop `FC2 → PFL2/PFL3` path-integration homing are active.
+  - `er5_slow_wave_hz`, `cibarial_pump_hz`, `nemuri_level`, `jh_hormone`, `hsp70_level`, `chill_coma_paralysis`, `female_receptivity_state`, and `oviposition_drive` expose live `v1.5.0` whole-organism states (and `res.motor.body_pose` exposes `cs_tr_strain_6`, `cs_ti_unload_6`, `groom_active_zone`, `groom_bout_mode`, and `bristle_scratch_leg_6` on MuJoCo/VNC bodies).

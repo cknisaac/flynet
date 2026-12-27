@@ -935,6 +935,9 @@ class FlyNet:
             zt_mb = self.viscera.circadian_hour if self.viscera is not None else None
             clk_amp = self.viscera.circadian_clock_amplitude if self.viscera is not None else 0.0
             e20_mb = self.viscera.ecdysone_20e if self.viscera is not None else 0.12
+            h_mb = float(self.viscera.hunger_drive) if self.viscera is not None else None
+            dnpf_mb = float(self.viscera.dnpf_level) if self.viscera is not None else None
+            eres_mb = float(self.viscera.energy_reserve) if self.viscera is not None else None
             self.mb.step_1ms(
                 self.engine,
                 atp_ltm_gate=float(atp_g),
@@ -944,6 +947,9 @@ class FlyNet:
                 clock_amp=clk_amp,
                 pdf_occ=float(pdf_v),
                 ecdysone_20e=float(e20_mb),
+                hunger_drive=h_mb,
+                dnpf_level=dnpf_mb,
+                energy_reserve=eres_mb,
             )
 
         if self.pan_plasticity is not None:
@@ -952,6 +958,7 @@ class FlyNet:
                 dishabituate_signal=dishabituate_signal,
                 v_fwd=v_fwd,
                 v_lat=v_lat,
+                sugar_input=sugar_input,
                 visual_contrast=visual_contrast,
                 visual_landmark_rad=visual_landmark_rad,
                 sky_pol_degree=sky_pol_degree,
@@ -1008,6 +1015,7 @@ class FlyNet:
         heat_nociception: float | None = None,
         food_hardness: float | None = None,
         body_dust: np.ndarray | Sequence[float] | float | None = None,
+        bristle_touch: Mapping[str, float] | np.ndarray | Sequence[float] | None = None,
         custom_currents_pA: Mapping[int | str, float] | None = None,
     ) -> FlyStepResult:
         """Advance the whole organism by `step_ms` (`1 ms` biological substeps) and return `FlyStepResult`."""
@@ -1043,6 +1051,7 @@ class FlyNet:
             ("heat_nociception", heat_nociception),
             ("food_hardness", food_hardness),
             ("body_dust", body_dust),
+            ("bristle_touch", bristle_touch),
             ("custom_currents_pA", custom_currents_pA),
         ):
             if v is not None:
@@ -1146,7 +1155,7 @@ class FlyNet:
                     R_head_world=r_head_w,
                 )
 
-            # Live closed-loop cuticular dust -> sensory bristles (head/eye, antennae JO-F, wing margin)
+            # Live closed-loop cuticular dust -> sensory bristles (5 body zones: eyes/head, ant, abdomen, wings, thorax)
             body_dust_live = getattr(self.body_port, "body_dust_5", None)
             if body_dust_live is None:
                 body_dust_live = getattr(self.body_port, "_body_dust_5", None)
@@ -1155,11 +1164,15 @@ class FlyNet:
             if body_dust_live is not None:
                 head_dust_v = float(body_dust_live[0])
                 ant_dust_v = float(body_dust_live[1])
+                abdomen_dust_v = float(body_dust_live[2])
                 wing_dust_v = float(body_dust_live[3])
+                thorax_dust_v = float(body_dust_live[4])
             else:
                 head_dust_v = 0.0
                 ant_dust_v = 0.0
+                abdomen_dust_v = 0.0
                 wing_dust_v = 0.0
+                thorax_dust_v = 0.0
 
             # Active Hopf aristae + 3D 1g graviception + wind adaptation + 5-HT/OA/flight corollary gating!
             sht_lvl = self.mb.dpm_5ht_level if self.mb is not None else 0.0
@@ -1222,7 +1235,10 @@ class FlyNet:
                 per_contact_gate=per_gate,
                 food_hardness=eff_food_hard,
                 head_dust=head_dust_v,
+                abdomen_dust=abdomen_dust_v,
+                thorax_dust=thorax_dust_v,
                 wing_dust=wing_dust_v,
+                bristle_touch=s.bristle_touch,
                 protein_hunger=prot_h,
                 salt_hunger=salt_h,
                 osmolality_mOsm=osm_v,
@@ -1236,6 +1252,10 @@ class FlyNet:
                 custom_currents_pA=s.custom_currents_pA,
             )
             self.opto.step_1ms(self.engine)
+            if hasattr(self.body_port, "set_bristle_touch") and (
+                s.bristle_touch is not None or float(np.max(self.world_port.last_bristle_drive_10)) > 0.0
+            ):
+                self.body_port.set_bristle_touch(self.world_port.last_bristle_drive_10)
             eff_temp_c = float(s.temperature_c) + float(self.opto.optical_heating_delta_c)
 
             # Unified cVA drive from explicit `cva_pheromone`, `cVA`/`DA1` odor stimulus, OR `Or67d/DA1` ORN conductance
@@ -1307,7 +1327,7 @@ class FlyNet:
                 last_pose = motor_out.body_pose
                 self._last_body_pose = last_pose
             self._last_v_fwd = float(np.clip(motor_out.forward * vel_scale, -1.5, 1.5))
-            self._last_v_lat = float(np.clip(motor_out.lateral * vel_scale, -1.5, 1.5))
+            self._last_v_lat = float(np.clip(-motor_out.lateral * vel_scale, -1.5, 1.5))
 
         assert motor_out is not None
         tel_tensors = [total_spikes_t, mbon_app_t, mbon_avd_t] + [dn_sums_t[k] for k in self._dn_telemetry_names]
@@ -1354,7 +1374,7 @@ class FlyNet:
                 atp_gate = self.glia.atp_ltm_gate
             if len(self._idx_dpm) > 0 and dpm_consolidation_drive_nS > 0.0:
                 self.engine.add_external_conductance(
-                    self._idx_dpm, g_exc_nS=float(dpm_consolidation_drive_nS * atp_gate)
+                    self._idx_dpm, g_exc_nS=float(dpm_consolidation_drive_nS * max(0.55, atp_gate))
                 )
             self.opto.step_1ms(self.engine)
             eff_temp_c = 23.0 + float(self.opto.optical_heating_delta_c)
@@ -1445,9 +1465,13 @@ class FlyNet:
         if self.pan_plasticity is not None:
             cx_cue_w = self.pan_plasticity.cx_cue_weights_vis_pol_wind
             pfna_wind_hd = self.pan_plasticity.pfna_wind_heading_rad
+            pi_fmem = float(self.pan_plasticity.pi_food_memory)
+            pi_home_act = bool(self.pan_plasticity.pi_homing_active)
         else:
             cx_cue_w = (1.0, 0.0, 0.0)
             pfna_wind_hd = 0.0
+            pi_fmem = 0.0
+            pi_home_act = False
         soc_mode = self.peptides.social_mode if self.peptides is not None else "idle"
         opto_heat = float(self.opto.optical_heating_delta_c)
         er5_hz = float(self.glia.er5_slow_wave_hz) if self.glia is not None else 0.0
@@ -1502,6 +1526,8 @@ class FlyNet:
             chill_coma_paralysis=coma_val,
             female_receptivity_state=fem_rec,
             oviposition_drive=ovi_drv,
+            pi_food_memory=pi_fmem,
+            pi_homing_active=pi_home_act,
         )
 
     def reset(
@@ -1546,7 +1572,7 @@ class FlyNet:
         eng_sd = self.engine.state_dict()
         arrays: dict[str, np.ndarray] = {
             "meta__schema_version": np.array([2], dtype=np.int32),
-            "meta__flynet_version": np.array(["1.4.0"]),
+            "meta__flynet_version": np.array(["1.5.0"]),
             "meta__preset": np.array([str(eng_sd["preset"])]),
             "meta__sex": np.array([str(self.config.sex)]),
             "meta__num_neurons": np.array([int(eng_sd["num_neurons"])], dtype=np.int64),

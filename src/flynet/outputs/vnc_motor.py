@@ -101,6 +101,35 @@ _HILL_WL = 0.45
 _LEFT_LEGS = np.array([0, 1, 4], dtype=np.int64)   # T1_L, T2_L, T3_L
 _RIGHT_LEGS = np.array([2, 3, 5], dtype=np.int64)  # T1_R, T2_R, T3_R
 PREMOTOR_IN_NAMES_7: tuple[str, ...] = ("IN06B", "IN07B", "IN08A", "IN09A", "IN19A", "IN19B", "IN21A")
+_NON_LEG_CS_PREFIXES: tuple[str, ...] = (
+    "SApp01", "SApp02", "SApp03", "SApp05", "SApp06", "SApp07", "SApp08", "SApp15",
+    "SNpp20", "SNpp24", "SNpp34",
+)
+
+
+def _filter_pure_leg_cs_indices(engine: Any | None, idx: np.ndarray) -> np.ndarray:
+    """Exclude wing/neck/haltere SApp & non-leg SNpp20/24/34 types from leg cs_load (ch7)."""
+    if engine is None or idx.size == 0:
+        return idx
+    cell_types = getattr(engine, "cell_types", None)
+    if cell_types is None:
+        tables = getattr(engine, "tables_np", None)
+        if isinstance(tables, dict):
+            cell_types = tables.get("cell_types", None)
+    if cell_types is None:
+        return idx
+    n_ct = len(cell_types)
+    keep: list[int] = []
+    for raw_i in idx:
+        ii = int(raw_i)
+        if ii < 0 or ii >= n_ct:
+            continue
+        ct_str = str(cell_types[ii])
+        tokens = [tok.strip() for tok in ct_str.split(",") if tok.strip()]
+        if any(tok.startswith(pref) for tok in tokens for pref in _NON_LEG_CS_PREFIXES):
+            continue
+        keep.append(ii)
+    return np.asarray(keep, dtype=np.int64) if keep else np.empty(0, dtype=np.int64)
 
 
 def hill_force_length(l_norm: np.ndarray | float) -> np.ndarray:
@@ -245,11 +274,13 @@ class HeadlessVNCMotorPort:
         engine: Any | None = None,
         octopamine: float = 0.35,
         enable_proprioception: bool = True,
+        enable_cs_feedback: bool = True,
         dt_ms: float = 1.0,
         seed: int = 42,
     ) -> None:
         self.octopamine = float(np.clip(octopamine, 0.0, 1.0))
         self.enable_proprioception = bool(enable_proprioception)
+        self.enable_cs_feedback = bool(enable_cs_feedback)
         self.dt_ms = float(dt_ms)
         self._seed = int(seed)
 
@@ -281,6 +312,8 @@ class HeadlessVNCMotorPort:
         self._in09a_idx_per_leg: list[np.ndarray] = [np.empty(0, dtype=np.int64) for _ in range(6)]
         self._in19a_idx_per_leg: list[np.ndarray] = [np.empty(0, dtype=np.int64) for _ in range(6)]
         self._feco_hook_idx_per_leg: list[np.ndarray] = [np.empty(0, dtype=np.int64) for _ in range(6)]
+        self._leg_cs_idx_per_leg: list[np.ndarray] = [np.empty(0, dtype=np.int64) for _ in range(6)]
+        self._last_gait_assay_metrics: dict[str, Any] = {}
         self._premotor_indices: dict[str, np.ndarray] = {k: np.empty(0, dtype=np.int64) for k in PREMOTOR_IN_NAMES_7}
         self._premotor_rates_hz: dict[str, float] = {k: 0.0 for k in PREMOTOR_IN_NAMES_7}
         self._in09a_rate_hz_6 = np.zeros(6, dtype=np.float64)
@@ -403,6 +436,7 @@ class HeadlessVNCMotorPort:
         sn_idx_parts: list[np.ndarray] = []
         sn_ch_parts: list[np.ndarray] = []
         self._feco_hook_idx_per_leg = [np.empty(0, dtype=np.int64) for _ in range(6)]
+        self._leg_cs_idx_per_leg = [np.empty(0, dtype=np.int64) for _ in range(6)]
         sn_map = engine.get_leg_sn_channels() if hasattr(engine, "get_leg_sn_channels") else {}
         for leg_i, leg in enumerate(LEG_NAMES_6):
             leg_sn = sn_map.get(leg, {}) if isinstance(sn_map, dict) else {}
@@ -410,6 +444,9 @@ class HeadlessVNCMotorPort:
             for ch_i, ch in enumerate(SENSORY_CHANNELS_10):
                 raw = leg_sn.get(ch, ()) if isinstance(leg_sn, dict) else ()
                 idx = _as_numpy_1d(raw).astype(np.int64, copy=False)
+                if ch_i == 7:
+                    idx = _filter_pure_leg_cs_indices(engine, idx)
+                    self._leg_cs_idx_per_leg[leg_i] = idx
                 if idx.size == 0:
                     continue
                 sn_idx_parts.append(idx)
@@ -439,8 +476,20 @@ class HeadlessVNCMotorPort:
                 return a
             return np.unique(np.concatenate([a, b]))
 
-        groom_ant = _resolve_query_indices(engine, ("DNg62", "DNge078", "aDN1", "aDN2", "DNg11", "DNg12"))
         groom_post = _resolve_query_indices(engine, ("DNp13", "DNb01", "DNg27"))
+        groom_ant_raw = _resolve_query_indices(
+            engine,
+            (
+                "DN_groom", "DNg62", "DNge078", "aDN1", "aDN2", "DNg11",
+                "DNg12_a", "DNg12_b", "DNg12_c", "DNg12_d", "DNg12_e", "DNg12_f", "DNg12_g", "DNg12_h",
+                "DNg12",
+            ),
+        )
+        groom_ant = (
+            np.setdiff1d(groom_ant_raw, groom_post, assume_unique=True)
+            if groom_post.size > 0
+            else groom_ant_raw
+        )
         dnb01_idx = _resolve_query_indices(engine, ("DNb01",))
         fwd_raw = _union(
             _resolve_query_indices(engine, ("DN_forward",)),
@@ -558,6 +607,10 @@ class HeadlessVNCMotorPort:
         self._virt_load_uN = np.full(6, 1.34, dtype=np.float64)  # 8.04 µN / 6 legs at rest
         self._prev_load_uN = self._virt_load_uN.copy()
         self._dfdt_uN_s = np.zeros(6, dtype=np.float64)
+        self._cs_peak_force_6 = self._virt_load_uN.copy()
+        self._cs_max_unload_rate_6 = np.full(6, 15.0, dtype=np.float64)
+        self._cs_swing_release_6 = np.zeros(6, dtype=np.float64)
+        self._cs_tr_fe_ti_3x6 = np.zeros((3, 6), dtype=np.float64)
         self.g_mech_6x10 = np.zeros((6, 10), dtype=np.float64)
         self._sn_delay = np.zeros((ASCENDING_SN_DELAY_MS, 6, 10), dtype=np.float64)
 
@@ -739,6 +792,29 @@ class HeadlessVNCMotorPort:
         act_iso = (self.activation * _TIER_W[None, None, :]).sum(axis=2)
         act_w = (self.activation * _TIER_W[None, None, :] * f_len[:, :, None] * f_vel).sum(axis=2) + f_pe
         self.muscle_force_uN[:] = act_w * _MUSCLE_MAX_FORCE_UN[None, :]
+
+        # Closed-loop Campaniform Sensilla (TrCS/fCS/tiCS) stance reinforcement & unloading swing gate
+        c_tr = self._cs_tr_fe_ti_3x6[0]
+        c_fe = self._cs_tr_fe_ti_3x6[1]
+        u_ul = self._cs_tr_fe_ti_3x6[2]
+        gamma_st = np.clip(0.65 * c_tr + 0.35 * c_fe, 0.0, 1.0)
+        rel_tgt = np.where(u_ul > 0.28, np.clip(u_ul / 0.42, 0.0, 1.0), 0.0)
+        a_rel_r = 1.0 - math.exp(-dt / 2.0)
+        a_rel_f = 1.0 - math.exp(-dt / 18.0)
+        self._cs_swing_release_6 += np.where(rel_tgt > self._cs_swing_release_6, a_rel_r, a_rel_f) * (
+            rel_tgt - self._cs_swing_release_6
+        )
+        if self.enable_cs_feedback:
+            self.muscle_force_uN[:, 0] *= (1.0 + np.minimum(0.45, 0.65 * gamma_st))
+            self.muscle_force_uN[:, 3] *= (1.0 + np.minimum(0.40, 0.48 * gamma_st))
+            load_lock = np.clip((gamma_st - 0.315) / 0.045, 0.0, 1.0)
+            ul_clear = 1.0 - np.clip((u_ul - 0.20) / 0.15, 0.0, 1.0)
+            rel = self._cs_swing_release_6
+            lev_supp = 0.86 * load_lock * ul_clear * (1.0 - 0.85 * rel)
+            self.muscle_force_uN[:, 1] *= (1.0 - lev_supp)
+            self.muscle_force_uN[:, 0] *= (1.0 - 0.65 * rel)
+            self.muscle_force_uN[:, 1] *= (1.0 + 0.45 * rel)
+
         gaba_boost = 1.0 + 0.35 * np.minimum(1.0, self._in09a_rate_hz_6 / 40.0)
         self._active_flex_ec[:] = np.clip(act_iso[:, 2] * 1.35 * gaba_boost, 0.0, 1.5)
         self._active_ext_ec[:] = np.clip(act_iso[:, 3] * 1.35 * gaba_boost, 0.0, 1.5)
@@ -804,8 +880,36 @@ class HeadlessVNCMotorPort:
         g[:, 5] = 1.75 / (1.0 + np.exp(-(np.abs(cx_deg) - 22.0) / 4.5))
         # SNpp52 trochanteral hair plate fires on upward swing levation (-cx_deg > 20 deg)
         g[:, 6] = 1.75 / (1.0 + np.exp(-(-cx_deg - 20.0) / 5.0))
-        s_cs = np.maximum(0.0, raw_load + 0.012 * self._dfdt_uN_s)
-        g[:, 7] = 2.00 * (s_cs / (20.0 + s_cs))
+        # Ch 7: 3-segment leg Campaniform Sensilla (TrCS, fCS, tiCS) + unloading-rate transient (K_cs = 2.8 uN)
+        self._cs_peak_force_6 = np.maximum(raw_load, self._cs_peak_force_6 * math.exp(-self.dt_ms / 120.0))
+        neg_dfdt = np.maximum(0.0, -self._dfdt_uN_s)
+        self._cs_max_unload_rate_6 = np.maximum(
+            15.0,
+            np.maximum(neg_dfdt, self._cs_max_unload_rate_6 * math.exp(-self.dt_ms / 250.0)),
+        )
+        tau_cxtr_pos = np.maximum(0.0, f[:, 0] - f[:, 1])
+        tau_ft_abs = np.abs(f[:, 2] - f[:, 3])
+        s_tr = np.maximum(0.0, raw_load + 0.008 * tau_cxtr_pos + 0.006 * np.maximum(0.0, self._dfdt_uN_s))
+        s_fe = np.maximum(0.0, 0.75 * raw_load + 0.010 * tau_ft_abs)
+        c_tr = s_tr / (2.8 + s_tr)
+        c_fe = s_fe / (3.0 + s_fe)
+        sig_ul = 1.0 / (
+            1.0
+            + np.exp(
+                -np.clip(
+                    (0.38 * self._cs_peak_force_6 - raw_load) / (0.12 * self._cs_peak_force_6 + 0.15),
+                    -20.0,
+                    20.0,
+                )
+            )
+        )
+        ul_ok = (self._cs_peak_force_6 > 0.35) & (neg_dfdt > 0.25 * self._cs_max_unload_rate_6)
+        u_ul = np.where(ul_ok, (neg_dfdt / (25.0 + neg_dfdt)) * sig_ul, 0.0)
+        self._cs_tr_fe_ti_3x6[0] = c_tr
+        self._cs_tr_fe_ti_3x6[1] = c_fe
+        self._cs_tr_fe_ti_3x6[2] = u_ul
+        s_cs_comb = 0.55 * s_tr + 0.30 * s_fe + 2.0 * u_ul
+        g[:, 7] = 1.95 * (s_cs_comb / (2.8 + s_cs_comb))
         s_ta = np.abs(self._dfdt_uN_s) / 2500.0 + 0.35 * (raw_load / (8.0 + raw_load))
         g[:, 8] = 1.90 * (s_ta / (0.35 + s_ta))
         s_br = 0.025 + np.abs(self._v_ft) / 15.0 + 0.08 * (raw_load / (20.0 + raw_load))
@@ -924,6 +1028,10 @@ class HeadlessVNCMotorPort:
                 "leg_power_uW": leg_metab_uW,
                 "flight_power_uW": 0.0,
                 "muscle_power_uW": leg_metab_uW,
+                "groom_ant_rate_hz": float(self._eff_rates_hz.get("groom_ant", 0.0)),
+                "groom_post_rate_hz": float(self._eff_rates_hz.get("groom_post", 0.0)),
+                "cs_tr_strain_6": self._cs_tr_fe_ti_3x6[0].astype(np.float32),
+                "cs_ti_unload_6": self._cs_tr_fe_ti_3x6[2].astype(np.float32),
                 "vnc_premotor_rates_hz": {k: float(self._premotor_rates_hz[k]) for k in PREMOTOR_IN_NAMES_7},
             },
             custom_channels=custom_out,
@@ -1081,16 +1189,45 @@ class HeadlessVNCMotorPort:
     def get_sensory_conductances(self) -> np.ndarray:
         return self.g_mech_6x10.copy()
 
+    @staticmethod
+    def _parse_external_load_schedule(
+        external_load_uN: np.ndarray | Sequence[float] | float | None,
+        n_steps: int,
+    ) -> np.ndarray:
+        """Expand optional external load (`None`, scalar, `(6,)`, or `(T, 6)`) into `(n_steps, 6)` uN."""
+        out = np.zeros((n_steps, 6), dtype=np.float64)
+        if external_load_uN is None:
+            return out
+        arr = np.asarray(external_load_uN, dtype=np.float64)
+        if arr.ndim == 0:
+            out.fill(max(0.0, float(arr.item())))
+        elif arr.ndim == 1:
+            n = min(6, arr.size)
+            out[:, :n] = np.maximum(0.0, arr[:n])[None, :]
+        else:
+            t_cp = min(n_steps, arr.shape[0])
+            c_cp = min(6, arr.shape[1])
+            out[:t_cp, :c_cp] = np.maximum(0.0, arr[:t_cp, :c_cp])
+            if t_cp < n_steps and t_cp > 0:
+                out[t_cp:, :c_cp] = out[t_cp - 1 : t_cp, :c_cp]
+        return out
+
     def assay_continuum_gait(
         self,
         speed_drive: float,
         duration_ms: int = 320,
+        *,
+        cs_load_feedback: bool = False,
+        external_load_uN: np.ndarray | Sequence[float] | float | None = None,
     ) -> tuple[float, int]:
         """Simulate Mendes (2013) / DeAngelis (2019) speed-continuum stepping with Cruse Rule 1 coordination.
 
         Fixes swing duration at `T_swing = 34 ms` while modulating stance duration `T_stance(u) = 34 / (0.14 + 0.92 u)`
         and enforcing Cruse Rule 1 adjacent-ipsilateral & contralateral swing exclusion across
         `("T1_L", "T2_L", "T1_R", "T2_R", "T3_L", "T3_R")`.
+
+        When `cs_load_feedback=True`, gates stance-to-swing initiation on Dallmann et al. (2017) Campaniform
+        Sensilla (`tiCS`) unloading below `38%` peak stance load (`enable_cs_feedback=False` ablates load hold).
 
         Returns:
             `(mean_stance_duty_factor, adjacent_ipsilateral_simultaneous_swing_count)`
@@ -1128,28 +1265,158 @@ class HeadlessVNCMotorPort:
         adj_clashes = 0
         n_steps = max(1, int(duration_ms))
 
-        for _ in range(n_steps):
+        if not cs_load_feedback:
+            for _ in range(n_steps):
+                timer_ms -= 1.0
+                # 1) Touch down any leg completing its 34 ms swing first
+                for leg_i in eval_order:
+                    if in_swing[leg_i] and timer_ms[leg_i] <= 0.0:
+                        in_swing[leg_i] = False
+                        timer_ms[leg_i] = t_stance
+
+                # 2) Lift off ready stance legs strictly obeying Cruse Rule 1 & contralateral anti-phase
+                for leg_i in eval_order:
+                    if (not in_swing[leg_i]) and timer_ms[leg_i] <= 0.0:
+                        ipsi_busy = any(in_swing[nb] for nb in adj_ipsi[leg_i])
+                        contra_busy = in_swing[contra[leg_i]]
+                        if not ipsi_busy and not contra_busy:
+                            in_swing[leg_i] = True
+                            timer_ms[leg_i] = t_swing
+
+                stance_leg_ms += int(np.sum(~in_swing))
+                for a_i, b_i in adj_pairs:
+                    if in_swing[a_i] and in_swing[b_i]:
+                        adj_clashes += 1
+
+            duty = float(stance_leg_ms) / float(6 * n_steps)
+            return duty, adj_clashes
+
+        # Closed-loop Dallmann (2017) CS load-hold & unloading-triggered stance-to-swing mode
+        ext_sched = self._parse_external_load_schedule(external_load_uN, n_steps)
+        has_ext_leg = np.any(ext_sched > 1e-6, axis=0)
+        f_prev = np.full(6, 1.34, dtype=np.float64) + ext_sched[0]
+        f_pk = f_prev.copy()
+        dfdt_f = np.zeros(6, dtype=np.float64)
+        r_ul = np.full(6, 15.0, dtype=np.float64)
+        u_ul_peak = np.zeros(6, dtype=np.float64)
+        ul_timer = np.full(6, -1, dtype=np.int64)
+        a_df = 1.0 - math.exp(-1.0 / 3.0)
+
+        swing_onsets: list[list[int]] = [[] for _ in range(6)]
+        cur_stance_dur = np.zeros(6, dtype=np.float64)
+        stance_durs: list[list[float]] = [[] for _ in range(6)]
+        loaded_premature_liftoffs = 0
+
+        for step_i in range(n_steps):
             timer_ms -= 1.0
-            # 1) Touch down any leg completing its 34 ms swing first
+            # 1) Touch down completing swings first
             for leg_i in eval_order:
                 if in_swing[leg_i] and timer_ms[leg_i] <= 0.0:
                     in_swing[leg_i] = False
                     timer_ms[leg_i] = t_stance
+                    ul_timer[leg_i] = -1
+                    cur_stance_dur[leg_i] = 0.0
 
-            # 2) Lift off ready stance legs strictly obeying Cruse Rule 1 & contralateral anti-phase
+            # 2) Compute per-leg stance load, peak load, unloading rate & tiCS burst u_ul
+            n_st = max(1, int(np.sum(~in_swing)))
+            base_share = 8.04 / float(n_st)
+            f_now = np.zeros(6, dtype=np.float64)
+            u_ul = np.zeros(6, dtype=np.float64)
+            for leg_i in range(6):
+                if in_swing[leg_i]:
+                    f_now[leg_i] = 0.0
+                elif has_ext_leg[leg_i]:
+                    f_now[leg_i] = 0.35 + float(ext_sched[step_i, leg_i])
+                else:
+                    q_p = float(np.clip(1.0 - timer_ms[leg_i] / max(1.0, t_stance), 0.0, 1.0))
+                    nb_grounded = not any(in_swing[nb] for nb in adj_ipsi[leg_i])
+                    if nb_grounded and q_p > 0.72:
+                        taper = 1.0 - 0.80 * float(np.clip((q_p - 0.72) / 0.28, 0.0, 1.0))
+                    else:
+                        taper = 1.0
+                    f_now[leg_i] = base_share * taper
+
+                inst_df = (f_now[leg_i] - f_prev[leg_i]) * 1000.0
+                f_prev[leg_i] = f_now[leg_i]
+                dfdt_f[leg_i] += a_df * (inst_df - dfdt_f[leg_i])
+                f_pk[leg_i] = max(f_now[leg_i], f_pk[leg_i] * math.exp(-1.0 / 120.0))
+                neg_df = max(0.0, -dfdt_f[leg_i])
+                r_ul[leg_i] = max(15.0, neg_df, r_ul[leg_i] * math.exp(-1.0 / 250.0))
+                if (not in_swing[leg_i]) and f_pk[leg_i] > 0.35 and neg_df > 0.25 * r_ul[leg_i]:
+                    sig_arg = max(-20.0, min(20.0, (0.38 * f_pk[leg_i] - f_now[leg_i]) / (0.12 * f_pk[leg_i] + 0.15)))
+                    u_ul[leg_i] = (neg_df / (25.0 + neg_df)) / (1.0 + math.exp(-sig_arg))
+                if u_ul[leg_i] > u_ul_peak[leg_i]:
+                    u_ul_peak[leg_i] = u_ul[leg_i]
+
+                if not in_swing[leg_i]:
+                    if u_ul[leg_i] > 0.30 and ul_timer[leg_i] < 0:
+                        ul_timer[leg_i] = 16
+                    elif ul_timer[leg_i] > 0:
+                        if f_now[leg_i] >= 0.50 * f_pk[leg_i] and f_now[leg_i] > 1.2:
+                            ul_timer[leg_i] = -1
+                        else:
+                            ul_timer[leg_i] -= 1
+
+            # 3) Evaluate stance-to-swing transitions
             for leg_i in eval_order:
-                if (not in_swing[leg_i]) and timer_ms[leg_i] <= 0.0:
-                    ipsi_busy = any(in_swing[nb] for nb in adj_ipsi[leg_i])
-                    contra_busy = in_swing[contra[leg_i]]
-                    if not ipsi_busy and not contra_busy:
-                        in_swing[leg_i] = True
-                        timer_ms[leg_i] = t_swing
+                if in_swing[leg_i]:
+                    continue
+                cur_stance_dur[leg_i] += 1.0
+                ipsi_busy = any(in_swing[nb] for nb in adj_ipsi[leg_i])
+                contra_busy = bool(in_swing[contra[leg_i]])
+                nb_unloading = (
+                    self.enable_cs_feedback
+                    and ul_timer[leg_i] < 0
+                    and (
+                        any(ul_timer[nb] >= 0 or (-dfdt_f[nb] > 80.0 and has_ext_leg[nb]) for nb in adj_ipsi[leg_i])
+                        or ul_timer[contra[leg_i]] >= 0
+                        or (-dfdt_f[contra[leg_i]] > 80.0 and has_ext_leg[contra[leg_i]])
+                    )
+                )
+                if ipsi_busy or contra_busy or nb_unloading:
+                    continue
+
+                is_loaded = (f_now[leg_i] >= 0.38 * f_pk[leg_i]) and (f_now[leg_i] > 1.2)
+                if self.enable_cs_feedback:
+                    # Intact CS: unloading burst triggers swing after ~16 ms tiCS latency; sustained load holds stance!
+                    unload_ready = (ul_timer[leg_i] == 0)
+                    ul_pending = (ul_timer[leg_i] > 0) or (has_ext_leg[leg_i] and (-dfdt_f[leg_i] > 40.0 or u_ul[leg_i] > 0.20))
+                    pep_unloaded = (timer_ms[leg_i] <= 0.0) and (not is_loaded) and (not ul_pending)
+                    do_lift = unload_ready or pep_unloaded
+                else:
+                    # Ablated CS: ignores cuticular load hold and lifts off strictly on phase timer!
+                    do_lift = bool(timer_ms[leg_i] <= 0.0)
+
+                if do_lift:
+                    if f_now[leg_i] >= 0.50 * f_pk[leg_i] and f_now[leg_i] > 1.5:
+                        loaded_premature_liftoffs += 1
+                    stance_durs[leg_i].append(float(cur_stance_dur[leg_i]))
+                    cur_stance_dur[leg_i] = 0.0
+                    in_swing[leg_i] = True
+                    timer_ms[leg_i] = t_swing
+                    ul_timer[leg_i] = -1
+                    swing_onsets[leg_i].append(step_i)
 
             stance_leg_ms += int(np.sum(~in_swing))
             for a_i, b_i in adj_pairs:
                 if in_swing[a_i] and in_swing[b_i]:
                     adj_clashes += 1
 
+        mean_st_dur = np.array(
+            [
+                float(np.mean(stance_durs[i])) if stance_durs[i] else float(cur_stance_dur[i])
+                for i in range(6)
+            ],
+            dtype=np.float64,
+        )
+        self._last_gait_assay_metrics = {
+            "swing_onset_ms_per_leg": swing_onsets,
+            "loaded_premature_liftoffs": int(loaded_premature_liftoffs),
+            "mean_stance_duration_ms": mean_st_dur,
+            "cs_ti_unload_peak": u_ul_peak,
+            "cs_load_feedback": True,
+            "enable_cs_feedback": bool(self.enable_cs_feedback),
+        }
         duty = float(stance_leg_ms) / float(6 * n_steps)
         return duty, adj_clashes
 
@@ -1158,13 +1425,16 @@ class HeadlessVNCMotorPort:
         engine: Any,
         speed_drive: float,
         duration_ms: int = 320,
+        *,
+        cs_load_feedback: bool = False,
+        external_load_uN: np.ndarray | Sequence[float] | float | None = None,
     ) -> dict[str, Any]:
         """Run live closed-loop spiking VNC continuum gait assay driven by `BDN2/DNg100 + DNg97 + DNg14 (+ DNb08)`.
 
         Injects speed-graded descending conductance into forward-walking command DNs,
         couples live `IN06B` (GABA commissural swing exclusion), `IN07B` (ACh stance-load),
         `IN19B` (ACh commissural swing), `IN21A` (ipsilateral flexor/levator), `hp_cx` PEP
-        proprioception, and `cs_load` unloading through `engine.step_1ms()`, and measures
+        proprioception, and purified leg `cs_load` unloading through `engine.step_1ms()`, and measures
         emergent duty factor and Cruse Rule 1 clashes directly from spiking `Tr_lev` vs `Tr_dep`
         motor neuron bursts.
         """
@@ -1188,13 +1458,17 @@ class HeadlessVNCMotorPort:
         tr_dep_idx: list[np.ndarray] = []
         hp_cx_idx: list[np.ndarray] = []
         cs_load_idx: list[np.ndarray] = []
-        for leg in LEG_NAMES_6:
+        for leg_i, leg in enumerate(LEG_NAMES_6):
             ld = mn_pools.get(leg, {}) if isinstance(mn_pools, dict) else {}
             tr_lev_idx.append(_as_numpy_1d(ld.get("Tr_lev", {}).get("all", ())).astype(np.int64, copy=False))
             tr_dep_idx.append(_as_numpy_1d(ld.get("Tr_dep", {}).get("all", ())).astype(np.int64, copy=False))
             sd = sn_map.get(leg, {}) if isinstance(sn_map, dict) else {}
             hp_cx_idx.append(_as_numpy_1d(sd.get("hp_cx", ())).astype(np.int64, copy=False))
-            cs_load_idx.append(_as_numpy_1d(sd.get("cs_load", ())).astype(np.int64, copy=False))
+            cs_load_idx.append(
+                self._leg_cs_idx_per_leg[leg_i]
+                if self._leg_cs_idx_per_leg[leg_i].size > 0
+                else _filter_pure_leg_cs_indices(engine, _as_numpy_1d(sd.get("cs_load", ())).astype(np.int64, copy=False))
+            )
 
         t_swing = 34.0
         t_stance = t_swing / (0.14 + 0.92 * u)
@@ -1219,6 +1493,22 @@ class HeadlessVNCMotorPort:
         a_mn = 1.0 - math.exp(-1.0 / 6.0)
         v_ret_per_ms = 1.0 / max(1.0, t_stance)
 
+        ext_sched = self._parse_external_load_schedule(external_load_uN, n_steps) if cs_load_feedback else np.zeros((n_steps, 6), dtype=np.float64)
+        has_ext_leg = np.any(ext_sched > 1e-6, axis=0) if cs_load_feedback else np.zeros(6, dtype=bool)
+        f_prev = np.full(6, 1.34, dtype=np.float64) + (ext_sched[0] if cs_load_feedback else 0.0)
+        f_pk = f_prev.copy()
+        dfdt_f = np.zeros(6, dtype=np.float64)
+        r_ul = np.full(6, 15.0, dtype=np.float64)
+        u_ul_peak = np.zeros(6, dtype=np.float64)
+        ul_timer = np.full(6, -1, dtype=np.int64)
+        a_df = 1.0 - math.exp(-1.0 / 3.0)
+
+        prev_emergent_swing = np.zeros(6, dtype=bool)
+        swing_onsets: list[list[int]] = [[] for _ in range(6)]
+        cur_stance_dur = np.zeros(6, dtype=np.float64)
+        stance_durs: list[list[float]] = [[] for _ in range(6)]
+        loaded_premature_liftoffs = 0
+
         in06b_sp_tot = 0
         in07b_sp_tot = 0
         in19b_sp_tot = 0
@@ -1236,22 +1526,104 @@ class HeadlessVNCMotorPort:
                 engine.add_external_conductance(dn_fwd, g_exc_nS=float(5.5 + 14.0 * u))
 
             # 2) Closed-loop proprioception (hp_cx PEP / cs_load) & IN06B/IN07B/IN19B CPG coordination
-            for leg_i in eval_order:
-                if in_swing_mech[leg_i]:
-                    swing_elapsed[leg_i] += 1.0
-                    q_ret[leg_i] = max(0.0, 1.0 - swing_elapsed[leg_i] / t_swing)
-                    if swing_elapsed[leg_i] >= t_swing:
-                        in_swing_mech[leg_i] = False
-                        swing_elapsed[leg_i] = 0.0
-                        q_ret[leg_i] = 0.0
-                else:
-                    q_ret[leg_i] += v_ret_per_ms
-                    if q_ret[leg_i] >= 1.0:
-                        ipsi_busy = any(in_swing_mech[nb] for nb in adj_ipsi[leg_i])
-                        contra_busy = bool(in_swing_mech[contra[leg_i]])
-                        if not ipsi_busy and not contra_busy:
-                            in_swing_mech[leg_i] = True
+            f_now = np.zeros(6, dtype=np.float64)
+            u_ul = np.zeros(6, dtype=np.float64)
+            if not cs_load_feedback:
+                for leg_i in eval_order:
+                    if in_swing_mech[leg_i]:
+                        swing_elapsed[leg_i] += 1.0
+                        q_ret[leg_i] = max(0.0, 1.0 - swing_elapsed[leg_i] / t_swing)
+                        if swing_elapsed[leg_i] >= t_swing:
+                            in_swing_mech[leg_i] = False
                             swing_elapsed[leg_i] = 0.0
+                            q_ret[leg_i] = 0.0
+                    else:
+                        q_ret[leg_i] += v_ret_per_ms
+                        if q_ret[leg_i] >= 1.0:
+                            ipsi_busy = any(in_swing_mech[nb] for nb in adj_ipsi[leg_i])
+                            contra_busy = bool(in_swing_mech[contra[leg_i]])
+                            if not ipsi_busy and not contra_busy:
+                                in_swing_mech[leg_i] = True
+                                swing_elapsed[leg_i] = 0.0
+            else:
+                # 2a) Complete finished swings first
+                for leg_i in eval_order:
+                    if in_swing_mech[leg_i]:
+                        swing_elapsed[leg_i] += 1.0
+                        q_ret[leg_i] = max(0.0, 1.0 - swing_elapsed[leg_i] / t_swing)
+                        if swing_elapsed[leg_i] >= t_swing:
+                            in_swing_mech[leg_i] = False
+                            swing_elapsed[leg_i] = 0.0
+                            q_ret[leg_i] = 0.0
+                            ul_timer[leg_i] = -1
+
+                # 2b) Compute leg stance loads & Dallmann tiCS unloading transients u_ul
+                n_st = max(1, int(np.sum(~in_swing_mech)))
+                base_share = 8.04 / float(n_st)
+                for leg_i in range(6):
+                    if in_swing_mech[leg_i]:
+                        f_now[leg_i] = 0.0
+                    elif has_ext_leg[leg_i]:
+                        q_ret[leg_i] = min(1.0, q_ret[leg_i] + v_ret_per_ms)
+                        f_now[leg_i] = 0.35 + float(ext_sched[step_i, leg_i])
+                    else:
+                        q_ret[leg_i] = min(1.0, q_ret[leg_i] + v_ret_per_ms)
+                        nb_grounded = not any(in_swing_mech[nb] for nb in adj_ipsi[leg_i])
+                        taper = (
+                            1.0 - 0.80 * float(np.clip((q_ret[leg_i] - 0.72) / 0.28, 0.0, 1.0))
+                            if (nb_grounded and q_ret[leg_i] > 0.72)
+                            else 1.0
+                        )
+                        f_now[leg_i] = base_share * taper
+                    inst_df = (f_now[leg_i] - f_prev[leg_i]) * 1000.0
+                    f_prev[leg_i] = f_now[leg_i]
+                    dfdt_f[leg_i] += a_df * (inst_df - dfdt_f[leg_i])
+                    f_pk[leg_i] = max(f_now[leg_i], f_pk[leg_i] * math.exp(-1.0 / 120.0))
+                    neg_df = max(0.0, -dfdt_f[leg_i])
+                    r_ul[leg_i] = max(15.0, neg_df, r_ul[leg_i] * math.exp(-1.0 / 250.0))
+                    if (not in_swing_mech[leg_i]) and f_pk[leg_i] > 0.35 and neg_df > 0.25 * r_ul[leg_i]:
+                        sig_arg = max(-20.0, min(20.0, (0.38 * f_pk[leg_i] - f_now[leg_i]) / (0.12 * f_pk[leg_i] + 0.15)))
+                        u_ul[leg_i] = (neg_df / (25.0 + neg_df)) / (1.0 + math.exp(-sig_arg))
+                    if u_ul[leg_i] > u_ul_peak[leg_i]:
+                        u_ul_peak[leg_i] = u_ul[leg_i]
+                    if not in_swing_mech[leg_i]:
+                        if u_ul[leg_i] > 0.30 and ul_timer[leg_i] < 0:
+                            ul_timer[leg_i] = 14
+                        elif ul_timer[leg_i] > 0:
+                            if f_now[leg_i] >= 0.50 * f_pk[leg_i] and f_now[leg_i] > 1.2:
+                                ul_timer[leg_i] = -1
+                            else:
+                                ul_timer[leg_i] -= 1
+
+                # 2c) Evaluate CS-gated vs CS-ablated stance-to-swing transitions
+                for leg_i in eval_order:
+                    if in_swing_mech[leg_i]:
+                        continue
+                    ipsi_busy = any(in_swing_mech[nb] for nb in adj_ipsi[leg_i])
+                    contra_busy = bool(in_swing_mech[contra[leg_i]])
+                    nb_unloading = (
+                        self.enable_cs_feedback
+                        and ul_timer[leg_i] < 0
+                        and (
+                            any(ul_timer[nb] >= 0 or (-dfdt_f[nb] > 80.0 and has_ext_leg[nb]) for nb in adj_ipsi[leg_i])
+                            or ul_timer[contra[leg_i]] >= 0
+                            or (-dfdt_f[contra[leg_i]] > 80.0 and has_ext_leg[contra[leg_i]])
+                        )
+                    )
+                    if ipsi_busy or contra_busy or nb_unloading:
+                        continue
+                    is_loaded = (f_now[leg_i] >= 0.38 * f_pk[leg_i]) and (f_now[leg_i] > 1.2)
+                    if self.enable_cs_feedback:
+                        unload_ready = (ul_timer[leg_i] == 0)
+                        ul_pending = (ul_timer[leg_i] > 0) or (has_ext_leg[leg_i] and (-dfdt_f[leg_i] > 40.0 or u_ul[leg_i] > 0.20))
+                        pep_unloaded = (q_ret[leg_i] >= 1.0) and (not is_loaded) and (not ul_pending)
+                        do_lift = unload_ready or pep_unloaded
+                    else:
+                        do_lift = bool(q_ret[leg_i] >= 1.0)
+                    if do_lift:
+                        in_swing_mech[leg_i] = True
+                        swing_elapsed[leg_i] = 0.0
+                        ul_timer[leg_i] = -1
 
             # Drive live VNC premotor & MN populations according to mechanical phase + Cruse IN06B gating
             for leg_i in range(6):
@@ -1272,7 +1644,12 @@ class HeadlessVNCMotorPort:
                 else:
                     # Stance phase: cs_load + IN07B -> Tr_dep support; neighboring swing IN06B brakes Tr_lev
                     if cs_load_idx[leg_i].size > 0:
-                        engine.add_external_conductance(cs_load_idx[leg_i], g_exc_nS=float(2.5 + 2.0 * q_ret[leg_i]))
+                        g_cs_st = (
+                            float(2.0 + 2.0 * (f_now[leg_i] / (2.8 + f_now[leg_i])) + 3.5 * u_ul[leg_i])
+                            if cs_load_feedback
+                            else float(2.5 + 2.0 * q_ret[leg_i])
+                        )
+                        engine.add_external_conductance(cs_load_idx[leg_i], g_exc_nS=g_cs_st)
                     if in07b_leg[leg_i].size > 0:
                         engine.add_external_conductance(in07b_leg[leg_i], g_exc_nS=float(5.5 + 2.5 * u))
                     if tr_dep_idx[leg_i].size > 0:
@@ -1311,6 +1688,17 @@ class HeadlessVNCMotorPort:
                 tr_dep_env[leg_i] += a_mn * (r_dep - tr_dep_env[leg_i])
                 emergent_swing[leg_i] = tr_lev_env[leg_i] > (tr_dep_env[leg_i] + 0.015)
 
+                if emergent_swing[leg_i] and not prev_emergent_swing[leg_i]:
+                    swing_onsets[leg_i].append(step_i)
+                    if cur_stance_dur[leg_i] > 0.0:
+                        stance_durs[leg_i].append(float(cur_stance_dur[leg_i]))
+                        cur_stance_dur[leg_i] = 0.0
+                    if cs_load_feedback and ext_sched[step_i, leg_i] > 1.0 and f_pk[leg_i] > 1.5:
+                        loaded_premature_liftoffs += 1
+                elif not emergent_swing[leg_i]:
+                    cur_stance_dur[leg_i] += 1.0
+            prev_emergent_swing[:] = emergent_swing
+
             if step_i >= warmup:
                 measured_steps += 1
                 per_leg_stance_ms += (~emergent_swing).astype(np.int64)
@@ -1321,6 +1709,13 @@ class HeadlessVNCMotorPort:
         denom = max(1, measured_steps)
         per_leg_duty = per_leg_stance_ms.astype(np.float64) / float(denom)
         dur_s = float(n_steps) * 0.001
+        mean_st_dur = np.array(
+            [
+                float(np.mean(stance_durs[i])) if stance_durs[i] else float(cur_stance_dur[i])
+                for i in range(6)
+            ],
+            dtype=np.float64,
+        )
         return {
             "duty_factor": float(np.mean(per_leg_duty)),
             "adj_clashes": int(adj_clashes),
@@ -1337,6 +1732,12 @@ class HeadlessVNCMotorPort:
             "tr_dep_spikes": int(tr_dep_sp_tot),
             "speed_drive": float(u),
             "duration_ms": int(n_steps),
+            "swing_onset_ms_per_leg": swing_onsets,
+            "loaded_premature_liftoffs": int(loaded_premature_liftoffs),
+            "mean_stance_duration_ms": mean_st_dur,
+            "cs_ti_unload_peak": u_ul_peak,
+            "cs_load_feedback": bool(cs_load_feedback),
+            "enable_cs_feedback": bool(self.enable_cs_feedback),
         }
 
     def state_dict_numpy(self) -> dict[str, np.ndarray]:
@@ -1384,6 +1785,11 @@ class HeadlessVNCMotorPort:
             "virt_load_uN": self._virt_load_uN.copy(),
             "prev_load_uN": self._prev_load_uN.copy(),
             "dfdt_uN_s": self._dfdt_uN_s.copy(),
+            "cs_peak_force_6": self._cs_peak_force_6.copy(),
+            "cs_max_unload_rate_6": self._cs_max_unload_rate_6.copy(),
+            "cs_swing_release_6": self._cs_swing_release_6.copy(),
+            "cs_tr_fe_ti_3x6": self._cs_tr_fe_ti_3x6.copy(),
+            "cs_feedback_enabled": np.array(int(self.enable_cs_feedback), dtype=np.int8),
             "g_mech_6x10": self.g_mech_6x10.copy(),
             "sn_delay": self._sn_delay.copy(),
             "contacts": self._contacts.astype(np.int8),
@@ -1455,6 +1861,26 @@ class HeadlessVNCMotorPort:
             self._hill_f_vel[:] = np.asarray(d["hill_f_vel"], dtype=np.float64)
         else:
             self._hill_f_vel.fill(1.0)
+        if "cs_peak_force_6" in d:
+            self._cs_peak_force_6[:] = np.asarray(d["cs_peak_force_6"], dtype=np.float64).reshape(6)
+        else:
+            self._cs_peak_force_6[:] = self._virt_load_uN
+        if "cs_max_unload_rate_6" in d:
+            self._cs_max_unload_rate_6[:] = np.asarray(d["cs_max_unload_rate_6"], dtype=np.float64).reshape(6)
+        else:
+            self._cs_max_unload_rate_6.fill(15.0)
+        if "cs_swing_release_6" in d:
+            self._cs_swing_release_6[:] = np.asarray(d["cs_swing_release_6"], dtype=np.float64).reshape(6)
+        else:
+            self._cs_swing_release_6.fill(0.0)
+        if "cs_tr_fe_ti_3x6" in d:
+            self._cs_tr_fe_ti_3x6[:] = np.asarray(d["cs_tr_fe_ti_3x6"], dtype=np.float64).reshape(3, 6)
+        else:
+            self._cs_tr_fe_ti_3x6.fill(0.0)
+        if "cs_feedback_enabled" in d:
+            self.enable_cs_feedback = bool(int(np.asarray(d["cs_feedback_enabled"]).item()) != 0)
+        else:
+            self.enable_cs_feedback = True
         if "oa_eff_rate_hz" in d:
             self._oa_eff_rate_hz = float(np.asarray(d["oa_eff_rate_hz"]).item())
         if "in09_19_rate_hz" in d:
