@@ -34,6 +34,13 @@ Executed on `fast_75k` (CUDA) + `mujoco_treadmill` with zero scripted torques an
 - **Stage E (Causal Ablations on `DNg101`):** intact `+4.34 µN` → ablate `DNg101` `+1.41 µN` (`-67.5%`), ablate `03A/04B/20A` `+3.87 µN` (`-10.9%`), ablate `T1_L Ti_flex` MNs `-0.62 µN` (`-114.4%`), ablate FeCO/CS `+3.03 µN` (`-30.1%`).
 - **Stage F (Multi-Leg Crosstalk):** `T2_L` (`DNge073`, **`7.0%`** crosstalk), `T3_L` (`DNg14`, **`10.02 µN`, `2.7%`** crosstalk), simultaneous & staggered `T1_L`/`T1_R` separation confirmed.
 
+## 0c. FlyNet `v1.5.1` Phase 3 Retinal Visual-to-Motor Validation (`docs/VISUAL_MOTOR_VALIDATION.md`)
+
+Executed strictly from retinal pixel frames (`vision=...`) on both `fast_75k` and `full_malecns` (CUDA) ([`visual_motor_validation.json`](../experiments/results/phase3_visual_motor/visual_motor_validation.json)):
+- **`fast_75k` (`71,111`, 29ch retina):** VPN repeat `cos=1.000`, L/R lateralization **`+1.000 / -1.000`** (`cos_lr=0.213`), direction `cos=0.641/0.621`, looming/receding **`4.97×`** (`31.95 vs 6.43 Hz`), cross-stimulus `cos=0.300`. Honest gap: `KCg-d/KCab-p` = `0 ms` active (targeted in Block 2).
+- **`full_malecns` (`164,587`, native `R1–R8`):** VPN & visual KC repeat `cos=1.000`, L/R lat `+0.062 / -0.223`, direction `cos=0.743/0.725`, cross-stimulus `cos=0.636`, looming VPN-silenced drop **`-99.2%`** (`38.75 → 0.31 Hz`). Honest gaps: looming/receding ratio `1.01×`, distractor alignment `0.144`, transient-only `5 ms` `vis_kc`.
+- **Untrained Arbitrary Mapping Control:** Symmetric `T1_L−T1_R` (`+0.096 vs +0.098 µN` `fast_75k`; `+0.104 vs +0.123 µN` `full_malecns`) confirms learning is genuinely required.
+
 ---
 
 # Historical Baseline: FlyNet v1.5.0 *In Vivo* Suite (`B1–B24`, Recalibrated in `docs/BIOLOGICAL_AUDIT.md`)
