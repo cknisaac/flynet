@@ -161,6 +161,13 @@ PAN_CNS_PLASTICITY_DEFAULTS: Final[dict[str, float]] = {
     "op_k_vth_mv_s": 1.60,
     "op_vth_max_mv": 4.0,
     "op_k_decay_s": 0.0005,
+    # 7. Site 3 (OPTIONAL, OFF by default; anatomically inferred hypothesis):
+    #    `MBON/PFL/LAL/SMP -> DN` 3-factor neuromodulatory plasticity (local pre*post trace * PAM-PPL1 valence)
+    "lal_w_min": 0.50,
+    "lal_w_max": 2.20,
+    "lal_k_syn_s": 1.25,
+    "lal_rate_half_hz": 18.0,
+    "lal_k_decay_s": 0.0005,
     # Synaptic Homeostasis Hypothesis (SHY) slow-wave sleep renormalization
     "k_shy_sleep_s": 0.12,
     # Shared GPCR half-activation constant (aligned to MaleCNSEngine `gpcr_k_half = 0.35`!)
@@ -299,6 +306,13 @@ class PanCNSPlasticity:
         self.op_mult = torch.ones(self.n_op_edges, dtype=dtype, device=dev)
         self.op_vth_offset = torch.zeros(self.op_mn_global_i.numel(), dtype=dtype, device=dev)
         self._last_op_valence: float = 0.0
+
+        # 7. Site 3 (OPTIONAL, OFF by default; anatomically inferred hypothesis): `MBON/PFL/LAL/SMP -> DN`
+        self.enable_lal_dn_plasticity: bool = False
+        self.lal_e_pre = torch.zeros(self.n_lal_pre, dtype=dtype, device=dev)
+        self.lal_e_post = torch.zeros(self.n_lal_post, dtype=dtype, device=dev)
+        self.lal_mult = torch.ones(self.n_lal_edges, dtype=dtype, device=dev)
+        self._last_lal_valence: float = 0.0
 
         # Home-vector allocentric path-integration trace across `hDeltaB` / `FC2` columns
         self.home_vec_xy = torch.zeros(2, dtype=dtype, device=dev)
@@ -898,6 +912,26 @@ class PanCNSPlasticity:
         self.op_orig_w = w_vals.index_select(0, self.op_csr_pos).detach().clone().clamp_min_(0.0) if self.n_op_edges else torch.zeros(0, dtype=torch.float32, device=dev)
         self.op_mn_global_i = torch.from_numpy(np.sort(np.unique(mn_np)).astype(np.int64)).to(device=dev, dtype=torch.long) if len(mn_np) > 0 else torch.zeros(0, dtype=torch.long, device=dev)
 
+        # --- Circuit 7 (Site 3, OPTIONAL, OFF by default; anatomically inferred hypothesis):
+        #     `MBON/PFL/LAL/SMP -> DN` excitatory 3-factor neuromodulatory plasticity ---
+        lal_pre_mask = np.array(
+            [
+                ct.upper().startswith(("MBON", "PFL", "LAL", "SMP"))
+                or sc in ("lal_neuron", "smp_neuron")
+                for ct, sc in zip(cts, scs)
+            ],
+            dtype=bool,
+        )
+        lal_pos_np = np.where((~occupied) & (nt_block == 0) & lal_pre_mask[pre_idx] & dn_op_mask[post_idx])[0]
+        occupied[lal_pos_np] = True
+        self.lal_csr_pos, self.lal_pre_global, self.lal_post_global, self.lal_edge_pre, self.lal_edge_post = _build_compact_edge_table(
+            lal_pos_np, pre_idx[lal_pos_np], post_idx[lal_pos_np], dev
+        )
+        self.n_lal_edges = int(self.lal_csr_pos.numel())
+        self.n_lal_pre = int(self.lal_pre_global.numel())
+        self.n_lal_post = int(self.lal_post_global.numel())
+        self.lal_orig_w = w_vals.index_select(0, self.lal_csr_pos).detach().clone().clamp_min_(0.0) if self.n_lal_edges else torch.zeros(0, dtype=torch.float32, device=dev)
+
     @property
     def frozen(self) -> bool:
         return self._frozen
@@ -1054,6 +1088,7 @@ class PanCNSPlasticity:
             (self.n_fbe_edges, self.fbe_csr_pos, self.fbe_orig_w, self.fbe_mult),
             (self.n_ka_edges, self.ka_csr_pos, self.ka_orig_w, self.ka_mult),
             (self.n_op_edges, self.op_csr_pos, self.op_orig_w, self.op_mult),
+            (self.n_lal_edges, self.lal_csr_pos, self.lal_orig_w, self.lal_mult),
         )
         if callable(sync_fn):
             for cnt, pos, orig, mult in pairs:
@@ -1092,6 +1127,8 @@ class PanCNSPlasticity:
         self.op_e_pre.zero_()
         self.op_e_post.zero_()
         self.op_e_mn.zero_()
+        self.lal_e_pre.zero_()
+        self.lal_e_post.zero_()
         self.home_vec_xy.zero_()
         self.pfl_rates_3.zero_()
         self.pi_food_state.zero_()
@@ -1111,6 +1148,7 @@ class PanCNSPlasticity:
         self._last_cx_gate_t = None
         self._last_fb_valence = 0.0
         self._last_op_valence = 0.0
+        self._last_lal_valence = 0.0
 
         if reset_weights:
             self.cx_mult.fill_(1.0)
@@ -1121,6 +1159,7 @@ class PanCNSPlasticity:
             self.ka_mult.fill_(1.0)
             self.op_mult.fill_(1.0)
             self.op_vth_offset.zero_()
+            self.lal_mult.fill_(1.0)
             self._push_weights_to_engine(self._engine)
 
         self._refresh_metrics(updated=False)
@@ -1388,6 +1427,9 @@ class PanCNSPlasticity:
             self.op_e_post.mul_(self._q_op_elig).add_(self._sample_activity(sp_1d, gr_1d, self.op_post_global), alpha=(1.0 - self._q_op_elig) * rs)
         if self.op_mn_global_i.numel() > 0:
             self.op_e_mn.mul_(self._q_op_elig).add_(sp_1d.index_select(0, self.op_mn_global_i), alpha=(1.0 - self._q_op_elig) * rs)
+        if self.n_lal_edges > 0 and self.enable_lal_dn_plasticity:
+            self.lal_e_pre.mul_(self._q_op_elig).add_(sp_1d.index_select(0, self.lal_pre_global), alpha=(1.0 - self._q_op_elig) * rs)
+            self.lal_e_post.mul_(self._q_op_elig).add_(sp_1d.index_select(0, self.lal_post_global), alpha=(1.0 - self._q_op_elig) * rs)
 
         self._step_count += 1
         do_update = (not self._frozen) and (self._step_count % self.update_interval_ms == 0)
@@ -1622,6 +1664,21 @@ class PanCNSPlasticity:
             if self.n_op_edges > 0 and p["op_k_decay_s"] > 0.0:
                 self.op_mult.add_(p["op_k_decay_s"] * (1.0 - self.op_mult) * dt_s).clamp_(omin, omax)
 
+        # 7. Site 3 (OPTIONAL, OFF by default; anatomically inferred hypothesis):
+        #    `MBON/PFL/LAL/SMP -> DN` 3-factor neuromodulatory plasticity (zero target action/backprop!).
+        self._last_lal_valence = r_val
+        if self.enable_lal_dn_plasticity and self.n_lal_edges > 0:
+            lmin, lmax = p["lal_w_min"], p["lal_w_max"]
+            lhalf = p["lal_rate_half_hz"]
+            if abs(r_val) > 0.03:
+                up_l = self.lal_e_pre / (self.lal_e_pre + lhalf)
+                uo_l = self.lal_e_post / (self.lal_e_post + lhalf)
+                elig_l = up_l.index_select(0, self.lal_edge_pre) * uo_l.index_select(0, self.lal_edge_post)
+                hr_l = (lmax - self.lal_mult) if r_val > 0.0 else (self.lal_mult - lmin)
+                self.lal_mult.add_(p["lal_k_syn_s"] * r_val * elig_l * hr_l.clamp_min(0.0) * dt_s).clamp_(lmin, lmax)
+            if p["lal_k_decay_s"] > 0.0:
+                self.lal_mult.add_(p["lal_k_decay_s"] * (1.0 - self.lal_mult) * dt_s).clamp_(lmin, lmax)
+
     @staticmethod
     def _vec_stats(t: torch.Tensor) -> tuple[float, float, float, float]:
         if t.numel() == 0:
@@ -1667,6 +1724,8 @@ class PanCNSPlasticity:
             "op_mult_mean": float(self.op_mult.mean().item()) if self.n_op_edges > 0 else 1.0,
             "op_vth_abs_max_mv": float(self.op_vth_offset.abs().max().item()) if self.op_mn_global_i.numel() > 0 else 0.0,
             "op_valence": float(self._last_op_valence),
+            "lal_mult_mean": float(self.lal_mult.mean().item()) if self.n_lal_edges > 0 else 1.0,
+            "lal_enabled": 1.0 if self.enable_lal_dn_plasticity else 0.0,
             "frozen": 1.0 if self._frozen else 0.0,
             "updated": 1.0 if updated else 0.0,
         }
@@ -1747,6 +1806,9 @@ class PanCNSPlasticity:
             "op_e_mn": self.op_e_mn.detach().cpu().clone(),
             "op_mult": self.op_mult.detach().cpu().clone(),
             "op_vth_offset": self.op_vth_offset.detach().cpu().clone(),
+            "lal_e_pre": self.lal_e_pre.detach().cpu().clone(),
+            "lal_e_post": self.lal_e_post.detach().cpu().clone(),
+            "lal_mult": self.lal_mult.detach().cpu().clone(),
             "home_vec_xy": self.home_vec_xy.detach().cpu().clone(),
             "pfl_rates_3": self.pfl_rates_3.detach().cpu().clone(),
             "pi_food_state": self.pi_food_state.detach().cpu().clone(),
@@ -1770,6 +1832,11 @@ class PanCNSPlasticity:
                 dtype=torch.int64,
             ),
             "meta_last_op_valence": torch.tensor([self._last_op_valence], dtype=torch.float64),
+            "meta_lal_flags": torch.tensor(
+                [self.n_lal_edges, 1 if self.enable_lal_dn_plasticity else 0],
+                dtype=torch.int64,
+            ),
+            "meta_last_lal_valence": torch.tensor([self._last_lal_valence], dtype=torch.float64),
         }
 
     @torch.no_grad()
@@ -1801,6 +1868,11 @@ class PanCNSPlasticity:
         self.enable_operant_vnc = True
         self.foxp_knockout = False
         self._last_op_valence = 0.0
+        self.lal_e_pre.zero_()
+        self.lal_e_post.zero_()
+        self.lal_mult.fill_(1.0)
+        self.enable_lal_dn_plasticity = False
+        self._last_lal_valence = 0.0
         self.cx_rng.manual_seed(self._cx_seed)
         self._last_cx_gate_t = None
 
@@ -1813,6 +1885,7 @@ class PanCNSPlasticity:
             "fbe_r_pre", "fbe_r_post", "fbe_mult",
             "ka_r_pre", "ka_mult",
             "op_e_pre", "op_e_post", "op_e_mn", "op_mult", "op_vth_offset",
+            "lal_e_pre", "lal_e_post", "lal_mult",
             "home_vec_xy", "pfl_rates_3", "pi_food_state",
         )
         for name in tensor_names:
@@ -1852,6 +1925,12 @@ class PanCNSPlasticity:
                 self.foxp_knockout = bool(opf[2] != 0)
         if "meta_last_op_valence" in state:
             self._last_op_valence = float(state["meta_last_op_valence"].detach().cpu().reshape(-1)[0].item())
+        if "meta_lal_flags" in state:
+            lf = state["meta_lal_flags"].detach().cpu().tolist()
+            if len(lf) >= 2:
+                self.enable_lal_dn_plasticity = bool(lf[1] != 0)
+        if "meta_last_lal_valence" in state:
+            self._last_lal_valence = float(state["meta_last_lal_valence"].detach().cpu().reshape(-1)[0].item())
 
         self._push_weights_to_engine(self._engine)
         self._refresh_metrics(updated=False)

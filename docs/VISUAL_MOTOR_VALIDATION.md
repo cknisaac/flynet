@@ -53,3 +53,17 @@ Generated deterministically by `python experiments/phase3_visual_motor/run_visua
 2. **`fast_75k` Visual Calyx Gap:** While `full_malecns` organically recruits `KCg-d`/`KCab-p` from native `R1–R8` pixels (`repeat_cos = 1.0`), `fast_75k`'s 29-channel analytical retina fails to activate visual KCs (`0 ms` active) — targeted directly in **Block 2** of the 6-hour run.
 3. **`full_malecns` Looming vs Receding:** Native EM `LC4/LPLC2` fired strongly to *both* expanding and contracting dark luminance transients (`38.75` vs `38.20 Hz`, dropping `99.2%` when silenced), indicating contrast-transient tuning overshadows expansion selectivity without motion-opponent tuning.
 4. **Distractor Robustness:** Target-vs-background alignment (`0.117–0.144`) falls below `0.30` under global drifting grating distractors, documenting a real crowding limitation for cluttered game scenes.
+
+---
+
+## 3. 6-Hour Goal Run — Block 2 Fix: `fast_75k` Accessory Calyx VPN Disinhibition
+
+- **Root Cause Found:** In `flynet_malecns_em_vpn_29ch_v2.npz`, `aMe12` (`n=6`, top `KCg-d` input) had `W_opt_pos = 0` and `W_opt_neg = [('Dm9', 0.985), ('R8p', 0.471), ('R7p', 0.129)]`; `aMe26`, `MeVP41`, and `LoVP42` were similarly dominated by hyperpolarizing `Dm8a/Dm8b/Dm9` (`opt_sign = -1.0`). Previously `vision.py` discarded negative deflections (`cd_now < r_cd_eq`).
+- **Biophysical Fix (`src/flynet/inputs/vision.py`):** Added `cd_drop_col = F.relu(r_cd_eq - cd_now - db)` scaled by `W_cd_neg` **scoped strictly to `is_calyx_vpn`** (zero KC bypasses, zero perturbation to `MeTu`/`LC4`/`LPLC2`).
+- **Dark-Silence Check (`fast_75k`, CUDA):** Total darkness (`frame=0`) gives exact **`0.00 Hz`** across all 9 accessory calyx VPNs and all KCs (`KCg-d`, `KCab-p`, `KCab-s`, `KCapbp-m`), while bright/bar stimuli organically fire `aMe12=68 Hz`, `MeVP41=129 Hz`, `LoVP42=129 Hz`, `PLP095=8.33 Hz`, `KCg-d=1.05–1.09 Hz`, `KCab-p=0.19 Hz` (`KCab-s=0.0`, `KCapbp-m=0.0`).
+- **Post-Fix Phase 3 `fast_75k` (`visual_motor_validation.json`):**
+  - `dur_vis_kc_active_ms`: `0 / 0 / 0 ms` → **`5 / 5 / 10 ms`**
+  - `loom_over_recede_ratio`: **`4.308×`** (`31.42 vs 7.29 Hz`)
+  - `repeat_reliability_cos_vpn`: **`1.000`**; `spatial_lat_left/right`: **`+1.0 / -1.0`** (`cos_lr = 0.243`)
+  - `dir_cos_lr_vpn`: **`0.643`**, `dir_cos_ud_vpn`: **`0.628`**, `distractor_target_alignment_cos`: `0.118`
+  - `untrained_arb_left/right_t1_diff_uN`: `0.096 / 0.098 µN` (still requires genuine learning!)

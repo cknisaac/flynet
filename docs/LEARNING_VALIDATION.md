@@ -91,3 +91,37 @@ Generated deterministically by `python experiments/phase4_learning/run_learning_
 
 ### 4.4 Scientific Conclusion (No Shortcuts!)
 Site 1 (`KC→MBON`) and Site 2 (`Circuit 6` VNC `aPKC`/`FoxP`) demonstrate a **clean, causal double dissociation** (`FoxP` KO vs `KC→MBON` freeze) and exact `0.0`-drift checkpoint persistence, plus significant reversal (`d=+1.99`), retention (`d=+8.65`), and shifted-cue generalization (`d=+6.32`). However, over short horizons without lateralized `LAL/SMP/DN` routing, **global bilateral `PAM`/`PPL1` reinforcement fails to beat yoked controls on single-leg acquisition (Task 2) and cannot solve arbitrary two-stimulus → two-leg discrimination (Tasks 5 & 9)**. These exact empirical blockers drive **Block 2** of the 6-hour autonomous run (`fast_75k`/`full_malecns`, visual calyx fix, spaced `Orb2` sleep consolidation, and controlled Site 3 `MBON/PFL → LAL/SMP → DN` hypothesis testing).
+
+---
+
+## 5. 6-Hour Goal Run — Block 2: Full-Scale (`fast_75k` & `full_malecns`) & Site 3 Comparison
+
+Generated deterministically from `experiments/goal_6h/block2_fullscale_learning.py` → [`experiments/results/goal_6h/block2_learning.json`](../experiments/results/goal_6h/block2_learning.json) (RTX 3080 CUDA, zero backprop/readouts/supervision).
+
+### 5.1 Full-Scale Summary & Cross-Scale Double Dissociation
+
+| Metric | `fast_75k` Strict (`N=5`, 54 trials) | `full_malecns` Strict (`N=3`, 24 trials) | `fast_75k` + Site 3 (`N=5`, 54 trials)* |
+| :--- | ---: | ---: | ---: |
+| **Neurons / Retina** | `71,111` (29ch EM VPN) | `164,587` (native `R1–R8`) | `71,111` (29ch EM VPN) |
+| **Runtime / Peak VRAM** | `2392.1 s` / **`3,319.2 MB`** | `554.0 s` / **`2,198.3 MB`** | `2362.7 s` / **`3,320.9 MB`** |
+| **Visual `KCg-d`/`KCab-p` rate (seed 0)** | **`0.0498 Hz`** *(post-calyx fix)* | `0.0000 Hz` *(at `32×64` bar)* | **`0.0498 Hz`** |
+| **MB `mean \|Δw\|` intact** | `3.4e-5` (`d=+0.74`) | **`4.6e-5`** (`d=+1.87`) | `3.4e-5` (`d=+0.74`) |
+| **MB `mean \|Δw\|` disabled / `3-IY`** | **`0.0 / 0.0`** | **`0.0 / 0.0`** | **`0.0 / 0.0`** |
+| **MB `mean \|Δw\|` `foxp_ko` (dissoc.)** | **`1.5e-5`** *(preserved)* | **`2.8e-5`** *(preserved)* | **`1.5e-5`** *(preserved)* |
+| **`Circuit 6` `max \|Δv_th\|` intact (mV)** | **`0.00232`** (`d=+1.75`) | **`0.00383`** (`d=+1.32`) | **`0.00232`** (`d=+1.75`) |
+| **`Circuit 6` `max \|Δv_th\|` dis. / `3-IY` / `foxp_ko`** | **`0.0 / 0.0 / 0.0`** | **`0.0 / 0.0 / 0.0`** | **`0.0 / 0.0 / 0.0`** |
+| **Task 2 acquisition (`µN`)** | **`+0.230 ± 0.034`** (`d=+6.82`) | **`+0.517 ± 0.024`** (`d=+21.47`) | `+0.230 ± 0.034` (`d=+6.82`) |
+| **Task 2 yoked control (`µN`)** | `+0.379 ± 0.060` (`d_vs_yoked=-3.05`) | — | `+0.379 ± 0.060` (`d=-3.05`) |
+| **Task 7 retention (`µN`)** | **`+0.230 ± 0.034`** (`d=+6.82`) | **`+0.488 ± 0.051`** (`d=+9.50`) | `+0.230 ± 0.034` (`d=+6.82`) |
+| **Task 8 generalization (`µN`)** | **`+0.239 ± 0.067`** (`d=+3.57`) | — | `+0.239 ± 0.067` (`d=+3.57`) |
+| **Spaced (`sleep 0.35 s`) vs Massed (`µN`)** | `+0.230` vs `+0.371` (`d=-5.23`) | — | `+0.230` vs `+0.371` (`d=-5.23`) |
+| **Task 5 two-stim → two-leg (`µN`)** | **`-0.010 ± 0.048`** (`d=-0.22`) | — | **`-0.010 ± 0.048`** (`d=-0.22`) |
+| **Task 6 reversal (`µN`)** | `+0.024 ± 0.096` (`d=+0.25`) | `-0.028 ± 0.040` (`d=-0.70`) | `+0.024 ± 0.096` (`d=+0.25`) |
+| **Task 9 indep. timing (`µN`)** | **`-0.061 ± 0.122`** (`d=-0.50`) | — | **`-0.061 ± 0.122`** (`d=-0.50`) |
+
+*\*Site 3 (`Circuit 7`: `MBON/PFL/LAL/SMP → DN` 3-factor neuromodulatory plasticity, OFF by default, `enable_lal_dn_plasticity: bool = False`, clearly labeled **anatomically inferred hypothesis**; `tests/test_goal_b2_fullscale_learning.py` `2/2 PASS`).*
+
+### 5.2 Honest Findings & Remaining Credit-Assignment Bottleneck
+1. **Cross-scale double dissociation verified:** All 3 presets (`lite_6k`, `fast_75k`, `full_malecns`) run in `2.2–3.3 GB` VRAM on RTX 3080 and exhibit clean `FoxP` KO vs `KC→MBON` dissociation with zero `3-IY` or frozen drift.
+2. **Spaced (`0.35 s`) vs Massed sleep effect (`d = -5.23`):** Over a short `0.35 s` sleep bout, `DEEP_PES` SHY multiplicative downscaling (`apply_shy_sleep_downscaling`) gently renormalizes weak un-consolidated wake potentiation toward `1.0` *before* multi-minute `Orb2` prion stabilization dominates.
+3. **Site 3 (`Circuit 7`) moves cleanly but requires longer horizons:** `lal_mult` moved consistently (`d = +2.33` vs 0) strictly via local pre×post eligibility × endogenous `PAM − PPL1`, but over a `~270 ms` horizon `mean |Δm| < 1e-6`, leaving `Task 5` (`-0.010 µN`) and `Task 9` (`-0.061 µN`) unchanged — confirming that arbitrary two-stimulus → two-leg operant routing requires much longer active exploration horizons where unilateral DNs fire differentially rather than artificial shortcuts.

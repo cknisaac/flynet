@@ -2800,6 +2800,7 @@ class CompoundEyeVisionPort:
             "is_lptc": torch.as_tensor(is_lptc, dtype=torch.bool, device=dev),
             "is_lplc2": torch.as_tensor(is_lplc2, dtype=torch.bool, device=dev),
             "is_lc4": torch.as_tensor(is_lc4, dtype=torch.bool, device=dev),
+            "is_calyx_vpn": torch.as_tensor(is_calyx_vpn, dtype=torch.bool, device=dev),
             "lplc2_rows": torch.as_tensor(lplc2_rows, dtype=torch.long, device=dev),
             "P_arms_lplc2": torch.as_tensor(P_arms_lplc2, dtype=torch.float32, device=dev),
             "P_outer_lplc2": torch.as_tensor(P_outer_lplc2, dtype=torch.float32, device=dev),
@@ -3054,7 +3055,18 @@ class CompoundEyeVisionPort:
         cd_pos_col = F.relu(cd_now - self.r_cd_eq.view(1, 1, -1) - db).reshape(
             2 * N_HEX_COLS, N_OPTIC_CHROMATIC_DRA_CHANNELS
         )
+        cd_drop_col = F.relu(self.r_cd_eq.view(1, 1, -1) - cd_now - db).reshape(
+            2 * N_HEX_COLS, N_OPTIC_CHROMATIC_DRA_CHANNELS
+        )
         cd_pool = cache["P"] @ cd_pos_col
+        cd_drop_pool = cache["P"] @ cd_drop_col
+        # Scope Dm8a/Dm8b/Dm9 hyperpolarization disinhibition strictly to accessory calyx VPNs
+        # so MeTu / LC4 / LPLC2 baseline thresholds stay completely unperturbed.
+        cd_drop_term = torch.where(
+            cache["is_calyx_vpn"],
+            (cache["W_cd_neg"] * cd_drop_pool).sum(dim=1),
+            self._zero_t,
+        )
 
         p_glucl = float(getattr(engine, "pharm_glucl_avail", 1.0))
         p_rdl = float(getattr(engine, "pharm_rdl_avail", 1.0))
@@ -3062,6 +3074,7 @@ class CompoundEyeVisionPort:
         vpn_ge = self.cfg.vpn_g_exc_gain_ns * lptc_mult * (
             (cache["W_pos"] * dr_pool).sum(dim=1)
             + (cache["W_cd_pos"] * cd_pool).sum(dim=1)
+            + cd_drop_term
             + F.relu(g_cp_signed)
         )
         vpn_gi = self.cfg.vpn_g_inh_gain_ns * (
