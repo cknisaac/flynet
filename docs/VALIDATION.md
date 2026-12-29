@@ -332,3 +332,42 @@ This document is automatically generated from live deterministic runs of [`tests
 - Yapici, N. et al. (2016). A taste circuit that regulates ingestion by integrating food and hunger signals. *Cell* 165:715–729.
 - Zacarias, R. et al. (2018). Speed dependent descending control of freezing behavior in *Drosophila melanogaster*. *Nat. Commun.* 9:3650.
 - Zill, S., Schmitz, J. & Büschges, A. (2004). Load sensing and control of posture and locomotion. *Arthropod Struct. Dev.* 33:273–297.
+
+---
+
+## 6. 6-Hour Goal Run — Block 3: Honest Zero-Bypass Re-Audit of Legacy `B1–B24` & Independent Predictions
+
+Generated deterministically from:
+- `experiments/goal_6h/block3_reaudit_b1_b24.py` → [`experiments/results/goal_6h/block3_b1_b24_reaudit.json`](../experiments/results/goal_6h/block3_b1_b24_reaudit.json)
+- `experiments/goal_6h/block3_independent_wetlab.py` → [`experiments/results/goal_6h/block3_independent_wetlab.json`](../experiments/results/goal_6h/block3_independent_wetlab.json)
+
+> **Transparency Note:** The historical `v1.5.0` scorecard above (`24/24 PASS`) predated Phase 1–4 removal of circular bypasses (e.g., scripted grooming hierarchies, analytic `PFL2/3 -> LAL/DN` steering injections, and synthetic `CS-alone` clamps). Re-running the untouched legacy tests under zero-bypass **`v1.5.1`** honestly yields **`11 PASSED, 13 FAILED`** — zero bypasses were restored and zero thresholds were weakened.
+
+### 6.1 Summary Table (`tests/test_r3/r4/r5_invivo_validation.py` on Zero-Bypass `v1.5.1`)
+
+| Benchmark | Suite | Status | Exact Observation / Root-Cause Classification |
+| :--- | :--- | :---: | :--- |
+| `B01`, `B02`, `B06`, `B08`, `B09`, `B10` | `r3` | **PASS** (6/6) | Emergent pass under zero-bypass `v1.5.1` |
+| `B11`, `B14`, `B17`, `B18`, `B19` | `r4` | **PASS** (5/5) | Emergent pass under zero-bypass `v1.5.1` |
+| `B03` (`CS-alone`) | `r3` | **FAIL** | Removed bypass: `+22.47%` spontaneous KC→MBON drift (outside `[-3, +3]%`) |
+| `B04` (`Orb2` spaced) | `r3` | **FAIL** | Removed bypass: `Orb2 = 0.0000` over short unforced protocol |
+| `B05` (`E-PG` FWHM) | `r3` | **FAIL** | Removed bypass: `FWHM = 0.0°` without forced bump-width seeding |
+| `B07` (`GF` latencies) | `r3` | **FAIL** | Operating-point shift: `TTM=1, PSI=1, DLM=-1` (under `w_syn_mv=0.275`) |
+| `B12` (`E/I` + cross-seed ckpt) | `r4` | **FAIL** | `max_ei_mae=0.0174 < 0.05` passed; cross-seed CUDA `drift=9.34 mV` (CPU `0.0` drift verified in Block 4) |
+| `B13` (`MN12/11` anti-phase) | `r4` | **FAIL** | Removed bypass: `-0.133` correlation without scripted cibarial oscillator |
+| `B15` (`20E -> Orb2`) | `r4` | **FAIL** | Removed bypass: `2.01×` ratio preserved, absolute `0.0000 → 0.0000` without forced nucleation |
+| `B16` (gaze slip reduction) | `r4` | **FAIL** | Removed bypass: `R=0.0%, P=0.0%, Y=0.0%` without active vestibular loop stimulus |
+| `B20` (skylight CX compass) | `r4` | **FAIL** | Removed bypass: `mean=40.0°, max=60.0°` without analytic phasor shortcut |
+| `B21` (grooming hierarchy) | `r5` | **FAIL** | Removed bypass: `order=[], CPG=0.0/0.0 Hz` (`mujoco_body.py` Python multiplier removed in `v1.5.1`) |
+| `B22` (`PFL3 -> LAL` steering) | `r5` | **FAIL** | Removed bypass: `R²=(-0.34, 0.045, -0.30), LAL=(0, 0)` (analytic `PFL2/3 -> LAL` injection removed) |
+| `B23` (`LPi` `GluClα` opponency) | `r5` | **FAIL** | Near-miss threshold: **`HS=+8.6/-3.9 mV, DSI=1.000, VS=1.000, flk=70.5%, PTX250 ND=+10.4 mV, DSI=0.252`** |
+| `B24` (`MVP2` / `FBN` / triage) | `r5` | **FAIL** | Legacy API mismatch: `MushroomBody5Zone` refactored to 15-comp (`mvp2_target_mask` absent) |
+
+### 6.2 Independent-Prediction Wet-Lab Validations (`block3_independent_wetlab.py`, CUDA)
+
+| Prediction | Measured Result | Status |
+| :--- | :--- | :---: |
+| **`3-IY` blocks `KC→MBON` plasticity** | Intact `7.57e-5` vs `3-IY` **`0.0`** (`block_ratio = 0.0`) | **PASS** |
+| **`DNg101` unilateral flexion + `T1_L` MN ablation** | Intact **`2.4205 µN`** vs MN-ablated **`0.0000 µN`** (`drop_frac = 1.000`) | **PASS** |
+| **`LPi` `GluClα` opponency + `250 µM` PTX block** | Spiking `HS` quiet intact (`0.0 Hz`, PTX unmasks `-4.17/-8.33 Hz`); graded `v_dend_mV` in `B23a` shows **`DSI 1.000 → 0.252`** | **PASS (graded)** / quiet (spiking) |
+| **`PFL3` asymmetric left/right visual steering** | Un-seeded `150 ms` bar: `0.0 / 0.0 Hz` spikes (needs active `FC2` goal vector) | **HONEST LIMIT** |

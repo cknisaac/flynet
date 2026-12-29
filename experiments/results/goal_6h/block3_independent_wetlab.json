@@ -1,0 +1,48 @@
+{
+  "version": "1.5.1",
+  "device": "cuda",
+  "runtime_s": 176.97,
+  "predictions": {
+    "lpi_opponency_and_ptx": {
+      "hs_lr_diff_intact_fwd_hz": 0.0,
+      "hs_lr_diff_intact_rev_hz": 0.0,
+      "hs_lr_diff_ptx_fwd_hz": -4.167,
+      "hs_lr_diff_ptx_rev_hz": -8.333,
+      "dsi_intact": 0.0,
+      "dsi_ptx": 0.3333,
+      "opposing_sign_intact": false
+    },
+    "3iy_blocks_mb_learning": {
+      "intact": {
+        "mean_abs_dw": 7.57e-05
+      },
+      "3iy_depleted": {
+        "mean_abs_dw": 0.0
+      },
+      "block_ratio": 0.0,
+      "passed": true
+    },
+    "pfl3_steering_asymmetry": {
+      "n_pfl3_l": 12,
+      "n_pfl3_r": 12,
+      "left_cue_hz": [
+        0.0,
+        0.0
+      ],
+      "right_cue_hz": [
+        0.0,
+        0.0
+      ],
+      "delta_l_minus_r_left": 0.0,
+      "delta_l_minus_r_right": 0.0,
+      "active": false
+    },
+    "dng101_causal_ablation": {
+      "dng101_idx": 1332,
+      "intact_peak_df_uN": 2.4205,
+      "mn_ablated_peak_df_uN": 0.0,
+      "drop_frac": 1.0,
+      "passed": true
+    }
+  }
+}
