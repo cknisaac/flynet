@@ -45,7 +45,8 @@ def test_nan_inf_saccade_efference_copy_guard(lite_engine: MaleCNSEngine) -> Non
         assert float(eng._ext_gi.abs().max().item()) == 0.0
         assert float(eng._ext_i_d_pA.abs().max().item()) == 0.0
 
-    # Valid finite saccade still injects cleanly
+    # Valid finite saccade still injects cleanly when diagnostic EC is explicitly enabled
+    vp.cfg.enable_diagnostic_saccade_ec = True
     eng._ext_gi.zero_()
     eng._ext_i_d_pA.zero_()
     g_valid = vp._inject_lptc_saccade_efference_copy(eng, (0.0, 0.0, 8.0), oa_gain=1.0)
@@ -58,9 +59,11 @@ def test_vision_cross_device_rng_reload_and_legacy_state_cleanup(lite_engine: Ma
     eng = lite_engine
     vp = CompoundEyeVisionPort(device="cpu", seed=19)
     vp.cfg.stochastic_photons = True
-    bright = np.full((24, 48, 3), 220, dtype=np.uint8)
-    for _ in range(15):
-        vp.step_1ms(eng, vision=bright, p1_arousal=1.0, return_metrics=False)
+    for step_i in range(25):
+        bar = np.zeros((24, 48, 3), dtype=np.uint8)
+        x0 = (step_i * 2) % 48
+        bar[:, x0 : min(48, x0 + 8), 1] = 240
+        vp.step_1ms(eng, vision=bar, p1_arousal=1.0, return_metrics=False)
 
     # Confirm port has been driven well away from dark equilibrium
     assert float((vp.v_lpi - vp._dark_snapshot["v_lpi"]).abs().max().item()) > 1e-4
@@ -92,6 +95,7 @@ def test_vision_cross_device_rng_reload_and_legacy_state_cleanup(lite_engine: Ma
         torch.cuda.empty_cache()
 
     # 3) Legacy checkpoint load into already-stepped port resets missing state tensors & preserves v_dm9 fallback
+    bright = np.full((24, 48, 3), 220, dtype=np.uint8)
     vp_dirty = CompoundEyeVisionPort(device="cpu", seed=19)
     for _ in range(20):
         vp_dirty.step_1ms(eng, vision=bright, p1_arousal=1.0, return_metrics=False)

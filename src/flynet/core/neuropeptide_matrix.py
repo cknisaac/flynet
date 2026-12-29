@@ -195,10 +195,10 @@ PEPTIDE_CATALOG_32: Final[tuple[NeuropeptideSpec, ...]] = (
         role="Circadian & state-dependent locomotor arousal",
     ),
     NeuropeptideSpec(
-        peptide_id=23, name="ITP", receptor="ITPR", g_protein="G_q/G_i",
+        peptide_id=23, name="ITP", receptor="Gyc76C", g_protein="rGC_cGMP",
         default_sign=-1, tau_decay_s=35.0, tau_ca_dcv_ms=120.0,
         ca_thresh_hz=6.5, ca_k_half_hz=12.0, k_release_s=1.15, kd_receptor=0.35,
-        role="Ion transport peptide antidiuretic thirst gating & evening clock output",
+        role="Ion transport peptide (Gyc76C receptor guanylyl cyclase; Gera 2024) antidiuretic thirst gating & evening clock output",
     ),
     NeuropeptideSpec(
         peptide_id=24, name="Burs", receptor="rk", g_protein="G_s",
@@ -246,7 +246,7 @@ PEPTIDE_CATALOG_32: Final[tuple[NeuropeptideSpec, ...]] = (
         peptide_id=31, name="CAP2b_PK", receptor="PK2-R", g_protein="G_q",
         default_sign=1, tau_decay_s=12.0, tau_ca_dcv_ms=120.0,
         ca_thresh_hz=6.5, ca_k_half_hz=12.0, k_release_s=1.25, kd_receptor=0.35,
-        role="Pyrokinin / SEZ Hugin neurons gating feeding suppression vs locomotor drive",
+        role="Pyrokinin / SEZ Hugin (legacy key CAP2b_PK; true CAP2b aliases to CAPA) gating feeding suppression vs locomotor drive",
     ),
 )
 
@@ -263,6 +263,9 @@ _PEPTIDE_ALIASES: Final[dict[str, str]] = {
     "proc": "Proctolin",
     "tachykinin": "Tk",
     "natalisin": "NTL",
+    "cap2b": "CAPA",
+    "cap2b_1": "CAPA",
+    "cap2b_2": "CAPA",
     "hugin": "CAP2b_PK",
     "hug": "CAP2b_PK",
     "pk": "CAP2b_PK",
@@ -621,6 +624,17 @@ class NeuropeptideGPCRMatrix:
         idx_dan = _grp("DAN")
         idx_pam = _grp("PAM")
         idx_ppl1 = _grp("PPL1")
+        idx_ppl101 = np.array(
+            [i for i in range(n) if cts[i] == "PPL101" or fws[i] == "PPL101"],
+            dtype=np.int64,
+        )
+        if len(idx_ppl101) == 0 and len(idx_ppl1) > 0:
+            idx_ppl101 = idx_ppl1[:2]
+        idx_dan_non_ppl101 = (
+            np.setdiff1d(idx_dan, idx_ppl101, assume_unique=True)
+            if len(idx_ppl101) > 0
+            else idx_dan
+        )
         idx_dpm = _grp("DPM")
         idx_epg = _grp("EPG")
         idx_delta7 = _grp("Delta7")
@@ -808,25 +822,50 @@ class NeuropeptideGPCRMatrix:
         pc1_or_fru = idx_pc1 if len(idx_pc1) > 0 else _stride_cap(idx_frudsx, 128)
         alpn_or_orn = idx_alpn if len(idx_alpn) > 0 else idx_orn
         court_song_set = set(int(x) for x in idx_court_song)
+        # Male aggression pathway (Asahina et al. Cell 2014): strictly male P1a / Tk / aIPg_m (AIP),
+        # excluding female-only/shared non-_m aIPg and pC1d/pC1e (kept exclusively in sex="female" overlay).
+        def _is_female_agg_only(idx_i: int) -> bool:
+            ct_i = cts[idx_i]
+            return (
+                (ct_i.startswith("aIPg") and not ct_i.startswith("aIPg_m"))
+                or ct_i.startswith(("pC1d", "pC1e"))
+                or ct_i == "pC1_13a"
+            )
+
+        idx_tk_male = np.array(
+            [int(x) for x in self.src_indices["Tk"] if int(x) not in court_song_set and not _is_female_agg_only(int(x))],
+            dtype=np.int64,
+        )
         idx_agg_raw = np.unique(
             np.concatenate(
                 [
                     np.array(
-                        [i for i, ct in enumerate(cts) if ct.startswith(("aIPg", "pC1d", "pC1e", "DNp09", "DNg02"))],
+                        [
+                            i for i, ct in enumerate(cts)
+                            if ct.startswith(("aIPg_m", "P1a", "DNp09", "DNg02")) or ct == "AVLP727m"
+                        ],
                         dtype=np.int64,
                     ),
+                    idx_tk_male,
                     pc1_or_fru,
                 ]
             )
         )
-        idx_agg_lunge = np.array([int(x) for x in idx_agg_raw if int(x) not in court_song_set], dtype=np.int64)
+        idx_agg_lunge = np.array(
+            [int(x) for x in idx_agg_raw if int(x) not in court_song_set and not _is_female_agg_only(int(x))],
+            dtype=np.int64,
+        )
         self._agg_lunge_idx_t = torch.from_numpy(idx_agg_lunge).to(device=self.device, dtype=torch.long)
         idx_aipg = np.array(
-            [i for i, ct in enumerate(cts) if ct.startswith(("aIPg", "pC1d", "pC1e")) and i not in court_song_set],
+            [
+                i for i, ct in enumerate(cts)
+                if (ct.startswith(("aIPg_m", "P1a")) or ct == "AVLP727m")
+                and i not in court_song_set
+            ],
             dtype=np.int64,
         )
         if len(idx_aipg) == 0:
-            idx_aipg = idx_agg_lunge
+            idx_aipg = idx_tk_male if len(idx_tk_male) > 0 else idx_agg_lunge
         idx_dng02 = np.array([i for i, ct in enumerate(cts) if ct.startswith("DNg02")], dtype=np.int64)
         idx_dnp09 = np.array([i for i, ct in enumerate(cts) if ct.startswith("DNp09")], dtype=np.int64)
         if len(idx_dnp09) == 0:
@@ -897,8 +936,9 @@ class NeuropeptideGPCRMatrix:
                 (idx_kc, +0.45),           # MB KC neuromodulatory tone
                 (idx_ipc_or_sez, -0.60),   # IPC / sleep-circuit G_i gating
             ],
+            # Single canonical source of dNPF (G_i) and dILP (satiety brake) modulation onto PPL101 (MP1):
             "dNPF": [
-                (idx_ppl1, -1.00),         # Inhibits PPL1 aversive brake (G_i NPFR!)
+                (idx_ppl1, -1.00),         # Inhibits PPL1/PPL101 aversive brake (G_i NPFR!)
                 (pc1_or_fru, +0.75),       # Disinhibits/promotes male courtship P1/pC1
                 (idx_mn_per, +0.70),       # Promotes appetitive feeding PER
                 (idx_dn_fwd, +0.55),       # Promotes food-seeking locomotion
@@ -1032,18 +1072,21 @@ class NeuropeptideGPCRMatrix:
             "dILP2": [
                 (idx_orn, -0.80),          # Insulin satiety gating on ORNs
                 (idx_sez, -0.75),          # SEZ gustatory/feeding satiety brake
-                (idx_dan, -0.60),          # Attenuates hunger-driven DAN tone
+                (idx_dan_non_ppl101, -0.60),  # Attenuates hunger-driven DAN tone
+                (idx_ppl101, +0.60),       # Canonical satiety restoration of tonic PPL101 (MP1) brake
             ],
             "dILP3": [
                 (idx_orn, -0.70),          # Glycemic satiety gating on ORNs
                 (idx_grn_sweet, -0.90),    # Strong sweet taste attenuation
                 (idx_sez, -0.70),
                 (idx_pam, -0.60),
+                (idx_ppl101, +0.55),       # Canonical satiety restoration of tonic PPL101 (MP1) brake
             ],
             "dILP5": [
                 (idx_orn, -0.70),          # Chronic nutritional satiety gating
                 (idx_sez, -0.70),
-                (idx_dan, -0.70),
+                (idx_dan_non_ppl101, -0.70),
+                (idx_ppl101, +0.65),       # Canonical satiety restoration of tonic PPL101 (MP1) brake
             ],
             "AKH": [
                 (idx_dn_fwd, +1.00),       # Starvation hyperactivity locomotion boost!
@@ -1420,12 +1463,12 @@ class NeuropeptideGPCRMatrix:
 
     @property
     def agg_threat_drive(self) -> float:
-        """`Tk`/`aIPg`/`DNg02` bilateral wing-threat agonistic drive in `[0, 1]`."""
+        """Male `P1a`/`Tk`/`aIPg_m`/`DNg02` bilateral wing-threat agonistic drive in `[0, 1]`."""
         return float(self._agg_threat_t.item())
 
     @property
     def agg_lunge_drive(self) -> float:
-        """Episodic `aIPg`/`DNp09` agonistic lunge burst drive in `[0, 1]`."""
+        """Episodic male `P1a`/`Tk`/`aIPg_m`/`DNp09` agonistic lunge burst drive in `[0, 1]`."""
         return float(self._agg_lunge_t.item())
 
     @property
@@ -1855,7 +1898,7 @@ class NeuropeptideGPCRMatrix:
         pulse_gate = ((u_p_new > u_s_new) & (ph_new < 12.0) & song_on).to(torch.float32)
         sine_gate = ((u_s_new >= u_p_new) & song_on).to(torch.float32)
 
-        # 5. Tk / aIPg Agonistic Escalation: Wing-Threat -> Episodic Lunge
+        # 5. Male P1a / Tk / aIPg_m Agonistic Escalation: Wing-Threat -> Episodic Lunge
         threat_t = ((agg_cur - 0.12) / 0.43).clamp(0.0, 1.0) * one_m_ref90
         self._agg_threat_t.copy_(threat_t)
 

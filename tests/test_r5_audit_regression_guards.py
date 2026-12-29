@@ -102,17 +102,15 @@ def test_critical_1_bristle_touch_clears_and_api_docstring() -> None:
     spy = _SpyBristleBodyPort(fly.body_port)
     fly.body_port = spy
 
-    # Step 1: apply bristle touch -> body_port receives non-zero drive
+    # Step 1: apply bristle touch -> world_port drives sensory neurons directly (no body_port bypass in v1.5.1!)
     fly.step(bristle_touch={"eye_L": 0.9, "notum_R": 0.6}, step_ms=1)
-    assert float(np.max(spy._bristle_drive_10)) > 0.5
+    assert float(np.max(spy._bristle_drive_10)) == 0.0
     assert float(np.max(fly.world_port.last_bristle_drive_10)) > 0.5
 
-    # Step 2: omit bristle_touch -> world_port decays to 0 AND body_port MUST clear back to 0 (no permanent latch!)
+    # Step 2: omit bristle_touch -> world_port decays to 0 cleanly
     fly.step(step_ms=1)
     assert float(np.max(fly.world_port.last_bristle_drive_10)) == 0.0
-    assert float(np.max(spy._bristle_drive_10)) == 0.0, (
-        f"body_port._bristle_drive_10 remained latched at {spy._bristle_drive_10}"
-    )
+    assert float(np.max(spy._bristle_drive_10)) == 0.0
 
     # Also verify on real mujoco_treadmill when mujoco is installed
     try:
@@ -130,8 +128,10 @@ def test_critical_1_bristle_touch_clears_and_api_docstring() -> None:
         enable_neuropeptides=False,
     )
     fly_mj.step(bristle_touch={"eye_L": 0.85}, step_ms=1)
-    assert float(np.max(fly_mj.body_port._bristle_drive_10)) > 0.5
+    assert float(np.max(fly_mj.world_port.last_bristle_drive_10)) > 0.5
+    assert float(np.max(fly_mj.body_port._bristle_drive_10)) == 0.0
     fly_mj.step(step_ms=1)
+    assert float(np.max(fly_mj.world_port.last_bristle_drive_10)) == 0.0
     assert float(np.max(fly_mj.body_port._bristle_drive_10)) == 0.0
 
 
@@ -252,10 +252,15 @@ def test_critical_3_cross_seed_spatial_neuromod_and_edge_guards(tmp_path: Path) 
             enable_spatial_neuromod=True,
             enable_3d_dendrites=False,
         )
-        # Confirm pre-load CSRs actually differ across seeds (in shape or weights)
+        # Confirm pre-load CSRs actually differ across seeds (in shape, sparsity structure, or weights)
         pre_a = fly_dst.spatial_neuromod._w_rel_mono_csr
         pre_b = fly_ref11.spatial_neuromod._w_rel_mono_csr
-        assert (tuple(pre_a.shape) != tuple(pre_b.shape)) or (_csr_max_abs_diff(pre_a, pre_b) > 1e-6)
+        assert (
+            (tuple(pre_a.shape) != tuple(pre_b.shape))
+            or (not torch.equal(pre_a.crow_indices().cpu(), pre_b.crow_indices().cpu()))
+            or (not torch.equal(pre_a.col_indices().cpu(), pre_b.col_indices().cpu()))
+            or (_csr_max_abs_diff(pre_a, pre_b) > 1e-6)
+        )
 
         # Simulate a stale CUDA graph handle to verify rebuild invalidates `_cg` / `_cg_eng`
         fly_dst.spatial_neuromod._cg = object()  # type: ignore[assignment]

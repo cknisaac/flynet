@@ -126,7 +126,11 @@ def _subms_hh_tree_loop_impl(
     enable_nmda: bool,
     has_ort: bool,
     has_eph: bool,
+    has_gap_d: bool,
+    has_gap_s: bool,
+    has_rect_d: bool,
     has_rect_s: bool,
+    has_nmda_d: bool,
     has_ext_opto: bool,
     has_serial_t45: bool,
     # Engine live state tensors (mutated in-place!)
@@ -141,6 +145,8 @@ def _subms_hh_tree_loop_impl(
     g_glucl: torch.Tensor,
     g_glucl_ext: torch.Tensor,
     g_ort: torch.Tensor,
+    g_nmda_d: torch.Tensor,
+    nmda_unblock_d: torch.Tensor,
     g_bk: torch.Tensor,
     g_dsk: torch.Tensor,
     g_kcnq: torch.Tensor,
@@ -191,6 +197,7 @@ def _subms_hh_tree_loop_impl(
     tri_gaba_sub: torch.Tensor,
     tri_glucl_sub: torch.Tensor,
     tri_ort_sub: torch.Tensor,
+    tri_nmda_sub: torch.Tensor,
     g_d_const: torch.Tensor,
     i_d_const: torch.Tensor,
     g_s_const: torch.Tensor,
@@ -236,11 +243,25 @@ def _subms_hh_tree_loop_impl(
     dg_dsk: torch.Tensor,
     dg_kcnq: torch.Tensor,
     ca_frac_ach: torch.Tensor,
-    # Rectifying SIZ gap junctions
+    # Ohmic & rectifying gap junctions (all evaluated live inside the 25 us substep loop!)
+    gap_d_row: torch.Tensor,
+    gap_d_col: torch.Tensor,
+    gap_d_val: torch.Tensor,
+    gap_d_sum_base: torch.Tensor,
+    gap_s_row: torch.Tensor,
+    gap_s_col: torch.Tensor,
+    gap_s_val: torch.Tensor,
+    gap_s_sum_base: torch.Tensor,
+    rect_d_u: torch.Tensor,
+    rect_d_v: torch.Tensor,
+    rect_d_gmin: torch.Tensor,
+    rect_d_gspan: torch.Tensor,
     rect_s_u: torch.Tensor,
     rect_s_v: torch.Tensor,
     rect_s_gmin: torch.Tensor,
     rect_s_gspan: torch.Tensor,
+    igap_d_sub: torch.Tensor,
+    ggap_d_sub: torch.Tensor,
     igap_s_rect_sub: torch.Tensor,
     ggap_s_rect_sub: torch.Tensor,
     # Ephaptic tensors
@@ -309,6 +330,8 @@ def _subms_hh_tree_loop_impl(
     q_glucl_s: float,
     q_ort_s: float,
     q_nmda_s: float,
+    q_nmda_s_d: float,
+    g_nmda_cap_d: torch.Tensor,
     q_ma_s: float,
     q_ha_s: float,
     q_shab_s: float,
@@ -371,7 +394,7 @@ def _subms_hh_tree_loop_impl(
     cal_cdi_k_d: float,
     cal_vh_b: float,
     cal_ik_b: float,
-    ih_vh: float,
+    ih_vh_vec: torch.Tensor,
     ih_ik: float,
     shk_vh_m: float,
     shk_ik_m: float,
@@ -527,6 +550,9 @@ def _subms_hh_tree_loop_impl(
             g_glucl.mul_(q_glucl_s).add_(tri_glucl_sub)
             if has_ort:
                 g_ort.mul_(q_ort_s).add_(tri_ort_sub)
+            if has_nmda_d:
+                g_nmda_d.mul_(q_nmda_s_d).add_(tri_nmda_sub)
+                torch.minimum(g_nmda_d, g_nmda_cap_d, out=g_nmda_d)
             g_ach_d = g_ach_f + g_ach_s
             g_ach_f_d = g_ach_f
             g_ach_s_d = g_ach_s
@@ -542,17 +568,38 @@ def _subms_hh_tree_loop_impl(
         vd = v_d
         v_eff = vs - v_shift
 
-        # 2. Substep-resolved SIZ rectifying ShakB gap junctions (DNp01 -> TTMn / PSI)
-        if has_rect_s:
+        # 2. Substep-resolved dendritic & SIZ ohmic + rectifying ShakB gap junctions (all inside the 25 us loop!)
+        if has_gap_d or has_rect_d:
+            igap_d_sub.zero_()
+            if has_gap_d:
+                igap_d_sub.squeeze(1).index_add_(0, gap_d_row, gap_d_val * vd.squeeze(1).index_select(0, gap_d_col))
+                ggap_d_sub.copy_(gap_d_sum_base)
+            else:
+                ggap_d_sub.zero_()
+            if has_rect_d:
+                vd_u = vd.squeeze(1).index_select(0, rect_d_u)
+                vd_v = vd.squeeze(1).index_select(0, rect_d_v)
+                g_rd = rect_d_gmin + rect_d_gspan * torch.sigmoid((vd_u - vd_v - rect_v_half) * rect_inv_k)
+                igap_d_sub.squeeze(1).index_add_(0, rect_d_v, g_rd * vd_u)
+                igap_d_sub.squeeze(1).index_add_(0, rect_d_u, g_rd * vd_v)
+                ggap_d_sub.squeeze(1).index_add_(0, rect_d_v, g_rd)
+                ggap_d_sub.squeeze(1).index_add_(0, rect_d_u, g_rd)
+
+        if has_gap_s or has_rect_s:
             igap_s_rect_sub.zero_()
-            ggap_s_rect_sub.zero_()
-            vs_u = vs.squeeze(1).index_select(0, rect_s_u)
-            vs_v = vs.squeeze(1).index_select(0, rect_s_v)
-            g_r = rect_s_gmin + rect_s_gspan * torch.sigmoid((vs_u - vs_v - rect_v_half) * rect_inv_k)
-            igap_s_rect_sub.squeeze(1).index_add_(0, rect_s_v, g_r * vs_u)
-            igap_s_rect_sub.squeeze(1).index_add_(0, rect_s_u, g_r * vs_v)
-            ggap_s_rect_sub.squeeze(1).index_add_(0, rect_s_v, g_r)
-            ggap_s_rect_sub.squeeze(1).index_add_(0, rect_s_u, g_r)
+            if has_gap_s:
+                igap_s_rect_sub.squeeze(1).index_add_(0, gap_s_row, gap_s_val * vs.squeeze(1).index_select(0, gap_s_col))
+                ggap_s_rect_sub.copy_(gap_s_sum_base)
+            else:
+                ggap_s_rect_sub.zero_()
+            if has_rect_s:
+                vs_u = vs.squeeze(1).index_select(0, rect_s_u)
+                vs_v = vs.squeeze(1).index_select(0, rect_s_v)
+                g_r = rect_s_gmin + rect_s_gspan * torch.sigmoid((vs_u - vs_v - rect_v_half) * rect_inv_k)
+                igap_s_rect_sub.squeeze(1).index_add_(0, rect_s_v, g_r * vs_u)
+                igap_s_rect_sub.squeeze(1).index_add_(0, rect_s_u, g_r * vs_v)
+                ggap_s_rect_sub.squeeze(1).index_add_(0, rect_s_v, g_r)
+                ggap_s_rect_sub.squeeze(1).index_add_(0, rect_s_u, g_r)
 
         # 3. Fast SIZ Para splice-isoform (DmNav) + open-channel-block resurgent r_nar + Kv Rush-Larsen
         m_inf = torch.sigmoid((vs - na_vh_m_vec) * na_inv_km)
@@ -595,7 +642,7 @@ def _subms_hh_tree_loop_impl(
         mcl_inf = torch.sigmoid((vd - cal_vh_d) * cal_ik_d)
         m_cal.sub_(mcl_inf).mul_(q_cal_s).add_(mcl_inf)
 
-        rh_inf = torch.sigmoid(-(vd - ih_vh) * ih_ik)
+        rh_inf = torch.sigmoid(-(vd - ih_vh_vec) * ih_ik)
         r_ih.sub_(rh_inf).mul_(q_ih_s).add_(rh_inf)
 
         # Axonal/SIZ Shaker (Kv1) + Dmca1D -> Slowpoke (BK) nanodomain fAHP + dSlo2 I_KNa
@@ -802,13 +849,23 @@ def _subms_hh_tree_loop_impl(
             + g_ih * e_h
             + g_cbf * alpha_soma
         )
+        g_nmda_eff_d = zero_col
         if tree_active:
             g_d_sum = g_d_sum + g_tr_sub
             i_d_rev = i_d_rev + i_tr_sub
+        elif has_nmda_d:
+            b_mg_d = torch.reciprocal(1.0 + nmda_mg_coeff * torch.exp(torch.clamp(-mg_slope * vd, -20.0, 20.0)))
+            nmda_unblock_d.copy_(b_mg_d)
+            g_nmda_eff_d = g_nmda_d * b_mg_d
+            g_d_sum = g_d_sum + g_nmda_eff_d
+
+        if has_gap_d or has_rect_d:
+            g_d_sum = g_d_sum + ggap_d_sub
+            i_d_rev = i_d_rev + igap_d_sub
 
         g_s_sum = g_s_const + g_na + gk_s
         i_s_rev = i_s_const + g_na * e_na + gk_s * e_k_vec
-        if has_rect_s:
+        if has_gap_s or has_rect_s:
             g_s_sum = g_s_sum + ggap_s_rect_sub
             i_s_rev = i_s_rev + igap_s_rect_sub
         if has_eph:
@@ -846,17 +903,18 @@ def _subms_hh_tree_loop_impl(
         # 8. Exact Substep-Integrated Ion Flux Accumulation (all 40 substeps!)
         vd_neg = torch.clamp(-vd_new, min=0.0)
         i_ca_ach_d = (f_ca_ach_fast * g_ach_f_d + ca_frac_ach * g_ach_s_d) * vd_neg
-        acc_i_ca_d.add_(g_ca_tot * torch.clamp(e_ca - vd_new, min=0.0) + i_ca_ach_d, alpha=dt_sub)
+        i_ca_nmda_d = (0.35 * nmda_ca_frac) * g_nmda_eff_d * torch.clamp(e_ca - vd_new, min=0.0)
+        acc_i_ca_d.add_(g_ca_tot * torch.clamp(e_ca - vd_new, min=0.0) + i_ca_ach_d + i_ca_nmda_d, alpha=dt_sub)
         vs_na_df = torch.clamp(e_na - vs_new, min=0.0)
         acc_i_nat_s.add_(g_nat * vs_na_df, alpha=dt_sub)
         acc_i_nap_s.add_((g_nap_cur + g_nar_cur) * vs_na_df, alpha=dt_sub)
-        acc_i_cat_na_d.add_(0.55 * g_ach_tot_sub * vd_neg, alpha=dt_sub)
+        acc_i_cat_na_d.add_(0.55 * (g_ach_tot_sub + g_nmda_eff_d) * vd_neg, alpha=dt_sub)
         i_cl_sub = (
-            (g_gaba_tot_sub + gi_bg_eff) * torch.clamp(vd_new - e_gaba_i, min=0.0)
-            + g_cl_tot_sub * torch.clamp(vd_new - e_glucl_i, min=0.0)
+            (g_gaba_tot_sub + gi_bg_eff) * (vd_new - e_gaba_i)
+            + g_cl_tot_sub * (vd_new - e_glucl_i)
         )
         if has_ext_opto:
-            i_cl_sub = i_cl_sub + ext_g_opto_cl * torch.clamp(vd_new - e_gaba_i, min=0.0)
+            i_cl_sub = i_cl_sub + ext_g_opto_cl * (vd_new - e_gaba_i)
         acc_i_cl_in.add_(i_cl_sub, alpha=dt_sub)
 
         # 9. Action-Potential Crossing, Substep Timestamp & Half-Width Tracking
@@ -1040,7 +1098,8 @@ class SubMsHHEphapticSolver:
             fasc_sizes.append(len(avail))
             return True
 
-        # --- Structure A: All 20 Co-housed Olfactory Sensilla with Asymmetric A > B Morphometry (Zhang 2019) ---
+        # --- Structure A: All 20 Co-housed Olfactory Sensilla partitioned into individual 2-4 neuron hairs (Zhang 2019) ---
+        # Each individual hair holds at most 1 ORN per glomerulus class (never pooling ~30 hairs/antenna!).
         gmap = engine.get_orn_glomerulus_map()
         r_sens_base = float(p["sensillum_r_gohm"])
         tau_sens = float(p["sensillum_tau_ms"])
@@ -1049,23 +1108,35 @@ class SubMsHHEphapticSolver:
         for sens_name, glom_tuple in OLFACTORY_SENSILLA_MAP.items():
             k_classes = len(glom_tuple)
             for side_code in ("L", "R"):
-                members: list[int] = []
+                per_glom: list[tuple[int, list[int]]] = []
                 for rank_idx, gname in enumerate(glom_tuple):
                     idx_arr = gmap.get(gname)
                     if idx_arr is None or len(idx_arr) == 0:
                         continue
-                    w_morph = 1.38 if rank_idx == 0 else (0.82 if rank_idx == 1 else 0.65)
-                    for idx in idx_arr:
-                        ii = int(idx)
-                        if engine.sides[ii] == side_code and fasc_id_np[ii] < 0:
-                            members.append(ii)
-                            eph_emit_w_np[ii] = w_morph
-                if len(members) >= 2:
-                    r_eff = r_sens_base * (float(k_classes) / float(len(members)))
-                    fname = f"sensillum_{sens_name}_{side_code}"
-                    if _add_fascicle(fname, members, _STRUCT_SENSILLUM, r_eff, tau_sens, clip_sens):
-                        sensillum_names.append(fname)
-                        n_sensillum_neurons += fasc_sizes[-1]
+                    sd_list = sorted(
+                        (int(idx) for idx in idx_arr if engine.sides[int(idx)] == side_code and fasc_id_np[int(idx)] < 0),
+                        key=lambda ii: int(engine.body_ids[ii]),
+                    )
+                    if sd_list:
+                        per_glom.append((rank_idx, sd_list))
+                if len(per_glom) < 2:
+                    continue
+                max_hairs = max(len(lst) for _, lst in per_glom)
+                for hair_k in range(max_hairs):
+                    members: list[int] = []
+                    for rank_idx, sd_list in per_glom:
+                        if hair_k < len(sd_list):
+                            ii = sd_list[hair_k]
+                            if fasc_id_np[ii] < 0:
+                                w_morph = 1.38 if rank_idx == 0 else (0.82 if rank_idx == 1 else 0.65)
+                                members.append(ii)
+                                eph_emit_w_np[ii] = w_morph
+                    if len(members) >= 2:
+                        r_eff = r_sens_base * (float(k_classes) / float(len(members)))
+                        fname = f"sensillum_{sens_name}_{side_code}_{hair_k}"
+                        if _add_fascicle(fname, members, _STRUCT_SENSILLUM, r_eff, tau_sens, clip_sens):
+                            sensillum_names.append(fname)
+                            n_sensillum_neurons += fasc_sizes[-1]
 
         # --- Structure B: Optic-Lobe Lamina Cartridges (Weckstrom & Laughlin 2010) ---
         r_lam_base = float(p["lamina_r_gohm"])
@@ -1258,6 +1329,9 @@ class SubMsHHEphapticSolver:
         self._tri_gaba_sub = torch.zeros((n, 1), dtype=torch.float32, device=dev)
         self._tri_glucl_sub = torch.zeros((n, 1), dtype=torch.float32, device=dev)
         self._tri_ort_sub = torch.zeros((n, 1), dtype=torch.float32, device=dev)
+        self._tri_nmda_sub = torch.zeros((n, 1), dtype=torch.float32, device=dev)
+        self._igap_d_sub = torch.zeros((n, 1), dtype=torch.float32, device=dev)
+        self._ggap_d_sub = torch.zeros((n, 1), dtype=torch.float32, device=dev)
         self._igap_s_rect_sub = torch.zeros((n, 1), dtype=torch.float32, device=dev)
         self._ggap_s_rect_sub = torch.zeros((n, 1), dtype=torch.float32, device=dev)
 
@@ -1517,6 +1591,9 @@ class SubMsHHEphapticSolver:
                 self._tri_glucl_sub.zero_()
             self._tri_ach_s_sub.zero_()
             self._tri_ort_sub.zero_()
+            self._tri_nmda_sub.zero_()
+            has_nmda_d = False
+            q_nmda_s_d = 1.0
 
             tri_ach_meta, tri_gaba_meta, tri_glucl_meta = eng._tree_d_ach, eng._tree_d_gaba, eng._tree_d_glucl
             inv_cd_sub = self.inv_cd_trunk_sub
@@ -1537,7 +1614,6 @@ class SubMsHHEphapticSolver:
         else:
             tri = torch.sparse.mm(eng.w_tri_gpu, eng.sp_stack)
             tri_ach_raw, tri_gaba_raw, tri_glucl_raw = tri[:n], tri[n : 2 * n], tri[2 * n :]
-            tri_ach_meta, tri_gaba_meta, tri_glucl_meta = tri_ach_raw, tri_gaba_raw, tri_glucl_raw
 
             has_ort = bool(eng._has_ort_csr)
             if has_ort:
@@ -1546,6 +1622,7 @@ class SubMsHHEphapticSolver:
             else:
                 tri_ort_raw = eng._zero_col
                 tri_gaba_pure = tri_gaba_raw
+            tri_ach_meta, tri_gaba_meta, tri_glucl_meta = tri_ach_raw, tri_gaba_pure, tri_glucl_raw
 
             if pharm_on:
                 tri_ach_ion = tri_ach_raw * eng.pharm_nachr_avail if eng.pharm_nachr_avail < 1.0 else tri_ach_raw
@@ -1587,6 +1664,16 @@ class SubMsHHEphapticSolver:
             if has_ort:
                 self._tri_ort_sub.mul_(sc_ort)
 
+            tau_nmda_d_ms = float(eng.params.get("tau_nmda_ms", 35.0))
+            q_nmda_1ms_d = math.exp(-(eng.dt_ms * q10) / tau_nmda_d_ms)
+            q_nmda_s_d = math.exp(-dt_sub_kin / tau_nmda_d_ms)
+            sc_nmda_d = 1.0 if n_sub == 1 else (1.0 - q_nmda_s_d) / max(1e-9, 1.0 - q_nmda_1ms_d)
+            has_nmda_d = bool(eng.enable_nmda and getattr(eng, "_has_nmda_csr", False))
+            if has_nmda_d:
+                self._tri_nmda_sub.copy_(torch.sparse.mm(eng.w_nmda_gpu, eng.sp_stack)).mul_(sc_nmda_d)
+            else:
+                self._tri_nmda_sub.zero_()
+
             inv_cd_sub = self.inv_cd_sub
             g_ld_eff = eng.g_ld
             g_ld_el_eff = eng.g_ld_el
@@ -1605,9 +1692,9 @@ class SubMsHHEphapticSolver:
             d_ort_b_sub = self._dummy_b_f
             d_nmda_b_sub = self._dummy_b_f
             ext_i_b_staged = self._dummy_b_f
-            mg_coeff = 0.167
-            mg_slope = 0.04
-            nmda_ca_frac = 0.11
+            mg_coeff = float(getattr(eng, "nmda_mg_coeff", 1.12))
+            mg_slope = float(getattr(eng, "nmda_mg_zdelta", 1.58)) / max(15.0, float(eng.nernst_rtf))
+            nmda_ca_frac = float(getattr(eng, "nmda_ca_frac", 0.11))
             cal_vh_b = -24.0
             cal_ik_b = 1.0 / 3.5
             v_min_b = -85.0
@@ -1630,8 +1717,9 @@ class SubMsHHEphapticSolver:
         eng._prepare_modulators_and_metabotropic(tri_ach_meta, tri_gaba_meta, tri_glucl_meta)
 
         # 5. Dynamic Nernst Cl- & K+ reversals + Pump sAHP + Guarded [K+]_o leak (ZERO double-counting with Glia!)
-        e_glucl_i = -eng.nernst_rtf * torch.log(100.0 / torch.clamp(eng.cl_i, 1.5, 45.0))
-        e_gaba_i = -eng.nernst_rtf * torch.log(100.0 / torch.clamp(eng.cl_i + 0.95, 2.0, 46.0))
+        cl_ext = float(getattr(eng, "cl_ext_mM", eng.params.get("cl_ext_mM", 117.0)))
+        e_glucl_i = -eng.nernst_rtf * torch.log(cl_ext / torch.clamp(eng.cl_i, 1.5, 45.0))
+        e_gaba_i = -eng.nernst_rtf * torch.log(cl_ext / torch.clamp(eng.cl_i + 0.95, 2.0, 46.0))
         eng.e_gaba_vec.copy_(e_gaba_i)
         eng.e_glucl_vec.copy_(e_glucl_i)
         k_ext_clamped = torch.clamp(eng.k_ext_neuron_mM, 2.5, 45.0)
@@ -1643,33 +1731,11 @@ class SubMsHHEphapticSolver:
         ca_ex = torch.clamp(eng.ca_i - eng.ca_i_rest, min=0.0)
         g_dsk_ca = 0.35 * eng.dg_dsk * ((ca_ex * ca_ex) / (0.30 + ca_ex * ca_ex))
 
-        # 6. Ohmic (fast COO index_add_!) + Dendritic Rectifying Gap Junctions
-        eng._igap_d.zero_()
-        eng._igap_s.zero_()
-        eng._ggap_d_tot.zero_()
-        eng._ggap_s_tot.zero_()
-        if eng.enable_gap_junctions:
-            if eng._gap_d_row.numel() > 0:
-                eng._igap_d.squeeze(1).index_add_(
-                    0, eng._gap_d_row, eng._gap_d_val * eng.v_dend_mV.index_select(0, eng._gap_d_col)
-                )
-            if eng._gap_s_row.numel() > 0:
-                eng._igap_s.squeeze(1).index_add_(
-                    0, eng._gap_s_row, eng._gap_s_val * eng.v_siz_mV.index_select(0, eng._gap_s_col)
-                )
-            eng._ggap_d_tot.copy_(eng.gap_d_sum_base)
-            eng._ggap_s_tot.copy_(eng.gap_s_sum_base)
-
-            if eng.rect_d_u.numel() > 0:
-                vd_u = eng.v_dend_mV.index_select(0, eng.rect_d_u)
-                vd_v = eng.v_dend_mV.index_select(0, eng.rect_d_v)
-                g_r = eng.rect_d_gmin + eng.rect_d_gspan * torch.sigmoid(
-                    (vd_u - vd_v - eng.rect_v_half) * eng.rect_inv_k
-                )
-                eng._igap_d.squeeze(1).index_add_(0, eng.rect_d_v, g_r * vd_u)
-                eng._igap_d.squeeze(1).index_add_(0, eng.rect_d_u, g_r * vd_v)
-                eng._ggap_d_tot.squeeze(1).index_add_(0, eng.rect_d_v, g_r)
-                eng._ggap_d_tot.squeeze(1).index_add_(0, eng.rect_d_u, g_r)
+        # 6. Ohmic & rectifying gap junctions are solved live inside the 40-substep 25 us loop!
+        has_gap_d = eng.enable_gap_junctions and (eng._gap_d_row.numel() > 0)
+        has_gap_s = eng.enable_gap_junctions and (eng._gap_s_row.numel() > 0)
+        has_rect_d = eng.enable_gap_junctions and (eng.rect_d_u.numel() > 0)
+        has_rect_s = eng.enable_gap_junctions and (eng.rect_s_u.numel() > 0)
 
         # Refresh Para isoform vectors (Pumilio s_para + TTX pharm_para_avail) & ephaptic g_c (Cdk5 homeostasis!)
         self._refresh_para_isoform_vectors(eng)
@@ -1682,11 +1748,16 @@ class SubMsHHEphapticSolver:
             self._i_eph_d_col.zero_()
             self._i_eph_s_col.zero_()
 
-        ge_base = ge_bg_eff + eng.g_tonic + eng._ge_mod
-        g_d_const = g_ld_eff + ge_base + gi_bg_eff + eng._ggap_d_tot + eng.g_c
-        i_d_const = g_ld_el_eff + gi_bg_eff * e_gaba_i + eng._igap_d - 0.40 * i_pump_out
-        g_s_const = eng.g_ls + eng._ggap_s_tot + eng.g_c
-        i_s_const = eng.g_ls_el + eng._igap_s - 0.60 * i_pump_out
+        g_tonic_ach_eff = (
+            eng.g_tonic_ach * eng.pharm_nachr_avail
+            if (pharm_on and eng.pharm_nachr_avail < 1.0)
+            else eng.g_tonic_ach
+        )
+        ge_base = ge_bg_eff + eng.g_tonic + g_tonic_ach_eff + eng._ge_mod
+        g_d_const = g_ld_eff + ge_base + gi_bg_eff + eng.g_c
+        i_d_const = g_ld_el_eff + gi_bg_eff * e_gaba_i - 0.40 * i_pump_out
+        g_s_const = eng.g_ls + eng.g_c
+        i_s_const = eng.g_ls_el - 0.60 * i_pump_out
         # Guard [K+]_o leak depolarization: ONLY add if GliaMetabolismSleepEngine did NOT already inject i_k_ext_pA!
         if not eng._glia_injected_ek_leak:
             i_d_const = i_d_const + 0.55 * g_ld_eff * de_k_vec
@@ -1712,7 +1783,6 @@ class SubMsHHEphapticSolver:
         a12 = -inv_cd_sub * g_c
         a21 = -self.inv_cs_sub * g_c
         a12_a21 = a12 * a21
-        has_rect_s = eng.enable_gap_junctions and (eng.rect_s_u.numel() > 0)
         trunk_scale = eng._tree_trunk_frac if tree_active else 1.0
 
         # Copy per-step inputs into static buffers for zero-allocation execution & CUDAGraph stability
@@ -1827,7 +1897,11 @@ class SubMsHHEphapticSolver:
             enable_nmda,
             has_ort,
             has_eph,
+            has_gap_d,
+            has_gap_s,
+            has_rect_d,
             has_rect_s,
+            has_nmda_d,
             cg_ext_opto,
             has_serial_t45,
             eng._v_d,
@@ -1841,6 +1915,8 @@ class SubMsHHEphapticSolver:
             eng.g_glucl,
             eng.g_glucl_ext,
             eng.g_ort,
+            eng.g_nmda,
+            eng.nmda_unblock,
             eng.g_bk,
             eng.g_dsk,
             eng.g_kcnq,
@@ -1888,6 +1964,7 @@ class SubMsHHEphapticSolver:
             self._tri_gaba_sub,
             self._tri_glucl_sub,
             self._tri_ort_sub,
+            self._tri_nmda_sub,
             self._cg_g_d_const,
             self._cg_i_d_const,
             self._cg_g_s_const,
@@ -1932,10 +2009,24 @@ class SubMsHHEphapticSolver:
             eng.dg_dsk,
             eng.dg_kcnq,
             eng.ca_frac_ach,
+            eng._gap_d_row,
+            eng._gap_d_col,
+            eng._gap_d_val,
+            eng.gap_d_sum_base,
+            eng._gap_s_row,
+            eng._gap_s_col,
+            eng._gap_s_val,
+            eng.gap_s_sum_base,
+            eng.rect_d_u,
+            eng.rect_d_v,
+            eng.rect_d_gmin,
+            eng.rect_d_gspan,
             eng.rect_s_u,
             eng.rect_s_v,
             eng.rect_s_gmin,
             eng.rect_s_gspan,
+            self._igap_d_sub,
+            self._ggap_d_sub,
             self._igap_s_rect_sub,
             self._ggap_s_rect_sub,
             self._eph_neuron_idx,
@@ -2001,6 +2092,8 @@ class SubMsHHEphapticSolver:
             q_glucl_s,
             q_ort_s,
             q_nmda_s,
+            q_nmda_s_d,
+            eng._g_nmda_cap,
             q_ma_s,
             q_ha_s,
             q_shab_s,
@@ -2062,7 +2155,7 @@ class SubMsHHEphapticSolver:
             eng.cal_cdi_k,
             cal_vh_b,
             cal_ik_b,
-            eng.ih_v_half,
+            eng.ih_v_half_vec,
             eng.ih_inv_k,
             eng.shk_v_half_m,
             eng.shk_inv_k_m,
@@ -2103,7 +2196,11 @@ class SubMsHHEphapticSolver:
                 enable_nmda,
                 has_ort,
                 has_eph,
+                has_gap_d,
+                has_gap_s,
+                has_rect_d,
                 has_rect_s,
+                has_nmda_d,
                 has_serial_t45,
                 n_sub,
                 round(q10, 4),
@@ -2123,7 +2220,7 @@ class SubMsHHEphapticSolver:
                 # Save mutable state before 1-call side-stream warmup so step 0 is 100% bit-exact!
                 mut_tensors: list[torch.Tensor] = [
                     eng._v_d, eng._v_s, eng._v_soma, eng.g_ach_fast, eng.g_ach_slow, eng.g_ach_ext,
-                    eng.g_gaba, eng.g_gaba_ext, eng.g_glucl, eng.g_glucl_ext, eng.g_ort,
+                    eng.g_gaba, eng.g_gaba_ext, eng.g_glucl, eng.g_glucl_ext, eng.g_ort, eng.g_nmda, eng.nmda_unblock,
                     eng.g_bk, eng.g_dsk, eng.g_kcnq, eng.m_a, eng.h_a, eng.m_shab, eng.m_nap,
                     eng.m_cat, eng.h_cat, eng.m_cal, eng.h_cal, eng.r_ih, eng.m_shk, eng.h_shk,
                     self.m_na, self.h_na, self.r_nar, self.n_kv, self.h_kv, self.m_cal_ax, self.m_bk_hh,
@@ -2270,7 +2367,8 @@ class SubMsHHEphapticSolver:
         if eng.enable_stp:
             eng.x_stp.sub_(1.0).mul_(eng.q_rec_stp).add_(1.0)
             eng.u_stp.sub_(eng.u_stp_0).mul_(eng.q_fac_stp).add_(eng.u_stp_0)
-            p_rel_pre = eng.u_stp * eng.x_stp
+            x_eff = eng.stp_x_floor + (1.0 - eng.stp_x_floor) * eng.x_stp
+            p_rel_pre = eng.u_stp * x_eff
             sp_eff = self._sp_1ms_f * self._ap_ca_factor_col * (p_rel_pre * eng.inv_u_stp_0)
             u_plus = torch.where(
                 eng.has_fac_stp,

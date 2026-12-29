@@ -26,7 +26,7 @@ ensheathing glial (`EG`) inter-neuropil diffusion barriers:
          permeates across lipid membranes nearly unimpeded.
 
   3. **Unipolar Arbor-Aware Release Mapping**:
-       - Maps each `DA`, `OA`, `5-HT`, and `NO` (`NOS+` DANs + AL LNs) source neuron to
+       - Maps each `DA`, `OA`, `5-HT`, and `NO` (verified `dNOS+` MB DANs) source neuron to
          its top-`K` (`1..4`) postsynaptic target-weighted arbor voxels derived directly
          from `engine.tables_np` (`w_tri`, `w_dk`, `w_dm`, and GPCR target tables), with
          8-corner trilinear tissue fallback for zero-out-synapse neurons or arbitrary
@@ -198,9 +198,9 @@ class SpatialNeuromodConfig:
     ecs_alpha_no: float = 1.00
     ecs_alpha_pep: float = 0.20
 
-    # Regional dDAT (DA) Michaelis-Menten parameters (Shin, Copeland & Venton 2020)
+    # Regional dDAT (DA) Michaelis-Menten parameters (adult D. melanogaster MB FSCV: 0.12-0.19 uM/s, mean 0.15 uM/s; Shin, Copeland & Venton, Anal. Chem. 2020)
     da_km_uM: float = 0.24
-    da_vmax_mb_uM_s: float = 2.60
+    da_vmax_mb_uM_s: float = 0.15
     da_vmax_brain_uM_s: float = 0.45
     da_vmax_vnc_uM_s: float = 0.14
 
@@ -766,12 +766,10 @@ class SpatialNeuromodulatorGrid:
         oa_src_np = np.nonzero(oa_mask)[0].astype(np.int64)
         s5ht_src_np = np.nonzero(s5ht_mask)[0].astype(np.int64)
 
-        # NOS+ sources: strong DANs (1.0), moderate DANs (0.2), candidate NOS+ AL LNs (0.6)
+        # NOS+ sources: strictly verified adult D. melanogaster dNOS+ MB DAN subsets (Aso et al., eLife 2019).
+        # Pan-AL NOS+ LNs are characteristic of honeybee (Apis mellifera) AL and are excluded here for Drosophila.
         cts = eng.cell_types
         reg_np = self.neuron_region_id_np
-        al_l_id = REGION_NAME_TO_ID["AL_L"]
-        al_r_id = REGION_NAME_TO_ID["AL_R"]
-
         nos_strong_list: list[int] = []
         nos_mod_list: list[int] = []
         nos_al_ln_list: list[int] = []
@@ -783,11 +781,6 @@ class SpatialNeuromodulatorGrid:
             elif ct in NOS_MODERATE_DANS:
                 nos_mod_list.append(i)
                 nos_weights_map[i] = 0.2
-            elif (reg_np[i] == al_l_id or reg_np[i] == al_r_id) and (
-                "LN" in ct or ct.startswith(("lLN", "vLN", "ALLN"))
-            ):
-                nos_al_ln_list.append(i)
-                nos_weights_map[i] = max(nos_weights_map.get(i, 0.0), 0.6)
 
         nos_src_np = np.array(sorted(nos_weights_map.keys()), dtype=np.int64)
         nos_src_gain_np = np.array([nos_weights_map[int(i)] for i in nos_src_np], dtype=np.float32)

@@ -64,7 +64,7 @@ class SensoryInput:
       - `audio`: Mono `(N,)` or stereo `(N, 2)` float32 pressure/velocity chunk for this step window.
       - `odor`: `(51,)` glomerulus concentration vector in `[0, 1]`, OR `dict[str, float]` mapping odorant/glomerulus names (e.g. `{"DA1": 0.8, "DM1": 0.6, "apple_cider_vinegar": 0.9}`).
       - `wind_vec`: `(2,)` `[wind_x_mps, wind_y_mps]` airflow vector deflecting antennal `JO-C/E`.
-      - `temperature_c`: Ambient temperature in Celsius (`23.0` neutral; `>= 35.0` recruits `TrpA1` heat nociceptors).
+      - `temperature_c`: Ambient temperature in Celsius (`23.0` neutral; `>= 40.0` recruits acute `TrpA1`/`pain` heat nociceptors).
       - `humidity_rel`: Relative humidity in `[0, 1]` (`VP4/VP5` hygrosensors).
       - `tactile`: Optional `(6,)` per-leg external touch/substrate vibration in `[0, 1]`.
       - `sugar`: Natural appetitive reward in `[0, 1]` -> excites sweet `Gr5a/Gr64f` GRNs -> `SEZ` -> `PAM` reward DANs!

@@ -45,7 +45,7 @@ def lite_engine() -> MaleCNSEngine:
 
 def test_cx_circuit_resolution_and_pb_fb_alignment_calibration(lite_engine: MaleCNSEngine) -> None:
     """Verify zero-cache-rebuild CX/LAL/DN discovery and auto-calibrated +10.54 deg PB-FB alignment."""
-    assert CACHE_SCHEMA_VERSION == 4
+    assert CACHE_SCHEMA_VERSION == 5
     pan = PanCNSPlasticity(lite_engine, dt_ms=1.0, update_interval_ms=5)
 
     assert pan.pfl3_l.numel() == 12

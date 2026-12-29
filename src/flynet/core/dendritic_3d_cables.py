@@ -78,9 +78,10 @@ DENDRITIC_CABLE_DEFAULTS: Final[dict[str, float]] = {
     "dt_ms": 1.0,
     "branch_cap_total_frac": 0.85,  # 85% across B=8 branches + 15% on primary neurite trunk = 100.00% C_d & g_Ld!
     # dNR1(N631)/dNR2 insect glutamate-specific NMDA coincidence kinetics (Xia 2005; Miyashita 2012)
+    # Calibrated for adult Drosophila CNS [Mg2+]_o = 4.0 mM (Jahr & Stevens: 4.0/3.57=1.12, zdelta=1.58 -> 2.1% at -60 mV)
     "tau_nmda_ms": 35.0,
-    "nmda_mg_coeff": 0.167,
-    "nmda_mg_zdelta": 1.04,
+    "nmda_mg_coeff": 1.12,
+    "nmda_mg_zdelta": 1.58,
     "nmda_ca_frac": 0.11,
     "nmda_cap_rel": 2.2,
     # Branch-local Dmca1D (Cav1 L-type HVA) plateau & CDI parameters (Kadas 2017; Ryglewski 2012)
@@ -850,20 +851,22 @@ class MultiBranchDendriticTree:
                 val_parts.append(apl_share * data[apl_e])
 
         # Block 3 (rows 3*B*N .. 4*B*N): Strictly Glutamate-Gated dNR1/dNR2 NMDA -> distal tufts D_p!
+        # Excitatory glutamatergic synapses ONLY (never GluCla inhibitory synapses like Delta7->EPG, ALLN->ALPN, MBON->MBON),
+        # divided by (tau_nmda / tau_ach) for exact charge conservation.
         f_eglu_np = t.get("f_eglu", np.zeros(n, dtype=np.float32)).astype(np.float32)
         use_blk0 = f_eglu_np[post_idx] > 1e-3
         m_glu_nmda = (
             m_single
             & is_glu_pre[pre_idx]
             & (alpha_nmda[post_idx] > 1e-4)
-            & (((nt_block == 0) & use_blk0) | ((nt_block == 2) & (~use_blk0)))
+            & (nt_block == 0)
+            & use_blk0
         )
         gn_e = np.where(m_glu_nmda)[0]
         if len(gn_e) > 0:
             fe_post = np.maximum(f_eglu_np[post_idx[gn_e]], 0.20)
-            gn_scale = (
-                np.where(nt_block[gn_e] == 0, 1.0 / fe_post, 0.24) * alpha_nmda[post_idx[gn_e]]
-            ).astype(np.float32)
+            tau_ratio = float(self.params["tau_nmda_ms"]) / max(1e-6, float(engine.params["tau_ach_ms"]))
+            gn_scale = (alpha_nmda[post_idx[gn_e]] / (fe_post * tau_ratio)).astype(np.float32)
             # Route NMDA strictly to distal tuft D_p corresponding to edge_b
             if not self.is_2p6d:
                 gn_b = np.where(edge_b[gn_e] < 4, edge_b[gn_e] + 4, edge_b[gn_e]).astype(np.int32)
@@ -1302,7 +1305,7 @@ class MultiBranchDendriticTree:
     def _compute_branch_spmv_and_pharm(
         self,
         eng: MaleCNSEngine,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Run `(32N, D*N)` branch SpMV + optional `Ort` SpMV and apply ionotropic pharmacology cleanly."""
         n = self.num_neurons
         b = self.n_branches
@@ -1339,7 +1342,7 @@ class MultiBranchDendriticTree:
             d_gaba_ion = d_gaba_pure
             d_glucl_ion = d_glucl_raw
 
-        return d_ach_raw, d_gaba_raw, d_glucl_raw, d_ach_ion, d_gaba_ion, d_glucl_ion, d_ort_raw, d_nmda_raw
+        return d_ach_raw, d_gaba_pure, d_glucl_raw, d_ach_ion, d_gaba_ion, d_glucl_ion, d_ort_raw, d_nmda_raw, d_gaba_raw
 
     @torch.no_grad()
     def stage_1ms_spmv(self, engine: MaleCNSEngine | None = None) -> None:
@@ -1347,8 +1350,8 @@ class MultiBranchDendriticTree:
         eng = self._engine if engine is None else engine
         self._ensure_substep_buffers()
         (
-            d_ach_raw, d_gaba_raw, d_glucl_raw,
-            d_ach_ion, d_gaba_ion, d_glucl_ion, d_ort_raw, d_nmda_raw,
+            d_ach_raw, d_gaba_pure, d_glucl_raw,
+            d_ach_ion, d_gaba_ion, d_glucl_ion, d_ort_raw, d_nmda_raw, _d_gaba_raw,
         ) = self._compute_branch_spmv_and_pharm(eng)
 
         self._staged_d_ach_f.copy_((eng.f_ach_fast * eng.gamma_ach_fast) * d_ach_ion)
@@ -1375,7 +1378,7 @@ class MultiBranchDendriticTree:
             self._staged_ext_i_b.zero_()
 
         eng._tree_d_ach.copy_(d_ach_raw.sum(dim=1, keepdim=True))
-        eng._tree_d_gaba.copy_(d_gaba_raw.sum(dim=1, keepdim=True))
+        eng._tree_d_gaba.copy_(d_gaba_pure.sum(dim=1, keepdim=True))
         eng._tree_d_glucl.copy_(d_glucl_raw.sum(dim=1, keepdim=True))
         eng._tree_active_this_step = True
         self._has_staged_spmv = True
@@ -1433,8 +1436,8 @@ class MultiBranchDendriticTree:
 
         # 1. Single-SpMV segregated 8-compartment x 4-receptor propagation + optional Ort SpMV
         (
-            d_ach_raw, d_gaba_raw, d_glucl_raw,
-            d_ach_ion, d_gaba_ion, d_glucl_ion, d_ort_raw, d_nmda_raw,
+            d_ach_raw, d_gaba_pure, d_glucl_raw,
+            d_ach_ion, d_gaba_ion, d_glucl_ion, d_ort_raw, d_nmda_raw, _d_gaba_raw,
         ) = self._compute_branch_spmv_and_pharm(eng)
 
         # If SubMsHHEphapticSolver is attached, snapshot pre-step branch state & staged SpMV for zero-double-advance rollback!
@@ -1620,7 +1623,7 @@ class MultiBranchDendriticTree:
         if hasattr(eng, "_tree_ca_branch_mean"):
             eng._tree_ca_branch_mean.copy_(torch.sum(self.branch_cap_frac * self.ca_branch, dim=1, keepdim=True))
         eng._tree_d_ach.copy_(d_ach_raw.sum(dim=1, keepdim=True))
-        eng._tree_d_gaba.copy_(d_gaba_raw.sum(dim=1, keepdim=True))
+        eng._tree_d_gaba.copy_(d_gaba_pure.sum(dim=1, keepdim=True))
         eng._tree_d_glucl.copy_(d_glucl_raw.sum(dim=1, keepdim=True))
         eng._tree_active_this_step = True
 

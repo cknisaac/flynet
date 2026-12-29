@@ -103,7 +103,7 @@ PAN_CNS_PLASTICITY_DEFAULTS: Final[dict[str, float]] = {
     "al_k_dishab_s": 3.50,
     "al_k_decay_s": 0.015,
     "al_dishab_suppress": 4.0,
-    # 3. VNC SN_10ch / Premotor IN -> MN_6leg Homeostatic Gain Calibration
+    # 3. VNC SN_10ch / Premotor IN -> MN_6leg Homeostatic Hyperactivity Brake (no artificial resting floor!)
     "vnc_w_min": 0.50,
     "vnc_w_max": 1.80,
     "vnc_tau_pre_ms": 200.0,
@@ -111,8 +111,11 @@ PAN_CNS_PLASTICITY_DEFAULTS: Final[dict[str, float]] = {
     "vnc_pre_thresh_hz": 2.0,
     "vnc_pre_half_hz": 20.0,
     "vnc_target_slow_hz": 25.0,
-    "vnc_target_inter_hz": 15.0,
-    "vnc_target_fast_hz": 8.0,
+    "vnc_target_inter_hz": 0.0,
+    "vnc_target_fast_hz": 0.0,
+    "vnc_max_safe_slow_hz": 45.0,
+    "vnc_max_safe_inter_hz": 45.0,
+    "vnc_max_safe_fast_hz": 60.0,
     "vnc_err_deadband": 0.10,
     "vnc_k_homeo_s": 0.28,
     "vnc_post_gate_w": 0.25,
@@ -410,6 +413,84 @@ class PanCNSPlasticity:
             self.epg_cos = torch.from_numpy(np.cos(epg_ang)).to(device=dev, dtype=torch.float32)
             self.epg_sin = torch.from_numpy(np.sin(epg_ang)).to(device=dev, dtype=torch.float32)
 
+        # Derive ER azimuthal tuning strictly from real EM connectivity:
+        #   1) MeTu retinotopic coordinates -> TuBu -> ER weighted circular mean
+        #   2) Fallback when TuBu inputs are absent (e.g., ER1 airflow or reduced presets):
+        #      ER -> EPG target compass-wedge angular centroid (NEVER bodyId index linspace!).
+        pos_um = np.asarray(t["pos_um"], dtype=np.float32) if "pos_um" in t else np.zeros((n, 3), dtype=np.float32)
+        epg_cos_np = self.epg_cos.detach().cpu().numpy().astype(np.float64, copy=False)
+        epg_sin_np = self.epg_sin.detach().cpu().numpy().astype(np.float64, copy=False)
+        epg_glob_np = self.epg_global_i.detach().cpu().numpy().astype(np.int64, copy=False)
+        epg_ang_by_global: dict[int, tuple[float, float]] = {
+            int(g): (float(c), float(s)) for g, c, s in zip(epg_glob_np.tolist(), epg_cos_np.tolist(), epg_sin_np.tolist())
+        }
+
+        metu_idx_np = np.array([i for i, ct in enumerate(cts) if ct.startswith("MeTu")], dtype=np.int64)
+        tubu_idx_np = np.array([i for i, ct in enumerate(cts) if ct.startswith("TuBu")], dtype=np.int64)
+        w_tri_data_np = np.asarray(t.get("w_tri_data", np.zeros(0, dtype=np.float32)), dtype=np.float64)
+
+        metu_cs: dict[int, tuple[float, float]] = {}
+        if len(metu_idx_np) > 0:
+            metu_x = pos_um[metu_idx_np, 0].astype(np.float64)
+            for side_flag, az_lo, az_hi in ((False, -math.pi, 0.0), (True, 0.0, math.pi)):
+                sm = np.array([sds_all[int(g)] == "R" for g in metu_idx_np], dtype=bool)
+                sel = sm if side_flag else ~sm
+                if not np.any(sel):
+                    continue
+                xs = metu_x[sel]
+                x_lo, x_hi = float(xs.min()), float(xs.max())
+                span = max(x_hi - x_lo, 1e-6)
+                # MaleCNS posterior view: left optic lobe spans high X (outer left = max X), right spans low X (outer right = min X).
+                frac = (x_hi - xs) / span if not side_flag else (xs - x_lo) / span
+                az = az_lo + frac * (az_hi - az_lo)
+                for g_m, a_m in zip(metu_idx_np[sel].tolist(), az.tolist()):
+                    metu_cs[int(g_m)] = (math.cos(a_m), math.sin(a_m))
+
+        tubu_set = set(int(g) for g in tubu_idx_np.tolist())
+        tubu_accum: dict[int, list[float]] = {}
+        er_from_tubu: dict[int, list[float]] = {}
+        er_from_epg: dict[int, list[float]] = {}
+        er_all_set = {i for i, ct in enumerate(cts) if ct.upper().startswith(("ER1", "ER2", "ER3", "ER4", "ER6"))}
+
+        if len(w_tri_data_np) > 0 and len(pre_idx) == len(w_tri_data_np):
+            # Pass 1: MeTu -> TuBu retinotopic inheritance
+            if metu_cs and tubu_set:
+                for p_i, q_i, w_v in zip(pre_idx.tolist(), post_idx.tolist(), w_tri_data_np.tolist()):
+                    if w_v > 0.0 and q_i in tubu_set and p_i in metu_cs:
+                        mc, ms = metu_cs[p_i]
+                        acc = tubu_accum.get(q_i)
+                        if acc is None:
+                            tubu_accum[q_i] = [w_v * mc, w_v * ms]
+                        else:
+                            acc[0] += w_v * mc
+                            acc[1] += w_v * ms
+            tubu_cs: dict[int, tuple[float, float]] = {}
+            for tb_i, (sx, sy) in tubu_accum.items():
+                nm = math.hypot(sx, sy)
+                if nm > 1e-8:
+                    tubu_cs[tb_i] = (sx / nm, sy / nm)
+
+            # Pass 2: TuBu -> ER presynaptic inheritance & ER -> EPG postsynaptic fallback
+            for p_i, q_i, w_v in zip(pre_idx.tolist(), post_idx.tolist(), w_tri_data_np.tolist()):
+                if w_v <= 0.0:
+                    continue
+                if q_i in er_all_set and p_i in tubu_cs:
+                    tc, ts = tubu_cs[p_i]
+                    acc_t = er_from_tubu.get(q_i)
+                    if acc_t is None:
+                        er_from_tubu[q_i] = [w_v * tc, w_v * ts]
+                    else:
+                        acc_t[0] += w_v * tc
+                        acc_t[1] += w_v * ts
+                if p_i in er_all_set and q_i in epg_ang_by_global:
+                    ec_v, es_v = epg_ang_by_global[q_i]
+                    acc_e = er_from_epg.get(p_i)
+                    if acc_e is None:
+                        er_from_epg[p_i] = [w_v * ec_v, w_v * es_v]
+                    else:
+                        acc_e[0] += w_v * ec_v
+                        acc_e[1] += w_v * es_v
+
         def _er_pop_with_angles(prefix_tuple: tuple[str, ...]) -> tuple[torch.Tensor, torch.Tensor]:
             idx_np = np.array(
                 [i for i, ct in enumerate(cts) if ct.upper().startswith(prefix_tuple)],
@@ -417,7 +498,15 @@ class PanCNSPlasticity:
             )
             if len(idx_np) == 0:
                 return torch.zeros(0, dtype=torch.long, device=dev), torch.zeros(0, dtype=torch.float32, device=dev)
-            ang_np = np.linspace(-math.pi, math.pi, len(idx_np), endpoint=False, dtype=np.float32)
+            ang_np = np.zeros(len(idx_np), dtype=np.float32)
+            for k_i, g_i in enumerate(idx_np.tolist()):
+                acc_t = er_from_tubu.get(int(g_i))
+                if acc_t is not None and math.hypot(acc_t[0], acc_t[1]) > 1e-8:
+                    ang_np[k_i] = float(math.atan2(acc_t[1], acc_t[0]))
+                    continue
+                acc_e = er_from_epg.get(int(g_i))
+                if acc_e is not None and math.hypot(acc_e[0], acc_e[1]) > 1e-8:
+                    ang_np[k_i] = float(math.atan2(acc_e[1], acc_e[0]))
             return (
                 torch.from_numpy(idx_np).to(device=dev, dtype=torch.long),
                 torch.from_numpy(ang_np).to(device=dev, dtype=torch.float32),
@@ -464,7 +553,8 @@ class PanCNSPlasticity:
         if len(sn_np) > 0:
             sn_mask[sn_np] = True
         vnc_in_mask = np.array([(sc == "vnc_intrinsic") or (sc in ("", "vnc_tbc") and ct.startswith("IN")) for ct, sc in zip(cts, scs)], dtype=bool)
-        vnc_pos_np = np.where((~occupied) & ((nt_block == 0) | (nt_block == 1)) & (sn_mask | vnc_in_mask)[pre_idx] & mn_mask[post_idx])[0]
+        # Include nt_block == 0 (ACh exc), nt_block == 1 (GABA_A inh), and nt_block == 2 (GluCla inh)!
+        vnc_pos_np = np.where((~occupied) & ((nt_block == 0) | (nt_block == 1) | (nt_block == 2)) & (sn_mask | vnc_in_mask)[pre_idx] & mn_mask[post_idx])[0]
         occupied[vnc_pos_np] = True
         self.vnc_csr_pos, self.vnc_pre_global, self.vnc_post_global, self.vnc_edge_pre, self.vnc_edge_post = _build_compact_edge_table(
             vnc_pos_np, pre_idx[vnc_pos_np], post_idx[vnc_pos_np], dev
@@ -492,15 +582,21 @@ class PanCNSPlasticity:
             post_glob_np = self.vnc_post_global.detach().cpu().numpy()
             mn_tier_all = t.get("mn_tier_id", None)
             p = self.params
-            tgt = np.full(self.n_vnc_post, p["vnc_target_inter_hz"], dtype=np.float32)
+            tgt = np.zeros(self.n_vnc_post, dtype=np.float32)
+            max_safe = np.full(self.n_vnc_post, p["vnc_max_safe_inter_hz"], dtype=np.float32)
             if mn_tier_all is not None:
                 tiers = mn_tier_all[post_glob_np]
                 tgt[tiers == 0] = p["vnc_target_slow_hz"]
                 tgt[tiers == 1] = p["vnc_target_inter_hz"]
                 tgt[tiers == 2] = p["vnc_target_fast_hz"]
+                max_safe[tiers == 0] = p["vnc_max_safe_slow_hz"]
+                max_safe[tiers == 1] = p["vnc_max_safe_inter_hz"]
+                max_safe[tiers == 2] = p["vnc_max_safe_fast_hz"]
             self.vnc_mn_target_hz = torch.from_numpy(tgt).to(device=dev, dtype=torch.float32)
+            self.vnc_mn_max_safe_hz = torch.from_numpy(max_safe).to(device=dev, dtype=torch.float32)
         else:
             self.vnc_mn_target_hz = torch.zeros(0, dtype=torch.float32, device=dev)
+            self.vnc_mn_max_safe_hz = torch.zeros(0, dtype=torch.float32, device=dev)
 
         # --- Circuit 4: Fan-Shaped Body `FB_tang -> FC2` (inh) & `PFN/hDelta -> FC2` (exc) Goal-Heading Memory ---
         fc2_np = np.asarray(t.get("idx_FC2", engine.resolve_indices("FC2")), dtype=np.int64)
@@ -762,6 +858,10 @@ class PanCNSPlasticity:
         )
         self.n_ka_edges = int(self.ka_csr_pos.numel())
         self.n_ka_pre = int(self.ka_pre_global.numel())
+        self.n_kc_table = int(len(kc_np))
+        kc_glob_to_loc = {int(g): idx for idx, g in enumerate(kc_np.tolist())}
+        ka_pre_kc_loc = [kc_glob_to_loc.get(int(g), -1) for g in self.ka_pre_global.detach().cpu().tolist()]
+        self.ka_pre_kc_loc = torch.tensor(ka_pre_kc_loc, dtype=torch.long, device=dev)
         self.ka_orig_w = w_vals.index_select(0, self.ka_csr_pos).detach().clone().clamp_min_(0.0) if self.n_ka_edges else torch.zeros(0, dtype=torch.float32, device=dev)
 
     @property
@@ -997,19 +1097,24 @@ class PanCNSPlasticity:
         sky_pol_degree: float | None = None,
         sky_pol_angle_rad: float | None = None,
         sky_grad_degree: float = 0.0,
-        sky_grad_angle_rad: float = 0.0,
+        sky_grad_angle_rad: float | None = None,
+        home_vec_xy: Any = None,
+        ka_local_da: torch.Tensor | None = None,
         wind_fwd: float = 0.0,
         wind_lat: float = 0.0,
         wind_upwind_gate: float = 0.0,
         return_metrics: bool = True,
     ) -> dict[str, float]:
-        """Advance all 5 Pan-CNS plasticity circuits, Multi-Cue CX Fusion, Darkness Ring Attractor & FB Vectors by 1 ms."""
+        """Advance all 5 Pan-CNS plasticity circuits using strictly causal connectome activity (no analytical CX/DN bypasses)."""
         eng = self._engine if engine is None else engine
         p = self.params
         dt_s_1 = self.dt_ms * 1e-3
 
-        # 0. Multi-Cue CX Compass Fusion (Visual ER2/4d, Polarized Sky ER4m, Airflow ER1),
-        #    Self-Sustaining Darkness Ring Attractor, Realistic ~3.2 deg/s OU Drift & PFNa -> hDeltaC Airflow Fusion
+        # 0. Sensory cue-reliability weights & read-only CX telemetry.
+        #    Direct world-angle ER/EPG injections, scalar darkness sustain, analytic PFNa->hDeltaC->FC2,
+        #    m_pfn heading pre-multiplication, hDeltaB phasor, home_vec_xy->FC2, and PFL2/3->LAL/DN bypasses
+        #    are removed so all CX compass/vector/steering dynamics run through real MaleCNS CSR synapses.
+        del sky_grad_angle_rad, home_vec_xy, homing_gate, wind_upwind_gate
         if eng is not None:
             w_fwd_f = float(wind_fwd)
             w_lat_f = float(wind_lat)
@@ -1033,8 +1138,6 @@ class PanCNSPlasticity:
                 c_pol = 1.0
 
             if cues_specified:
-                # Hulse et al. (eLife 2021): ER4m polarization strongly suppresses conflicting dim ER2/ER3w landmarks
-                # Warren et al. (JEB 2019): 4th skylight UV/Green spectral gradient cue feeds ER2/ER3w compass rings
                 r_pol = 2.8 * c_pol
                 r_vis = (1.0 * c_vis) / (1.0 + 2.4 * c_pol)
                 r_wind = 1.45 * c_wind
@@ -1055,38 +1158,9 @@ class PanCNSPlasticity:
             else:
                 self.cx_sky_grad_weight.mul_(self._q_cx_cue)
 
-            anchor_strength = max(c_vis, c_pol, c_wind, c_sky) if has_sky else max(c_vis, c_pol, c_wind)
-
-            # Drive modality-specific ring neurons (ER4m pol -> MaleCNS GABA onto ER2/ER3w; ER1 wind; ER2/4d vis; ER2/3w skylight UV/Green)
-            phi_pol = float(sky_pol_angle_rad) if sky_pol_angle_rad is not None else 0.0
-            if c_pol > 0.05 and self.er4m_global_i.numel() > 0:
-                g_pol = float(p["er4m_pol_gain_ns"]) * c_pol * (
-                    0.35 + 0.65 * torch.clamp(torch.cos(self.er4m_pref_rad - phi_pol), min=0.0)
-                )
-                eng.add_external_conductance(self.er4m_global_i, g_exc_nS=g_pol)
-
-            phi_wind = math.atan2(w_lat_f, w_fwd_f) if w_spd > 0.02 else 0.0
-            if c_wind > 0.05 and self.er1_global_i.numel() > 0:
-                g_er1 = float(p["er1_wind_gain_ns"]) * c_wind * (
-                    0.20 + 0.80 * torch.clamp(torch.cos(self.er1_pref_rad - phi_wind), min=0.0)
-                )
-                eng.add_external_conductance(self.er1_global_i, g_exc_nS=g_er1)
-
-            if c_vis > 0.05 and visual_landmark_rad is not None and self.er_vis_global_i.numel() > 0:
-                phi_vis = float(visual_landmark_rad)
-                g_vis_er = float(p["er_vis_lmk_gain_ns"]) * c_vis * (
-                    0.20 + 0.80 * torch.clamp(torch.cos(self.er_vis_pref_rad - phi_vis), min=0.0)
-                )
-                eng.add_external_conductance(self.er_vis_global_i, g_exc_nS=g_vis_er)
-
-            phi_sky = float(sky_grad_angle_rad)
-            if has_sky and self.er_sky_global_i.numel() > 0:
-                g_sky_er = float(p["er_sky_grad_gain_ns"]) * c_sky * (
-                    0.20 + 0.80 * torch.clamp(torch.cos(self.er_sky_pref_rad - phi_sky), min=0.0)
-                )
-                eng.add_external_conductance(self.er_sky_global_i, g_exc_nS=g_sky_er)
-
-            # Self-sustaining EPG ring attractor, cue anchoring & realistic darkness OU diffusion (~3.2 deg/s)
+            # Read-only compass phase estimate computed strictly FROM live EPG firing rates (zero injection!)
+            self.cx_dark_drift_ou.mul_(self._q_cx_ou)
+            self._wind_ref_rad = None
             if self.epg_global_i.numel() > 0 and hasattr(eng, "_epg_trace"):
                 epg_act = eng._epg_trace
                 epg_tot = float(epg_act.sum().item())
@@ -1095,137 +1169,20 @@ class PanCNSPlasticity:
                     ey = float((epg_act * self.epg_sin).sum().item()) / epg_tot
                     e_str = math.hypot(ex, ey)
                     if e_str > 0.15:
+                        q_ph = self._q_cx_phase
                         if not self._cx_bump_seeded:
                             self.cx_bump_phase_est[0] = ex / e_str
                             self.cx_bump_phase_est[1] = ey / e_str
                             self._cx_bump_seeded = True
-                else:
-                    ex = ey = e_str = 0.0
-
-                # Green et al. (Nature 2017): active angular velocity is encoded by LEFT-RIGHT PEN_a asymmetry
-                # (NOT symmetric EPG->PEN recurrence which fires both sides equally in darkness!)
-                if self._pen_a_l_loc.numel() > 0 and self._pen_a_r_loc.numel() > 0:
-                    r_pl = float(self.cx_r_pen.index_select(0, self._pen_a_l_loc).mean().item())
-                    r_pr = float(self.cx_r_pen.index_select(0, self._pen_a_r_loc).mean().item())
-                    pen_active = abs(r_pl - r_pr) > 30.0
-                else:
-                    pen_active = False
-                g_sust = float(p["cx_dark_sustain_nS"])
-                q_ou = self._q_cx_ou
-                q_ph = self._q_cx_phase
-
-                if anchor_strength >= 0.10:
-                    # Active sensory anchor suppresses unanchored darkness diffusion noise!
-                    self.cx_dark_drift_ou.mul_(q_ou)
-                    w_v = float(self.cx_cue_weights[0].item())
-                    w_p = float(self.cx_cue_weights[1].item())
-                    w_w = float(self.cx_cue_weights[2].item())
-                    ax = 0.0
-                    ay = 0.0
-                    if c_pol > 0.05 and (sky_pol_angle_rad is not None or c_pol >= 0.4):
-                        ax += w_p * math.cos(phi_pol)
-                        ay += w_p * math.sin(phi_pol)
-                    if c_vis > 0.05 and visual_landmark_rad is not None:
-                        phi_v = float(visual_landmark_rad)
-                        ax += w_v * math.cos(phi_v)
-                        ay += w_v * math.sin(phi_v)
-                    if has_sky:
-                        w_s = float(self.cx_sky_grad_weight[0].item())
-                        w_s_eff = max(w_s, 0.25 * c_sky) if (c_vis <= 0.05 and c_pol <= 0.05 and c_wind <= 0.05) else w_s
-                        ax += w_s_eff * math.cos(phi_sky)
-                        ay += w_s_eff * math.sin(phi_sky)
-                    if c_wind > 0.05:
-                        # Okubo et al. (Neuron 2020): ER1 anchors heading relative to world wind axis (theta_head = wind_ref - phi_wind_ego)
-                        if self._wind_ref_rad is None:
-                            hd_init = math.atan2(float(self.cx_bump_phase_est[1].item()), float(self.cx_bump_phase_est[0].item())) if self._cx_bump_seeded else 0.0
-                            self._wind_ref_rad = hd_init + phi_wind
-                        theta_w_anc = self._wind_ref_rad - phi_wind
-                        ax += w_w * math.cos(theta_w_anc)
-                        ay += w_w * math.sin(theta_w_anc)
-                    else:
-                        self._wind_ref_rad = None
-                    a_norm = math.hypot(ax, ay)
-                    if a_norm > 1e-4:
-                        ac = ax / a_norm
-                        as_ = ay / a_norm
-                        # Cue-weighted ER->EPG inhibitory trough + active ring sustain anchors bump smoothly!
-                        cos_a = ac * self.epg_cos + as_ * self.epg_sin
-                        g_anc = float(p["cx_cue_anchor_gain_ns"]) * anchor_strength
-                        g_exc_epg = g_sust * torch.clamp(cos_a, min=0.0).pow(1.5)
-                        g_inh_epg = g_anc * 0.55 * (1.0 - cos_a)
-                        eng.add_external_conductance(self.epg_global_i, g_exc_nS=g_exc_epg, g_inh_nS=g_inh_epg)
-                        self._cx_bump_seeded = True
-                        pc = q_ph * float(self.cx_bump_phase_est[0].item()) + (1.0 - q_ph) * ac
-                        ps = q_ph * float(self.cx_bump_phase_est[1].item()) + (1.0 - q_ph) * as_
-                        pn = math.hypot(pc, ps)
-                        if pn > 1e-5:
-                            self.cx_bump_phase_est[0] = pc / pn
-                            self.cx_bump_phase_est[1] = ps / pn
-                    elif e_str > 0.15:
-                        pc = q_ph * float(self.cx_bump_phase_est[0].item()) + (1.0 - q_ph) * (ex / e_str)
-                        ps = q_ph * float(self.cx_bump_phase_est[1].item()) + (1.0 - q_ph) * (ey / e_str)
-                        pn = math.hypot(pc, ps)
-                        if pn > 1e-5:
-                            self.cx_bump_phase_est[0] = pc / pn
-                            self.cx_bump_phase_est[1] = ps / pn
-                elif self._cx_bump_seeded:
-                    self._wind_ref_rad = None
-                    if pen_active:
-                        # External PEN_a turn in darkness: track live EPG bump freely & decay OU noise!
-                        self.cx_dark_drift_ou.mul_(q_ou)
-                        if e_str > 0.15:
+                        else:
                             pc = q_ph * float(self.cx_bump_phase_est[0].item()) + (1.0 - q_ph) * (ex / e_str)
                             ps = q_ph * float(self.cx_bump_phase_est[1].item()) + (1.0 - q_ph) * (ey / e_str)
                             pn = math.hypot(pc, ps)
                             if pn > 1e-5:
                                 self.cx_bump_phase_est[0] = pc / pn
                                 self.cx_bump_phase_est[1] = ps / pn
-                        pc = float(self.cx_bump_phase_est[0].item())
-                        ps = float(self.cx_bump_phase_est[1].item())
-                        cos_d = pc * self.epg_cos + ps * self.epg_sin
-                        eng.add_external_conductance(
-                            self.epg_global_i,
-                            g_exc_nS=(0.85 * g_sust) * torch.clamp(cos_d, min=0.0).pow(1.5),
-                            g_inh_nS=(0.25 * g_sust) * torch.clamp(-cos_d, min=0.0),
-                        )
-                    else:
-                        # Complete darkness: self-sustaining ring attractor + seeded zero-mean OU diffusion (~3.2 deg/s)!
-                        sig_rad_s = math.radians(float(p["cx_dark_drift_sigma_deg_s"]))
-                        z = float(torch.randn((), generator=self.cx_rng).item())
-                        ou_prev = float(self.cx_dark_drift_ou[0].item())
-                        ou_new = q_ou * ou_prev + sig_rad_s * math.sqrt(max(0.0, 1.0 - q_ou * q_ou)) * z
-                        self.cx_dark_drift_ou[0] = ou_new
 
-                        # Asymmetric PEN_a L/R micro-perturbation corresponding to OU angular velocity
-                        g_pen_ou = abs(ou_new) * float(p["cx_dark_pen_gain_ns"])
-                        if g_pen_ou > 1e-4:
-                            if ou_new > 0.0 and self.pen_a_l.numel() > 0:
-                                eng.add_external_conductance(self.pen_a_l, g_exc_nS=g_pen_ou)
-                            elif ou_new < 0.0 and self.pen_a_r.numel() > 0:
-                                eng.add_external_conductance(self.pen_a_r, g_exc_nS=g_pen_ou)
-
-                        # Rotate persistent ring-attractor phase smoothly by OU angular diffusion (no antipodal sAHP flip!)
-                        pc = float(self.cx_bump_phase_est[0].item())
-                        ps = float(self.cx_bump_phase_est[1].item())
-                        dth = ou_new * dt_s_1
-                        cd, sd = math.cos(dth), math.sin(dth)
-                        pc_n = pc * cd - ps * sd
-                        ps_n = pc * sd + ps * cd
-                        pn = math.hypot(pc_n, ps_n)
-                        if pn > 1e-5:
-                            pc_n /= pn
-                            ps_n /= pn
-                        self.cx_bump_phase_est[0] = pc_n
-                        self.cx_bump_phase_est[1] = ps_n
-
-                        cos_d = pc_n * self.epg_cos + ps_n * self.epg_sin
-                        eng.add_external_conductance(
-                            self.epg_global_i,
-                            g_exc_nS=g_sust * torch.clamp(cos_d, min=0.0).pow(1.5),
-                            g_inh_nS=(0.75 * g_sust) * (1.0 - cos_d),
-                        )
-
-            # Airflow Vector Fusion: PFNa_L/R (+45/-45 deg wind projection) -> hDeltaC -> FC2 (Currier 2020; Matheson 2022)
+            # Body-frame sensory airflow input to LNOa_L/R & PFNa_L/R (zero world-frame rotation injection onto hDeltaC/FC2!)
             q_w = self._q_pfna_wind
             if w_spd > 0.02:
                 g_pfn_base_w = float(p.get("pfn_base_carrier_ns", 0.35))
@@ -1242,42 +1199,22 @@ class PanCNSPlasticity:
                     eng.add_external_conductance(self.lnoa_l, g_exc_nS=min(4.0, 0.75 * wg * w_p45))
                 if self.lnoa_r.numel() > 0 and w_m45 > 0.0:
                     eng.add_external_conductance(self.lnoa_r, g_exc_nS=min(4.0, 0.75 * wg * w_m45))
-
                 hd_w, _ = eng.compute_cx_compass()
                 wx_allo = w_fwd_f * math.cos(hd_w) - w_lat_f * math.sin(hd_w)
                 wy_allo = w_fwd_f * math.sin(hd_w) + w_lat_f * math.cos(hd_w)
                 self.pfna_wind_vec_allo[0] = q_w * self.pfna_wind_vec_allo[0] + (1.0 - q_w) * wx_allo
                 self.pfna_wind_vec_allo[1] = q_w * self.pfna_wind_vec_allo[1] + (1.0 - q_w) * wy_allo
-
-                if self.hdeltac_global_i.numel() > 0:
-                    w_unit_x = wx_allo / w_spd
-                    w_unit_y = wy_allo / w_spd
-                    proj_hdc = torch.clamp(w_unit_x * self.hdeltac_cos + w_unit_y * self.hdeltac_sin, min=0.0)
-                    eng.add_external_conductance(
-                        self.hdeltac_global_i,
-                        g_exc_nS=min(3.5, 3.0 * w_spd) * proj_hdc,
-                    )
-                eta_upw = max(0.0, min(1.0, float(wind_upwind_gate)))
-                if eta_upw > 1e-4 and self.fc2_global_i.numel() > 0:
-                    wx_v = float(self.pfna_wind_vec_allo[0].item())
-                    wy_v = float(self.pfna_wind_vec_allo[1].item())
-                    wn = math.hypot(wx_v, wy_v)
-                    if wn > 1e-5:
-                        g_upw = eta_upw * float(p["wind_fc2_gain_ns"]) * math.tanh(wn / 0.25)
-                        proj_fc2_w = torch.clamp((wx_v * self.fc2_cos + wy_v * self.fc2_sin) / wn, min=0.0)
-                        eng.add_external_conductance(self.fc2_global_i, g_exc_nS=g_upw * proj_fc2_w)
             else:
                 self.pfna_wind_vec_allo.mul_(q_w)
 
-        # 4-Quadrant Heading-Modulated `PFNd/PFNv -> hDeltaB` Velocity Integration, CW-Consistent Path Integration,
-        # Sucrose-Drop Origin Re-Zeroing & `PFL3_L/R` / `PFL2` Goal-Heading Steering (Zero-Sync GPU Phasors)
+        # Body-frame translational velocity sensory input to PFNd/PFNv (NO heading pre-multiplication,
+        # NO analytic hDeltaB phasor injection, NO home_vec_xy -> FC2 injection, NO PFL2/3 -> LAL/DN bypass!).
         if eng is not None:
             z0 = self._zero_scalar
             o1 = self._one_scalar
             rs = self._rate_scale_hz
             sp_1d_live = eng.last_spikes
 
-            # Pure-GPU EPG unit phasor `(ec, es)` and strength gate `g_e` (zero `.item()` host syncs!)
             if self.epg_global_i.numel() > 0 and hasattr(eng, "_epg_trace"):
                 epg_act_g = eng._epg_trace
                 epg_tot_g = epg_act_g.sum()
@@ -1286,92 +1223,36 @@ class PanCNSPlasticity:
                 ey_g = (epg_act_g * self.epg_sin).sum() / epg_safe_g
                 e_str_g = torch.hypot(ex_g, ey_g)
                 e_norm_g = e_str_g.clamp_min(1e-6)
-                ec_g = ex_g / e_norm_g
-                es_g = ey_g / e_norm_g
                 has_epg_g = (epg_tot_g > 1e-6) & (e_str_g > 1e-5)
-                ec_hd = torch.where(has_epg_g, ec_g, o1)
-                es_hd = torch.where(has_epg_g, es_g, z0)
-                g_e = ((e_str_g - 0.15) / 0.30).clamp(0.0, 1.0) * (epg_tot_g > 0.15).to(torch.float32)
+                ec_hd = torch.where(has_epg_g, ex_g / e_norm_g, o1)
+                es_hd = torch.where(has_epg_g, ey_g / e_norm_g, z0)
             else:
-                ec_g = z0
-                es_g = z0
                 ec_hd = o1
                 es_hd = z0
-                g_e = z0
 
-            # Lyu, Abbott & Maimon (Nature 2022) & Lu et al. (Nature 2022):
-            # Heading-modulated 4-quadrant `PFNd_L/R` (+45/-45 deg) & `PFNv_L/R` (-135/+135 deg) -> `hDeltaB`
             g_pfn_base = float(p.get("pfn_base_carrier_ns", 0.35))
             v_fwd_f = float(v_fwd)
             v_lat_f = float(v_lat)
-            moving = (abs(v_fwd_f) > 1e-4) or (abs(v_lat_f) > 1e-4)
-            if moving:
+            if (abs(v_fwd_f) > 1e-4) or (abs(v_lat_f) > 1e-4):
                 vg_d = float(p["pfn_vel_gain_ns"])
                 vg_v = float(p.get("pfnv_vel_gain_ns", 2.0 * vg_d))
                 proj_p45 = 0.70710678 * (v_fwd_f + v_lat_f)
                 proj_m45 = 0.70710678 * (v_fwd_f - v_lat_f)
-
-                amp_dl = g_pfn_base + vg_d * max(0.0, proj_p45)
-                amp_dr = g_pfn_base + vg_d * max(0.0, proj_m45)
-                amp_vl = g_pfn_base + vg_v * max(0.0, -proj_p45)
-                amp_vr = g_pfn_base + vg_v * max(0.0, -proj_m45)
-
-                one_minus_ge = 1.0 - g_e
-                vx_p = z0
-                vy_p = z0
-                has_el_eng = hasattr(eng, "e_l")
-                for idx_q, amp_q, pb_c, pb_s, sh_c, sh_s in (
-                    (self.pfnd_l, amp_dl, self.pfnd_l_pb_cos, self.pfnd_l_pb_sin, self.pfnd_l_sh_cos, self.pfnd_l_sh_sin),
-                    (self.pfnd_r, amp_dr, self.pfnd_r_pb_cos, self.pfnd_r_pb_sin, self.pfnd_r_sh_cos, self.pfnd_r_sh_sin),
-                    (self.pfnv_l, amp_vl, self.pfnv_l_pb_cos, self.pfnv_l_pb_sin, self.pfnv_l_sh_cos, self.pfnv_l_sh_sin),
-                    (self.pfnv_r, amp_vr, self.pfnv_r_pb_cos, self.pfnv_r_pb_sin, self.pfnv_r_sh_cos, self.pfnv_r_sh_sin),
+                for idx_q, amp_q in (
+                    (self.pfnd_l, g_pfn_base + vg_d * max(0.0, proj_p45)),
+                    (self.pfnd_r, g_pfn_base + vg_d * max(0.0, proj_m45)),
+                    (self.pfnv_l, g_pfn_base + vg_v * max(0.0, -proj_p45)),
+                    (self.pfnv_r, g_pfn_base + vg_v * max(0.0, -proj_m45)),
                 ):
-                    if idx_q.numel() == 0:
-                        continue
-                    m_pfn = one_minus_ge + g_e * (pb_c * ec_g + pb_s * es_g).clamp_min(0.0).pow(1.2)
-                    eng.add_external_conductance(idx_q, g_exc_nS=amp_q * m_pfn)
+                    if idx_q.numel() > 0:
+                        eng.add_external_conductance(idx_q, g_exc_nS=amp_q)
 
-                    # Read live `PFNd/v` activity for axo-axonic / dendritic (+180 deg) `hDeltaB` phasor summation
-                    el_q = eng.e_l.index_select(0, idx_q).squeeze(1) if has_el_eng else -58.0
-                    a_q = ((eng.v_dend_mV.index_select(0, idx_q) - el_q - 1.0) / 15.0).clamp_min(0.0) + 1.5 * sp_1d_live.index_select(0, idx_q)
-                    vx_p = vx_p + (a_q * sh_c).sum()
-                    vy_p = vy_p + (a_q * sh_s).sum()
-
-                if self.hdeltab_global_i.numel() > 0:
-                    v_p_norm = torch.hypot(vx_p, vy_p)
-                    v_p_safe = v_p_norm.clamp_min(1e-6)
-                    vx_u = vx_p / v_p_safe
-                    vy_u = vy_p / v_p_safe
-                    g_h = float(p["hdeltab_phasor_gain_ns"]) * (v_p_norm / (v_p_norm + 0.15)) * g_e
-                    cos_h = vx_u * self.hdeltab_cos + vy_u * self.hdeltab_sin
-                    eng.add_external_conductance(
-                        self.hdeltab_global_i,
-                        g_exc_nS=g_h * cos_h.clamp_min(0.0).pow(1.4),
-                        g_inh_nS=(1.8 * g_h) * (-cos_h).clamp_min(0.0),
-                    )
-
-                # CW-consistent CX path integration fused with live `hDeltaB` traveling direction (zero `.item()`!)
-                speed_2d = math.hypot(v_fwd_f, v_lat_f)
+                # Read-only pose displacement telemetry (zero injection onto FC2!)
                 tau_pi = max(10.0, float(p.get("pi_tau_s", 300.0)))
                 vx_comp = v_fwd_f * ec_hd + v_lat_f * es_hd
                 vy_comp = v_fwd_f * es_hd - v_lat_f * ec_hd
-                if self.hdeltab_global_i.numel() > 0:
-                    el_hdb = eng.e_l.index_select(0, self.hdeltab_global_i).squeeze(1) if has_el_eng else -58.0
-                    a_hdb = ((eng.v_dend_mV.index_select(0, self.hdeltab_global_i) - el_hdb).clamp_min(0.0) + 15.0 * sp_1d_live.index_select(0, self.hdeltab_global_i)) * self.hdeltab_col_w
-                    tot_hdb = a_hdb.sum()
-                    tot_hdb_safe = tot_hdb.clamp_min(1e-6)
-                    hx_tr = (a_hdb * self.hdeltab_cos).sum() / tot_hdb_safe
-                    hy_tr = (a_hdb * self.hdeltab_sin).sum() / tot_hdb_safe
-                    tr_str = torch.hypot(hx_tr, hy_tr) * (tot_hdb > 1e-6).to(torch.float32)
-                    tr_norm = tr_str.clamp_min(1e-6)
-                    w_hdb = ((tr_str - 0.12) / 0.35).clamp(0.0, 0.60)
-                    vx_allo = w_hdb * (speed_2d * (hx_tr / tr_norm)) + (1.0 - w_hdb) * vx_comp
-                    vy_allo = w_hdb * (speed_2d * (hy_tr / tr_norm)) + (1.0 - w_hdb) * vy_comp
-                else:
-                    vx_allo, vy_allo = vx_comp, vy_comp
-                self.home_vec_xy.mul_(1.0 - dt_s_1 / tau_pi).add_(torch.stack((vx_allo, vy_allo)), alpha=dt_s_1)
+                self.home_vec_xy.mul_(1.0 - dt_s_1 / tau_pi).add_(torch.stack((vx_comp, vy_comp)), alpha=dt_s_1)
 
-            # Sucrose-drop origin re-zeroing (Behbahani et al. 2021) & automatic excursion homing (Kim & Dickinson 2017)
             sugar_f = max(0.0, float(sugar_input))
             if sugar_f >= 0.25:
                 self.home_vec_xy.mul_(self._q_pi_zero)
@@ -1379,115 +1260,23 @@ class PanCNSPlasticity:
                 self.pi_food_state[1].zero_()
             else:
                 self.pi_food_state[0].mul_(self._q_pi_food_decay)
+                h_norm = torch.hypot(self.home_vec_xy[0], self.home_vec_xy[1])
+                mem_food = self.pi_food_state[0]
+                act_prev = self.pi_food_state[1]
+                ex_thresh = float(p["pi_excursion_thresh"])
+                if sugar_f < 0.05:
+                    arm_home = (mem_food > 0.15) & (h_norm >= ex_thresh)
+                    disarm_home = (h_norm < 0.06) | (mem_food <= 0.15)
+                    self.pi_food_state[1] = torch.where(disarm_home, z0, torch.where(arm_home, o1, act_prev))
+                else:
+                    self.pi_food_state[1].zero_()
 
-            h_norm = torch.hypot(self.home_vec_xy[0], self.home_vec_xy[1])
-            mem_food = self.pi_food_state[0]
-            act_prev = self.pi_food_state[1]
-            ex_thresh = float(p["pi_excursion_thresh"])
-            if sugar_f < 0.05:
-                arm_home = (mem_food > 0.15) & (h_norm >= ex_thresh)
-                disarm_home = (h_norm < 0.06) | (mem_food <= 0.15)
-                act_next = torch.where(disarm_home, z0, torch.where(arm_home, o1, act_prev))
-                self.pi_food_state[1] = act_next
-                sig_ex = torch.sigmoid((h_norm - ex_thresh) / 0.06)
-                sig_hold = torch.sigmoid((h_norm - 0.06) / 0.04)
-                pi_homing_auto = torch.where(act_next > 0.5, torch.maximum(sig_ex, sig_hold), z0)
-            else:
-                self.pi_food_state[1].zero_()
-                pi_homing_auto = z0
-
-            eta_ext = max(0.0, min(1.0, float(homing_gate)))
-            eta_home = torch.clamp(mem_food * pi_homing_auto, min=eta_ext, max=1.0)
-            if self.fc2_global_i.numel() > 0:
-                h_safe = h_norm.clamp_min(1e-6)
-                g_pi = eta_home * float(p["pi_fc2_homing_gain_ns"]) * torch.tanh(h_norm / 0.25) * (h_norm > 1e-5).to(torch.float32)
-                proj_home = (-(self.home_vec_xy[0] * self.fc2_cos + self.home_vec_xy[1] * self.fc2_sin) / h_safe).clamp_min(0.0)
-                eng.add_external_conductance(self.fc2_global_i, g_exc_nS=g_pi * proj_home)
-
-            # Live `PFL3_L/R` Cosine Goal Comparator & `PFL2` 180-deg Anti-Goal Brake -> `LAL010` / `DNa02` / `DNa03` / `DN_forward`
+            # Read-only live PFL3_L/R & PFL2 firing-rate telemetry (zero analytical DN bypass!)
             q_pfl = self._q_pfl_rate
             r_l_now = (sp_1d_live.index_select(0, self.pfl3_l) * self.pfl3_l_col_w).sum() * rs if self.pfl3_l.numel() > 0 else z0
             r_r_now = (sp_1d_live.index_select(0, self.pfl3_r) * self.pfl3_r_col_w).sum() * rs if self.pfl3_r.numel() > 0 else z0
             r_2_now = sp_1d_live.index_select(0, self.pfl2_global_i).mean() * rs if self.pfl2_global_i.numel() > 0 else z0
             self.pfl_rates_3.mul_(q_pfl).add_(torch.stack((r_l_now, r_r_now, r_2_now)), alpha=1.0 - q_pfl)
-
-            if self.fc2_global_i.numel() > 0:
-                el_fc2_g = eng.e_l.index_select(0, self.fc2_global_i).squeeze(1) if hasattr(eng, "e_l") else -58.0
-                vd_fc2_g = eng.v_dend_mV.index_select(0, self.fc2_global_i)
-                sp_fc2_g = sp_1d_live.index_select(0, self.fc2_global_i) * 15.0
-                a_fc2_g = (vd_fc2_g - (el_fc2_g + 2.0)).clamp_min(0.0) + sp_fc2_g
-                fc2_tot_g = a_fc2_g.sum()
-                fc2_safe_g = fc2_tot_g.clamp_min(1e-6)
-                fx_g = (a_fc2_g * self.fc2_cos).sum() / fc2_safe_g
-                fy_g = (a_fc2_g * self.fc2_sin).sum() / fc2_safe_g
-                f_str_g = torch.hypot(fx_g, fy_g)
-                f_norm_g = f_str_g.clamp_min(1e-6)
-                fc_g = fx_g / f_norm_g
-                fs_g = fy_g / f_norm_g
-                # Supra-resting goal gate excludes passive E_L equilibration & weak hDeltaB->FC2 walk spillover (`0.0` no-goal drift!)
-                a_fc2_sup = (vd_fc2_g - (el_fc2_g + 6.0)).clamp_min(0.0) + sp_fc2_g
-                fc2_sup_vec = torch.hypot((a_fc2_sup * self.fc2_cos).sum(), (a_fc2_sup * self.fc2_sin).sum())
-                g_f = (
-                    ((f_str_g - 0.15) / 0.35).clamp(0.0, 1.0)
-                    * (fc2_tot_g > 1.0).to(torch.float32)
-                    * ((fc2_sup_vec - 120.0) / 150.0).clamp(0.0, 1.0)
-                )
-                gamma_goal = g_e * g_f
-
-                g_pfl3_k = float(p["pfl3_coinc_gain_ns"]) * gamma_goal
-                if self.pfl3_l.numel() > 0:
-                    u_l3 = 0.5 * ((self.pfl3_l_pb_cos * ec_g + self.pfl3_l_pb_sin * es_g) + (self.pfl3_l_fb_cos * fc_g + self.pfl3_l_fb_sin * fs_g))
-                    eng.add_external_conductance(
-                        self.pfl3_l,
-                        g_exc_nS=g_pfl3_k * (u_l3 - 0.22).clamp_min(0.0).pow(1.6),
-                        g_inh_nS=(1.8 * gamma_goal) * (-u_l3).clamp_min(0.0),
-                    )
-                if self.pfl3_r.numel() > 0:
-                    u_r3 = 0.5 * ((self.pfl3_r_pb_cos * ec_g + self.pfl3_r_pb_sin * es_g) + (self.pfl3_r_fb_cos * fc_g + self.pfl3_r_fb_sin * fs_g))
-                    eng.add_external_conductance(
-                        self.pfl3_r,
-                        g_exc_nS=g_pfl3_k * (u_r3 - 0.22).clamp_min(0.0).pow(1.6),
-                        g_inh_nS=(1.8 * gamma_goal) * (-u_r3).clamp_min(0.0),
-                    )
-                if self.pfl2_global_i.numel() > 0:
-                    g_pfl2_k = float(p["pfl2_coinc_gain_ns"]) * gamma_goal
-                    u_p2 = 0.5 * ((self.pfl2_pb_cos * ec_g + self.pfl2_pb_sin * es_g) + (self.pfl2_fb_cos * fc_g + self.pfl2_fb_sin * fs_g))
-                    eng.add_external_conductance(
-                        self.pfl2_global_i,
-                        g_exc_nS=g_pfl2_k * (u_p2 - 0.32).clamp_min(0.0).pow(1.8),
-                        g_inh_nS=(1.8 * gamma_goal) * (-u_p2).clamp_min(0.0),
-                    )
-
-                # Live `PFL3_L/R` & `PFL2` spike-rate driven premotor steering (`LAL010`, `DNa02/01/DNb01`, `DNa03`, `DN_forward`)
-                d_pfl3 = (self.pfl_rates_3[0] - self.pfl_rates_3[1]) / 20.0
-                u_r_steer = gamma_goal * (d_pfl3 - 0.05).clamp(0.0, 1.6)
-                u_l_steer = gamma_goal * (-d_pfl3 - 0.05).clamp(0.0, 1.6)
-                u_2_anti = gamma_goal * ((self.pfl_rates_3[2] - 2.0) / 22.0).clamp(0.0, 1.5)
-                g_turn_amp = 1.0 + float(p["pfl2_turn_gain_boost"]) * u_2_anti
-
-                lal_k = float(p["pfl3_lal_gain_ns"])
-                steer_k = float(p["pfl3_steer_gain_ns"])
-                glucl_k = float(p["pfl3_contra_glucl_ns"])
-                if self.lal010_r.numel() > 0:
-                    eng.add_external_conductance(self.lal010_r, g_exc_nS=lal_k * u_r_steer + 1.0 * u_2_anti)
-                if self.lal010_l.numel() > 0:
-                    eng.add_external_conductance(self.lal010_l, g_exc_nS=lal_k * u_l_steer + 1.0 * u_2_anti)
-                if self.steer_r.numel() > 0:
-                    eng.add_external_conductance(
-                        self.steer_r,
-                        g_exc_nS=steer_k * g_turn_amp * u_r_steer,
-                        g_glucl_nS=glucl_k * u_l_steer,
-                    )
-                if self.steer_l.numel() > 0:
-                    eng.add_external_conductance(
-                        self.steer_l,
-                        g_exc_nS=steer_k * g_turn_amp * u_l_steer,
-                        g_glucl_nS=glucl_k * u_r_steer,
-                    )
-                if self.dna03_global_i.numel() > 0:
-                    eng.add_external_conductance(self.dna03_global_i, g_exc_nS=float(p["pfl2_dna03_gain_ns"]) * u_2_anti)
-                if self.dn_forward_global_i.numel() > 0:
-                    eng.add_external_conductance(self.dn_forward_global_i, g_inh_nS=float(p["pfl2_fwd_brake_ns"]) * u_2_anti)
 
         if self._frozen:
             self._last_metrics["updated"] = 0.0
@@ -1551,7 +1340,7 @@ class PanCNSPlasticity:
         do_update = (not self._frozen) and (self._step_count % self.update_interval_ms == 0)
 
         if do_update:
-            self._apply_circuit_updates(eng, valence_override=valence_override)
+            self._apply_circuit_updates(eng, valence_override=valence_override, ka_local_da=ka_local_da)
             self._push_weights_to_engine(eng)
             if return_metrics:
                 self._refresh_metrics(updated=True)
@@ -1562,7 +1351,13 @@ class PanCNSPlasticity:
         return dict(self._last_metrics) if return_metrics else {}
 
     @torch.no_grad()
-    def _apply_circuit_updates(self, eng: Any, *, valence_override: float | None = None) -> None:
+    def _apply_circuit_updates(
+        self,
+        eng: Any,
+        *,
+        valence_override: float | None = None,
+        ka_local_da: torch.Tensor | None = None,
+    ) -> None:
         p = self.params
         dt_s = self.dt_upd_s
         k_h = p["gpcr_k_half"]
@@ -1641,11 +1436,13 @@ class PanCNSPlasticity:
             dm_decay = p["al_k_decay_s"] * (1.0 - self.al_mult) * dt_s
             self.al_mult.add_(dm_hab + dm_dishab + dm_decay).clamp_(al_min, al_max)
 
-        # 3. VNC Proprioceptive-Premotor Sensorimotor Gain Calibration
+        # 3. VNC Proprioceptive-Premotor Sensorimotor Homeostatic Hyperactivity Brake
+        #    Never forces quiet fast/inter leg MNs toward artificial 8/15 Hz resting targets;
+        #    applies slow downward braking only above max_safe_hz (60 Hz fast, 45 Hz inter/slow),
+        #    treating both GABA_A (block 1) and GluCla (block 2) as inhibitory (vnc_edge_sign = -1.0).
         if self.n_vnc_edges > 0:
-            raw_err = ((self.vnc_mn_target_hz - self.vnc_ca_mn) / self.vnc_mn_target_hz.clamp_min(1.0)).clamp(-2.0, 1.0)
-            deadband = p["vnc_err_deadband"]
-            ca_err = torch.where(raw_err.abs() <= deadband, torch.zeros_like(raw_err), raw_err - torch.sign(raw_err) * deadband)
+            excess = (self.vnc_ca_mn - self.vnc_mn_max_safe_hz).clamp_min(0.0)
+            ca_err = -(excess / self.vnc_mn_max_safe_hz.clamp_min(1.0)).clamp(0.0, 2.0)
             pre_exc = (self.vnc_r_pre - p["vnc_pre_thresh_hz"]).clamp_min(0.0)
             u_pre = pre_exc / (pre_exc + p["vnc_pre_half_hz"])
             u_post_act = self.vnc_ca_mn / (self.vnc_ca_mn + 5.0)
@@ -1716,14 +1513,37 @@ class PanCNSPlasticity:
                 sc_e = torch.where(self.fbe_row_can_norm, 1.0 + p["fb_norm_alpha"] * (rat_e - 1.0), torch.ones_like(rat_e))
                 self.fbe_mult.mul_(sc_e.index_select(0, self.fbe_edge_post)).clamp_(emin, emax)
 
-        # 5. Mushroom Body `KC -> APL` `Dop2R`-Gated Associative LTD (Liu & Davis 2009)
+        # 5. Mushroom Body `KC -> APL` Local-Compartmental-DA Associative LTD (Liu & Davis 2009).
+        #    Requires explicit local compartmental DA per KC/edge (`ka_local_da`); skips LTD when absent
+        #    so brain-wide PAM/PPL1 firing rates never bleed globally across all KC -> APL synapses.
         if self.n_ka_edges > 0:
-            us_da = max(0.0, pam_hz - 10.0) / 25.0 + max(0.0, ppl_hz - 10.0) / 25.0
             kmin, kmax = p["ka_w_min"], p["ka_w_max"]
-            if us_da > 0.02:
-                uk_pre = self.ka_r_pre / (self.ka_r_pre + 15.0)
-                dm_ka = -p["ka_k_ltd_s"] * min(1.5, us_da) * uk_pre.index_select(0, self.ka_edge_pre) * (self.ka_mult - kmin) * dt_s
-                self.ka_mult.add_(dm_ka)
+            if ka_local_da is not None:
+                da_t = torch.as_tensor(ka_local_da, dtype=torch.float32, device=self.device).reshape(-1)
+                if da_t.numel() == self.n_ka_pre:
+                    da_pre = da_t.index_select(0, self.ka_edge_pre)
+                elif da_t.numel() == self.n_kc_table and (self.ka_pre_kc_loc >= 0).all():
+                    da_pre = da_t.index_select(0, self.ka_pre_kc_loc).index_select(0, self.ka_edge_pre)
+                elif da_t.numel() == int(getattr(eng, "num_neurons", -1)):
+                    da_pre = da_t.index_select(0, self.ka_pre_global.index_select(0, self.ka_edge_pre))
+                elif da_t.numel() == self.n_ka_edges:
+                    da_pre = da_t
+                elif da_t.numel() == 2:
+                    sides_ka = self.ka_pre_global.index_select(0, self.ka_edge_pre)
+                    sds_list = getattr(eng, "sides", [])
+                    side_idx = torch.tensor(
+                        [1 if (int(g) < len(sds_list) and sds_list[int(g)] == "R") else 0 for g in sides_ka.detach().cpu().tolist()],
+                        dtype=torch.long,
+                        device=self.device,
+                    )
+                    da_pre = da_t.index_select(0, side_idx)
+                else:
+                    da_pre = None
+                if da_pre is not None:
+                    us_da_loc = ((da_pre - 0.08).clamp_min(0.0) / 0.35).clamp_max(1.5)
+                    uk_pre = self.ka_r_pre / (self.ka_r_pre + 15.0)
+                    dm_ka = -p["ka_k_ltd_s"] * us_da_loc * uk_pre.index_select(0, self.ka_edge_pre) * (self.ka_mult - kmin) * dt_s
+                    self.ka_mult.add_(dm_ka)
             self.ka_mult.add_(p["ka_k_rec_s"] * (1.0 - self.ka_mult) * dt_s).clamp_(kmin, kmax)
 
     @staticmethod

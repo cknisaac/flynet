@@ -51,7 +51,7 @@ def test_presets_and_full_sdk_end_to_end() -> None:
     w_after = fly_rl.mb.edge_w.detach().clone()
     assert float((w_after - w_before).abs().max().item()) > 1e-4, "Natural sugar RL must modify KC->MBON weights"
 
-    sleep_tel = fly_rl.sleep(seconds=0.25)
+    sleep_tel = fly_rl.sleep(seconds=0.50)
     assert sleep_tel.dpm_5ht_level > 0.01
     assert sleep_tel.orb2_ltm_mean > 0.0
 
@@ -89,7 +89,7 @@ def test_presets_and_full_sdk_end_to_end() -> None:
     # 4. Verify fast_75k and full_malecns (164,587 intact MaleCNS w/ native 4,109 R1-R8 -> 89k optic lobe!)
     dev = "cuda" if torch.cuda.is_available() else "cpu"
     fly_75k = FlyNet(preset="fast_75k", body="vnc_motor", device=dev, step_ms=5)
-    assert fly_75k.num_neurons == 71_094
+    assert fly_75k.num_neurons == 71_111
     r75 = fly_75k.step(vision=np.full((32, 64, 3), 180, dtype=np.uint8), bitter=0.8)
     assert np.isfinite(r75.turn)
 

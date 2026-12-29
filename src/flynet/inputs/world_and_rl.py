@@ -403,11 +403,14 @@ class WorldRLConfig:
     obp49a_bitter_supp: float = 3.2      # Jeong et al. (Neuron 2013) OBP49a peripheral bitter-on-sweet block
     acid_sweet_supp: float = 1.4
     water_osm_half_mOsm: float = 300.0   # Cameron et al. (Nature 2010) ppk28 osmotic inhibition
-    # Sub-saturating ascending US relays (~2x g_Ld) so MBON->FBN->DAN GABA feedback cancels predicted US (RPE!)
+    # Sub-saturating ascending US relays (~2x g_Ld) — strictly diagnostic-only (off by default!)
+    # so DANs are recruited organically via SEZ/VNC -> DAN CSR synapses.
+    enable_diagnostic_direct_dan_us: bool = False
     dan_pam_sweet_stm_ns: float = 1.95
     dan_pam_water_ns: float = 1.85
     dan_ppl1_punish_ns: float = 2.05
-    heat_nociception_threshold_c: float = 35.0
+    # Adult D. melanogaster acute noxious heat nociception (Tracey 2003; Neely 2011; 35 C is warm avoidance)
+    heat_nociception_threshold_c: float = 40.0
 
 
 class WorldAndNaturalRLPort:
@@ -800,7 +803,7 @@ class WorldAndNaturalRLPort:
             # Eye / head mechanosensory bristles (automatic fallback when pruned in compact presets)
             eye_s = self._resolve_union(engine, ("BM_InOm", "BM_Vt_PoOc", "BM_vOcci_vPoOr", "BM_Vib"), side=sd)
             if eye_s.size == 0:
-                eye_s = self._resolve_union(engine, ("BM_Taste", "DNg15"), side=sd)
+                eye_s = self._resolve_union(engine, ("BM_Taste",), side=sd)
             bm_sites[0 + s_i] = eye_s
 
             # Antennal grooming mechanosensory Johnston's Organ F-subgroup
@@ -815,18 +818,17 @@ class WorldAndNaturalRLPort:
                     notum_s = non_leg
             if notum_s.size == 0:
                 t2_leg_idx = 1 if s_i == 0 else 3
-                fb_parts = [p for p in (self._leg_tactile_sn[t2_leg_idx], self._resolve_union(engine, ("AN17A076", "DNg35"), side=sd)) if p.size > 0]
+                fb_parts = [p for p in (self._leg_tactile_sn[t2_leg_idx], self._resolve_union(engine, ("AN17A076",), side=sd)) if p.size > 0]
                 notum_s = np.unique(np.concatenate(fb_parts)) if fb_parts else np.zeros(0, dtype=np.int64)
             bm_sites[4 + s_i] = notum_s
 
             # Wing-margin mechanosensory & gustatory-mechanosensory bristles (WG + SNpp16/19)
             bm_sites[6 + s_i] = self._resolve_union(engine, ("WG", "SNpp16", "SNpp19"), side=sd)
 
-            # Abdomen mechanosensory bristles (SNxx03/04/14; fallback T3 bristle + DNp13)
+            # Abdomen mechanosensory bristles (SNxx03/04/14; fallback T3 bristle afferents only, never DNp13!)
             abd_s = self._resolve_union(engine, ("SNxx03", "SNxx04", "SNxx14"), side=sd)
             if abd_s.size == 0:
-                fb_abd = [p for p in (t3_bristle_lr[s_i], self._resolve_union(engine, ("DNp13",), side=sd)) if p.size > 0]
-                abd_s = np.unique(np.concatenate(fb_abd)) if fb_abd else np.zeros(0, dtype=np.int64)
+                abd_s = t3_bristle_lr[s_i] if t3_bristle_lr[s_i].size > 0 else np.zeros(0, dtype=np.int64)
             bm_sites[8 + s_i] = abd_s
 
         self._bristle_site_indices = bm_sites
@@ -900,20 +902,21 @@ class WorldAndNaturalRLPort:
         nociceptor = self._resolve_first_nonempty(engine, ("nociceptor",))
 
         # 5. Modality-Partitioned Sub-Saturating Reward (`PAM`) & Punishment (`PPL1`) Subtypes
-        #    (Strictly excludes PAM11 alpha1 caloric LTM from raw sweet taste!)
+        #    (Excludes PAM11 alpha1 caloric LTM and PAM12/PAM-g3 sugar-suppressed/aversive per Yamagata 2016!)
         pam_sweet_parts = [
             np.asarray(engine.resolve_indices(q), dtype=np.int64)
-            for q in ("PAM01", "PAM02", "PAM06", "PAM08", "PAM10", "PAM12", "PAM13", "PAM14", "PAM15")
+            for q in ("PAM01", "PAM02", "PAM06", "PAM08", "PAM10", "PAM13", "PAM14", "PAM15")
         ]
         pam_sweet_stm = np.unique(np.concatenate(pam_sweet_parts)) if pam_sweet_parts else np.zeros(0, dtype=np.int64)
         if len(pam_sweet_stm) == 0:
             pam_all = self._resolve_first_nonempty(engine, ("PAM",))
-            pam11_set = set(int(x) for x in engine.resolve_indices("PAM11"))
-            pam_sweet_stm = np.array([int(x) for x in pam_all if int(x) not in pam11_set], dtype=np.int64)
+            excl_set = set(int(x) for x in engine.resolve_indices("PAM11")) | set(int(x) for x in engine.resolve_indices("PAM12"))
+            pam_sweet_stm = np.array([int(x) for x in pam_all if int(x) not in excl_set], dtype=np.int64)
 
+        # Include PAM08 (PAM-g4) in water reward cluster (Lin et al. 2014)
         pam_water_parts = [
             np.asarray(engine.resolve_indices(q), dtype=np.int64)
-            for q in ("PAM03", "PAM04", "PAM05")
+            for q in ("PAM03", "PAM04", "PAM05", "PAM08")
         ]
         pam_water = np.unique(np.concatenate(pam_water_parts)) if pam_water_parts else np.zeros(0, dtype=np.int64)
         if len(pam_water) == 0:
@@ -1222,8 +1225,8 @@ class WorldAndNaturalRLPort:
             s_neg *= eta_olf[:, None]
 
         if self.cfg.ambient_world_noise:
-            s_pos[:, GLOM_TO_IDX["V"]] += 0.012
-            s_pos += self._rng.uniform(0.0, 0.004, size=(2, 53))
+            s_pos[:, GLOM_TO_IDX["V"]] += 0.002
+            s_pos += self._rng.uniform(0.0, 0.0003, size=(2, 53))
 
         self.last_bilateral_odor_delay_ms = dt_lr_ms
         return np.clip(s_pos, 0.0, 5.0), np.clip(s_neg, 0.0, 5.0), dt_lr_ms
@@ -1309,8 +1312,11 @@ class WorldAndNaturalRLPort:
         self._orn_a_bar += a_hp * (self._r_star - self._orn_a_bar)
         drive_raw = np.clip(self._r_star + self._hp_beta_vec * (self._r_star - self._orn_a_bar), 0.0, 1.5)
 
-        g_trans = np.clip(c.orn_g_exc_max_ns * drive_raw, 0.0, 15.0)  # (2, 53)
-        g0_base = c.orn_g_exc_max_ns * a0_row
+        # Clean-air spontaneous conductance calibrated to Hallem & Carlson (2006) / Bhandawat (2007) (~7-10 Hz ORN rest)
+        g0_base = np.clip(0.11 * (self._spont_hz[None, :] / 7.5), 0.03, 0.22)
+        g_above = g0_base + (c.orn_g_exc_max_ns - g0_base) * ((drive_raw - a0_row) / np.maximum(1.0 - a0_row, 1e-6))
+        g_below = g0_base * (drive_raw / np.maximum(a0_row, 1e-6))
+        g_trans = np.clip(np.where(drive_raw >= a0_row, g_above, g_below), 0.0, 15.0)  # (2, 53)
         # Adult JH/Met ppk25 transduction-gain scaling on Or47b (VA1v) & Or88a (VA1d) (Lin et al. Nature 2016)
         if abs(jh_g - 1.0) > 1e-9:
             jh_g_eff = float(np.clip(jh_g, 0.25, 2.0))
@@ -1584,7 +1590,8 @@ class WorldAndNaturalRLPort:
         self._bm_hab_10 = np.clip(self._bm_hab_10 + (1.0 - self._bm_hab_10) / 18000.0, 0.15, 1.0)
         self._bm_prev_10[:] = u
 
-        # Somatotopic conductance injection onto 10 bilateral bristle sites
+        # Somatotopic conductance injection strictly onto primary 10 bilateral bristle afferents
+        # (no direct grooming DN aDN1/2, DNg11/12, DNp13, DNb01, DNg27 or escape DNp01/02/04/11 bypasses!)
         g_bm_max = 0.0
         for k in range(10):
             dk = float(drive_10[k])
@@ -1596,54 +1603,29 @@ class WorldAndNaturalRLPort:
             idx_k = self._bristle_site_indices[k]
             if idx_k.size > 0:
                 engine.add_external_conductance(idx_k, g_exc_nS=float(gk))
-            # Gentle ipsilateral ascending grooming DN relay for anterior vs posterior bristle drives
-            if k in (0, 2) and b["groom_ant_dn_l"].size > 0:
-                engine.add_external_conductance(b["groom_ant_dn_l"], g_exc_nS=float(2.2 * dk))
-            elif k in (1, 3) and b["groom_ant_dn_r"].size > 0:
-                engine.add_external_conductance(b["groom_ant_dn_r"], g_exc_nS=float(2.2 * dk))
-            elif k in (6, 8) and b["groom_post_dn_l"].size > 0:
-                engine.add_external_conductance(b["groom_post_dn_l"], g_exc_nS=float(2.2 * dk))
-            elif k in (7, 9) and b["groom_post_dn_r"].size > 0:
-                engine.add_external_conductance(b["groom_post_dn_r"], g_exc_nS=float(2.2 * dk))
 
-        # Tonic non-habituating dust afferents for head, abdomen, thorax & wing grooming zones
+        # Tonic non-habituating dust routed strictly to primary mechanosensory/bristle sensory neurons
         hd = float(np.clip(head_dust, 0.0, 1.0))
         ad = float(np.clip(abdomen_dust, 0.0, 1.0))
         td = float(np.clip(thorax_dust, 0.0, 1.0))
         wd = float(np.clip(wing_dust, 0.0, 1.0))
-        if hd > 1e-4 and b["groom_ant_dn_all"].size > 0:
-            engine.add_external_conductance(b["groom_ant_dn_all"], g_exc_nS=float(2.8 * hd))
-        if ad > 1e-4:
-            if b["bm_abdomen"].size > 0:
-                # Keep DNp13 on its calibrated relay conductance so anterior suppression can gate it cleanly
-                abd_sn = (
-                    np.setdiff1d(b["bm_abdomen"], b["groom_post_abd"], assume_unique=True)
-                    if b["groom_post_abd"].size > 0
-                    else b["bm_abdomen"]
-                )
-                if abd_sn.size > 0:
-                    engine.add_external_conductance(abd_sn, g_exc_nS=float(c.tactile_g_exc_max_ns * ad))
-            if b["groom_post_abd"].size > 0:
-                engine.add_external_conductance(b["groom_post_abd"], g_exc_nS=float(2.4 * ad))
+        if hd > 1e-4 and b["bm_eye_head"].size > 0:
+            engine.add_external_conductance(b["bm_eye_head"], g_exc_nS=float(c.tactile_g_exc_max_ns * hd))
+        if ad > 1e-4 and b["bm_abdomen"].size > 0:
+            abd_sn = (
+                np.setdiff1d(b["bm_abdomen"], b["groom_post_abd"], assume_unique=True)
+                if b["groom_post_abd"].size > 0
+                else b["bm_abdomen"]
+            )
+            if abd_sn.size > 0:
+                engine.add_external_conductance(abd_sn, g_exc_nS=float(c.tactile_g_exc_max_ns * ad))
         if td > 1e-4 and b["bm_notum"].size > 0:
             engine.add_external_conductance(b["bm_notum"], g_exc_nS=float(c.tactile_g_exc_max_ns * td))
-        if wd > 1e-4 and b["groom_post_wing"].size > 0:
-            engine.add_external_conductance(b["groom_post_wing"], g_exc_nS=float(2.4 * wd))
+        if wd > 1e-4 and b["bm_wing_margin"].size > 0:
+            engine.add_external_conductance(b["bm_wing_margin"], g_exc_nS=float(c.tactile_g_exc_max_ns * wd))
 
-        # High-intensity sharp impact escape reflex -> DNp01/DNp02/DNp04/DNp11
-        sharp_bristle_impact = bool(np.any((u >= 0.85) & (e >= 0.60)))
-        bilateral_tarsal_jolt = False
-        if tactile is not None:
-            t_arr = np.clip(np.asarray(tactile, dtype=np.float64).reshape(-1), 0.0, 1.0)
-            if t_arr.size >= 6:
-                t_l_max = float(max(t_arr[0], t_arr[1], t_arr[4]))
-                t_r_max = float(max(t_arr[2], t_arr[3], t_arr[5]))
-                t_rise_max = float(np.max(np.maximum(0.0, t_arr[:6] - self._tactile_adapt)))
-                bilateral_tarsal_jolt = (t_l_max >= 0.85) and (t_r_max >= 0.85) and (t_rise_max >= 0.55)
+        # Escape DNs (DNp01/02/04/11) are driven strictly via mechanosensory/visual -> DN CSR pathways.
         g_esc = 0.0
-        if (sharp_bristle_impact or bilateral_tarsal_jolt) and b["bm_escape_dn"].size > 0:
-            g_esc = 6.5
-            engine.add_external_conductance(b["bm_escape_dn"], g_exc_nS=g_esc)
 
         return {
             "bristle_drive_10": drive_10.copy(),
@@ -1843,18 +1825,23 @@ class WorldAndNaturalRLPort:
         self._us_water_stm += a_sez * (min(1.0, water_us) - self._us_water_stm)
         self._us_punish += a_sez * (punish_us - self._us_punish)
 
-        g_pam_sweet = c.dan_pam_sweet_stm_ns * self._us_sweet_stm
-        g_pam_water = c.dan_pam_water_ns * self._us_water_stm
-        g_ppl1 = c.dan_ppl1_punish_ns * self._us_punish
-
-        if len(b["oa_vuma"]) > 0 and self._us_sweet_stm > 1e-4:
-            engine.add_external_conductance(b["oa_vuma"], g_exc_nS=float(2.4 * self._us_sweet_stm))
-        if len(b["pam_sweet_stm"]) > 0 and g_pam_sweet > 1e-4:
-            engine.add_external_conductance(b["pam_sweet_stm"], g_exc_nS=float(g_pam_sweet))
-        if len(b["pam_water"]) > 0 and g_pam_water > 1e-4:
-            engine.add_external_conductance(b["pam_water"], g_exc_nS=float(g_pam_water))
-        if len(b["ppl1_punish"]) > 0 and g_ppl1 > 1e-4:
-            engine.add_external_conductance(b["ppl1_punish"], g_exc_nS=float(g_ppl1))
+        if c.enable_diagnostic_direct_dan_us:
+            g_pam_sweet = c.dan_pam_sweet_stm_ns * self._us_sweet_stm
+            g_pam_water = c.dan_pam_water_ns * self._us_water_stm
+            g_ppl1 = c.dan_ppl1_punish_ns * self._us_punish
+            if len(b["oa_vuma"]) > 0 and self._us_sweet_stm > 1e-4:
+                engine.add_external_conductance(b["oa_vuma"], g_exc_nS=float(2.4 * self._us_sweet_stm))
+            if len(b["pam_sweet_stm"]) > 0 and g_pam_sweet > 1e-4:
+                engine.add_external_conductance(b["pam_sweet_stm"], g_exc_nS=float(g_pam_sweet))
+            if len(b["pam_water"]) > 0 and g_pam_water > 1e-4:
+                engine.add_external_conductance(b["pam_water"], g_exc_nS=float(g_pam_water))
+            if len(b["ppl1_punish"]) > 0 and g_ppl1 > 1e-4:
+                engine.add_external_conductance(b["ppl1_punish"], g_exc_nS=float(g_ppl1))
+        else:
+            # Default: zero direct US -> DAN bypass; primary GRNs/nociceptors recruit DANs via SEZ/VNC CSR pathways.
+            g_pam_sweet = 0.0
+            g_pam_water = 0.0
+            g_ppl1 = 0.0
 
         return {
             "g_grn_sweet_nS": g_lb1,

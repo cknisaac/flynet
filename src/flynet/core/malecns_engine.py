@@ -111,6 +111,8 @@ def _fused_unipolar_3comp_step(
     gi_bg: torch.Tensor,
     g_glucl_d: torch.Tensor,
     g_ort_d: torch.Tensor,
+    g_nmda_d: torch.Tensor,
+    nmda_unblock_d: torch.Tensor,
     g_ach_tot: torch.Tensor,
     g_gaba_tot: torch.Tensor,
     g_glucl_tot: torch.Tensor,
@@ -207,7 +209,7 @@ def _fused_unipolar_3comp_step(
     q_ca_i: float,
     ca_rest: float,
     f_ca_ach_fast: float,
-    ih_v_half: float,
+    ih_v_half_vec: torch.Tensor,
     ih_inv_k: float,
     q_ih: float,
     shk_v_half_m: float,
@@ -228,13 +230,18 @@ def _fused_unipolar_3comp_step(
     na_spike_load: float,
     q_na_pump: float,
     cl_rest: float,
+    cl_ext: float,
     q_kcc: float,
+    nmda_mg_coeff: float,
+    nmda_mg_slope: float,
+    enable_nmda: bool,
     nernst_rtf: float,
     e_na: float,
     e_ca: float,
     e_h: float,
     e_k: float,
     graded_rrp_beta: float,
+    stp_x_floor: float,
     pharm_para_avail: float,
     pharm_cav12_avail: float,
     pharm_cav3_avail: float,
@@ -244,8 +251,8 @@ def _fused_unipolar_3comp_step(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """TorchScript-fused 1.0 ms Unipolar 3-Compartment + Active Channels + Pump/KCC + STP/Graded kernel."""
     # 1. Dynamic Nernst Cl- & K+ reversals (Hekmat-Scafe et al. 2006 kazachoc KCC; glial [K+]_o Nernst shift)
-    e_glucl_i = -nernst_rtf * torch.log(100.0 / torch.clamp(cl_i, 1.5, 45.0))
-    e_gaba_i = -nernst_rtf * torch.log(100.0 / torch.clamp(cl_i + 0.95, 2.0, 46.0))
+    e_glucl_i = -nernst_rtf * torch.log(cl_ext / torch.clamp(cl_i, 1.5, 45.0))
+    e_gaba_i = -nernst_rtf * torch.log(cl_ext / torch.clamp(cl_i + 0.95, 2.0, 46.0))
     e_gaba_vec.copy_(e_gaba_i)
     e_glucl_vec.copy_(e_glucl_i)
     k_ext_clamped = torch.clamp(k_ext_mM, 2.5, 45.0)
@@ -297,8 +304,8 @@ def _fused_unipolar_3comp_step(
     h_cal_n = (h_cal - hcl_inf) * q_cal_cdi + hcl_inf
     g_cal = (trunk_scale * pharm_cav12_avail * gbar_cal) * (m_cal_n * m_cal_n) * h_cal_n
 
-    # Hyperpolarization-activated DmIh (HCN) sag current (Gonzalo-Gomez et al. 2012)
-    rh_inf = torch.sigmoid(-(v_d - ih_v_half) * ih_inv_k)
+    # Hyperpolarization-activated DmIh (HCN) sag current (native V_1/2 = -85 mV + cAMP/Gs shift; Gonzalo-Gomez 2012)
+    rh_inf = torch.sigmoid(-(v_d - ih_v_half_vec) * ih_inv_k)
     r_ih_n = (r_ih - rh_inf) * q_ih + rh_inf
     g_ih = gbar_ih * r_ih_n
 
@@ -348,8 +355,17 @@ def _fused_unipolar_3comp_step(
         - 0.40 * i_pump_out
     )
     if tree_active:
+        g_nmda_eff_d = torch.zeros_like(v_d)
         g_d_sum = g_d_sum + g_tree_eff
         i_d_rev = i_d_rev + i_tree_rev
+    elif enable_nmda:
+        b_mg_d = torch.reciprocal(1.0 + nmda_mg_coeff * torch.exp(torch.clamp(-nmda_mg_slope * v_d, -20.0, 20.0)))
+        nmda_unblock_d.copy_(b_mg_d)
+        g_nmda_eff_d = g_nmda_d * b_mg_d
+        g_d_sum = g_d_sum + g_nmda_eff_d
+    else:
+        g_nmda_eff_d = torch.zeros_like(v_d)
+        nmda_unblock_d.zero_()
     if has_ext_opto:
         g_d_sum = g_d_sum + ext_g_opto
         i_d_rev = i_d_rev + ext_i_opto_rev
@@ -412,15 +428,16 @@ def _fused_unipolar_3comp_step(
             25.0,
         )
     else:
-        i_nmda_eff = torch.zeros_like(v_d_n)
-        i_ca_pA = g_ca_tot * torch.clamp(e_ca - v_d_n, min=0.0) + i_ca_ach
+        i_nmda_eff = g_nmda_eff_d * torch.clamp(-v_d_n, min=0.0)
+        i_ca_nmda = (0.35 * nmda_ca_frac) * g_nmda_eff_d * torch.clamp(e_ca - v_d_n, min=0.0)
+        i_ca_pA = g_ca_tot * torch.clamp(e_ca - v_d_n, min=0.0) + i_ca_ach + i_ca_nmda
         ca_i_n = torch.clamp(
             (ca_i - ca_rest) * q_ca_i + ca_rest + 0.025 * i_ca_pA + (0.35 * pharm_cav12_avail) * sp_f,
             0.02,
             25.0,
         )
 
-    i_nap_pA = g_na_s * torch.clamp(e_na - v_s_pre, min=0.0)
+    i_nap_pA = torch.where(in_ref, torch.zeros_like(v_s_pre), g_na_s * torch.clamp(e_na - v_s_pre, min=0.0))
     i_cat_na_pA = 0.55 * (g_ach_tot * torch.clamp(-v_d_n, min=0.0) + i_nmda_eff)
     na_i_n = torch.clamp(
         (na_i - na_rest) * q_na_pump + na_rest + na_spike_load * sp_f + na_influx_gain * (i_nap_pA + i_cat_na_pA),
@@ -429,11 +446,11 @@ def _fused_unipolar_3comp_step(
     )
     cl_eq = cl_rest * torch.clamp(k_ext_mM * (1.0 / 4.5), 0.75, 3.20)
     i_cl_in = (
-        (g_gaba_tot + gi_bg) * torch.clamp(v_d_n - e_gaba_i, min=0.0)
-        + (g_glucl_tot + g_ort_tot) * torch.clamp(v_d_n - e_glucl_i, min=0.0)
+        (g_gaba_tot + gi_bg) * (v_d_n - e_gaba_i)
+        + (g_glucl_tot + g_ort_tot) * (v_d_n - e_glucl_i)
     )
     if has_ext_opto:
-        i_cl_in = i_cl_in + ext_g_opto_cl * torch.clamp(v_d_n - e_gaba_i, min=0.0)
+        i_cl_in = i_cl_in + ext_g_opto_cl * (v_d_n - e_gaba_i)
     cl_i_n = torch.clamp((cl_i - cl_eq) * q_kcc + cl_eq + 0.0008 * i_cl_in / torch.clamp(g_ld_full, min=0.1), 2.5, 32.0)
 
     # 6. Presynaptic STP (spiking + continuous graded ribbon RRP) + Dual Release + Ca-alpha1T Burst + Axo-Axonic Gate
@@ -446,7 +463,9 @@ def _fused_unipolar_3comp_step(
     if enable_stp:
         x_d = (x_stp - 1.0) * q_rec_stp + 1.0
         u_d = (u_stp - u_stp_0) * q_fac_stp + u_stp_0
-        p_rel_pre = u_d * x_d
+        # Dual-pool active zone: Unc13A depleting phasic pool (x_d) + Unc13B sustained tonic reserve (stp_x_floor)
+        x_eff = stp_x_floor + (1.0 - stp_x_floor) * x_d
+        p_rel_pre = u_d * x_eff
         # Evaluate release using pre-jump u_d so isolated 1st spike from rest (u_d == u_stp_0, x_d == 1) emits 1.000x!
         sp_eff = sp_f * (p_rel_pre * inv_u_stp_0)
         u_plus = torch.where(has_fac_stp, u_d + u_stp_0 * (1.0 - u_d), u_stp_0)
@@ -682,6 +701,7 @@ class MaleCNSEngine:
         enable_ou_noise: bool | None = None,
         ou_noise_scale: float | None = None,
         enable_siz_homeostasis: bool = True,
+        enable_nmda: bool = True,
         enable_quantal_noise: bool | None = None,
         enable_spontaneous_minis: bool | None = None,
         quantal_tbar_mode: str | None = None,
@@ -728,6 +748,7 @@ class MaleCNSEngine:
             self.enable_ou_noise = bool(enable_ou_noise)
         self.ou_noise_scale = float(cfg.ou_noise_scale if ou_noise_scale is None else ou_noise_scale)
         self.enable_siz_homeostasis = bool(enable_siz_homeostasis)
+        self.enable_nmda = bool(enable_nmda)
         self.seed = int(cfg.seed if seed is None else seed)
         self.gen = torch.Generator(device=self.device)
 
@@ -1008,19 +1029,24 @@ class MaleCNSEngine:
         self.para_dv_h_mv = _col("para_dv_h_mv", 0.0)
         self.para_tau_scale = _col("para_tau_scale", 1.0).clamp(0.30, 2.50)
         self.para_exon_l_frac = _col("para_exon_l_frac", 1.0).clamp(0.0, 2.50)
-        self.para_f_nar = _col("para_f_nar", 0.004).clamp(0.0, 0.10)
+        self.para_f_nar = _col("para_f_nar", 0.0).clamp(0.0, 0.10)
         self._s_exon_l_base = self.para_exon_l_frac.clone()
         self.dg_nar_1ms = 2.5 * self.para_f_nar * self.c_s
 
+        # SCHEMA v5 soma_neuromere (int8: 0=T1, 1=T2, 2=T3, -1=other; defaults to -1 for v1.5 .npz backward compat)
+        if "soma_neuromere" in t:
+            self.soma_neuromere = torch.from_numpy(t["soma_neuromere"]).to(device=dev, dtype=torch.int8).unsqueeze(1)
+        else:
+            self.soma_neuromere = torch.full((n, 1), -1, dtype=torch.int8, device=dev)
+
         self.is_primary_sensory_f = _col("is_primary_sensory", 0.0)
-        # Subtype-specific axo-axonic bouton shunting (Dallmann et al. Nature 2025):
-        # Movement-encoding FeCO Hook (sn_chan_id 2, 3) undergoes strong IN19A/09A reafference cancellation,
-        # whereas position-encoding FeCO Claw (sn_chan_id 0, 1) is selectively spared!
+        # Physiological presynaptic GABA shunting on FeCO Hook & Claw (Dallmann et al. Nature 2025)
+        # so IN19A/IN09A -> FeCO EM synapses operate natively without CPU efference-shunt overrides.
         axo_base_np = np.full(n, float(self.params["axo_shunt_gamma"]), dtype=np.float32) * t["is_primary_sensory"].astype(np.float32)
         if "sn_chan_id" in t:
             snc = t["sn_chan_id"]
             axo_base_np[np.isin(snc, [2, 3])] = 2.40
-            axo_base_np[np.isin(snc, [0, 1])] = 0.05
+            axo_base_np[np.isin(snc, [0, 1])] = 1.80
         self.axo_shunt_vec = torch.from_numpy(axo_base_np).to(device=dev, dtype=torch.float32).unsqueeze(1)
 
         self.is_spiking_bool = torch.from_numpy(t["is_spiking"] > 0.5).to(device=dev).unsqueeze(1)
@@ -1036,6 +1062,58 @@ class MaleCNSEngine:
         self.grade_gain = _col("grade_gain")
         self.grade_r_rest = _col("grade_r_rest")
         self.g_tonic = _col("g_tonic")
+        # nAChR-gated tonic premotor cholinergic drive onto slow Ti_flex / Ti_ext MNs (defaults 0.0 for v1.5 .npz)
+        self.g_tonic_ach = _col("g_tonic_ach", 0.0)
+
+        # Trunk-mode NMDA CSR matching MultiBranchDendriticTree (excitatory Glu Block 0 ONLY, charge-conserved!)
+        tau_nmda_ms = float(self.params.get("tau_nmda_ms", 35.0))
+        tau_ach_ms = max(1e-6, float(self.params.get("tau_ach_ms", 2.5)))
+        self.nmda_mg_coeff = float(self.params.get("nmda_mg_coeff", 1.12))
+        self.nmda_mg_zdelta = float(self.params.get("nmda_mg_zdelta", 1.58))
+        self.nmda_ca_frac = float(self.params.get("nmda_ca_frac", 0.11))
+        self._g_nmda_cap = float(self.params.get("nmda_cap_rel", 2.2)) * (self.g_ld + self.g_c)
+        f_eglu_np = t.get("f_eglu", np.zeros(n, dtype=np.float32)).astype(np.float32)
+        alpha_nmda_np = t.get("alpha_nmda", np.zeros(n, dtype=np.float32)).astype(np.float32)
+        is_glu_pre_np = t.get("is_glu_pre", (t["nt_code"] == 3).astype(np.uint8)).astype(bool)
+        indptr_b0 = t["w_tri_indptr"][: n + 1]
+        nnz_b0 = int(indptr_b0[-1])
+        if nnz_b0 > 0:
+            b0_rows = np.repeat(np.arange(n, dtype=np.int32), np.diff(indptr_b0))
+            b0_cols = t["w_tri_indices"][:nnz_b0].astype(np.int32)
+            b0_vals = t["w_tri_data"][:nnz_b0].astype(np.float32)
+            b0_pre = b0_cols % n
+            m_nmda_b0 = is_glu_pre_np[b0_pre] & (f_eglu_np[b0_rows] > 1e-3) & (alpha_nmda_np[b0_rows] > 1e-4)
+        else:
+            b0_rows = np.zeros(0, dtype=np.int32)
+            b0_cols = np.zeros(0, dtype=np.int32)
+            b0_vals = np.zeros(0, dtype=np.float32)
+            m_nmda_b0 = np.zeros(0, dtype=bool)
+        if np.any(m_nmda_b0):
+            from scipy import sparse as _sp
+            nr = b0_rows[m_nmda_b0]
+            nc_col = b0_cols[m_nmda_b0]
+            fe_p = np.maximum(f_eglu_np[nr], 0.20)
+            nv = (b0_vals[m_nmda_b0] * alpha_nmda_np[nr] / (fe_p * (tau_nmda_ms / tau_ach_ms))).astype(np.float32)
+            w_nmda_csr = _sp.csr_matrix((nv, (nr, nc_col)), shape=(n, d_bins * n), dtype=np.float32)
+            w_nmda_csr.sort_indices()
+            w_nmda_csr.sum_duplicates()
+            self.w_nmda_gpu = torch.sparse_csr_tensor(
+                torch.from_numpy(w_nmda_csr.indptr.astype(np.int32)).to(device=dev, dtype=torch.int32),
+                torch.from_numpy(w_nmda_csr.indices.astype(np.int32)).to(device=dev, dtype=torch.int32),
+                torch.from_numpy(w_nmda_csr.data.astype(np.float32)).to(device=dev, dtype=torch.float32),
+                size=(n, d_bins * n),
+                device=dev,
+            )
+            self._has_nmda_csr = True
+        else:
+            self.w_nmda_gpu = torch.sparse_csr_tensor(
+                torch.zeros(n + 1, dtype=torch.int32, device=dev),
+                torch.zeros(0, dtype=torch.int32, device=dev),
+                torch.zeros(0, dtype=torch.float32, device=dev),
+                size=(n, d_bins * n),
+                device=dev,
+            )
+            self._has_nmda_csr = False
 
         self.g_ld_el = self.g_ld * self.e_l
         self.g_ld_el_trunk = self.g_ld_trunk * self.e_l
@@ -1076,6 +1154,8 @@ class MaleCNSEngine:
         self.cal_cdi_k = float(self.params.get("cal_cdi_k_uM", 1.8))
         self.ca_i_rest = float(self.params["ca_i_rest_uM"])
         self.ih_v_half = float(self.params["ih_v_half_mv"])
+        self.ih_camp_shift_mv = float(self.params.get("ih_camp_shift_mv", 11.0))
+        self.ih_v_half_vec = torch.full((n, 1), self.ih_v_half, dtype=torch.float32, device=dev)
         self.ih_inv_k = 1.0 / float(self.params["ih_k_mv"])
         self.shk_v_half_m = float(self.params.get("shaker_v_half_m_mv", -26.0))
         self.shk_inv_k_m = 1.0 / float(self.params.get("shaker_k_m_mv", 6.5))
@@ -1094,10 +1174,12 @@ class MaleCNSEngine:
         na_r3 = self.na_i_rest ** 3
         self.na_phi_rest = na_r3 / (na_r3 + self.na_k3)
         self.na_spike_load = float(self.params["na_spike_load_mM"])
-        self.cl_i_rest = 5.54  # Exact -74.0 mV GluCla & -70.0 mV Rdl at 23 C
+        self.cl_i_rest = float(self.params["cl_i_rest_mM"])
+        self.cl_ext_mM = float(self.params["cl_ext_mM"])
         self.axo_shunt_gamma = float(self.params["axo_shunt_gamma"])
         self.axo_gabab_beta = float(self.params["axo_gabab_beta"])
         self.graded_rrp_beta = float(self.params["graded_rrp_beta"])
+        self.stp_x_floor = float(self.params.get("stp_x_floor", 0.22))
 
         self.rect_v_half = float(self.params["rect_v_half_mv"])
         self.rect_inv_k = 1.0 / float(self.params["rect_k_mv"])
@@ -1322,6 +1404,7 @@ class MaleCNSEngine:
         self.q_ort = math.exp(-dt_eff / float(p.get("tau_ort_ms", 1.6)))
         self.ort_charge_ratio = (1.0 - self.q_ort) / max(1e-9, 1.0 - self.q_gaba)
         self.q_glucl = math.exp(-dt_eff / float(p["tau_glucl_ms"]))
+        self.q_nmda = math.exp(-dt_eff / float(p.get("tau_nmda_ms", 35.0)))
 
         self.q_ma = math.exp(-dt_eff / float(p["tau_ma_ms"]))
         self.q_ha = math.exp(-dt_eff / float(p["tau_ha_ms"]))
@@ -1449,6 +1532,8 @@ class MaleCNSEngine:
         self.g_gaba = torch.zeros((n, 1), dtype=torch.float32, device=dev)
         self.g_glucl = torch.zeros((n, 1), dtype=torch.float32, device=dev)
         self.g_ort = torch.zeros((n, 1), dtype=torch.float32, device=dev)
+        self.g_nmda = torch.zeros((n, 1), dtype=torch.float32, device=dev)
+        self.nmda_unblock = torch.zeros((n, 1), dtype=torch.float32, device=dev)
         # Trunk-only external conductance traces used when MultiBranchDendriticTree handles branch synapses
         self.g_ach_ext = torch.zeros((n, 1), dtype=torch.float32, device=dev)
         self.g_gaba_ext = torch.zeros((n, 1), dtype=torch.float32, device=dev)
@@ -1879,6 +1964,7 @@ class MaleCNSEngine:
         self.m_cal.copy_(torch.sigmoid((self.e_l - self.cal_v_half) * self.cal_inv_k))
         self.h_cal.fill_(self.cal_cdi_k / (self.cal_cdi_k + self.ca_i_rest))
         self.r_ih.copy_(torch.sigmoid(-(self.e_l - self.ih_v_half) * self.ih_inv_k))
+        self.ih_v_half_vec.fill_(self.ih_v_half)
         self.m_shk.copy_(torch.sigmoid((self.e_l - self.shk_v_half_m) * self.shk_inv_k_m))
         self.h_shk.copy_(
             self.shk_h_floor + (1.0 - self.shk_h_floor) * torch.sigmoid(-(self.e_l - self.shk_v_half_h) * self.shk_inv_k_h)
@@ -1902,6 +1988,8 @@ class MaleCNSEngine:
         self.g_gaba.zero_()
         self.g_glucl.zero_()
         self.g_ort.zero_()
+        self.g_nmda.zero_()
+        self.nmda_unblock.zero_()
         self.g_ach_ext.zero_()
         self.g_gaba_ext.zero_()
         self.g_glucl_ext.zero_()
@@ -2020,7 +2108,8 @@ class MaleCNSEngine:
         self.r_machra.mul_(self.q_machra).add_(tri_ach * norm_g, alpha=0.05)
 
         rgb2 = self.r_gabab * self.r_gabab
-        hill_gabab = rgb2 / (0.12 + rgb2)
+        gb_kh = float(self.params["gabab_k_half"])
+        hill_gabab = rgb2 / (gb_kh * gb_kh + rgb2)
         hill_mglura = self.r_mglura / (0.35 + self.r_mglura)
         hill_machra = self.r_machra / (0.40 + self.r_machra)
 
@@ -2073,50 +2162,20 @@ class MaleCNSEngine:
             # Tyramine (TyrR / Oct-TyrR / TyrCl) inhibitory hyperpolarization (Roeder 2005)
             if self.tyr_tgt.numel() > 0:
                 self._gk_extra.index_add_(0, self.tyr_tgt, (0.035 * m_tyr * self.tyr_w).unsqueeze(1))
+            # cAMP/Gs neuromodulation rightward shift (+10..12 mV) of native DmIh (V_1/2 = -85 mV -> -74 mV)
+            gs_shift = self.ih_camp_shift_mv * torch.clamp(0.60 * m_oa_v + 0.40 * m_oa_o + 0.40 * m_5ht_cx + 0.40 * m_da_fb, 0.0, 1.0)
+            self.ih_v_half_vec.copy_(self.ih_v_half + gs_shift.expand_as(self.ih_v_half_vec))
+        else:
+            self.ih_v_half_vec.fill_(self.ih_v_half)
 
         # 3. Whole-MB KC <-> KC mAChR-B slow GIRK K+ + axonal presynaptic release gating (Manoim et al. 2022)
         if self.enable_machrb and self.n_kc > 0:
             self._gk_dend_mod.index_add_(0, self.kc_i, 0.55 * self.gk_machrb)
             self._gk_extra.index_add_(0, self.kc_i, 0.45 * self.gk_machrb)
 
-        # 3b. Brain-compartment DN-DN lateral shunting (Foxglove/Bluebell/DNge046/DNg108/GNG013 -> competing DNs)
-        #     Reflects proximal-axon / SIZ GABA_B GIRK + 1.65x Rdl/GluCla shunting on authentic EM edges (Sapkal 2024; Braun 2024)
-        if self._dn_lat_tgt_global.numel() > 0:
-            lat_drive = self._dn_lat_girk
-            lat_hill = lat_drive / (lat_drive + 0.55)
-            lat_g_tot = (self.dn_lat_inh_gain * 1.95) * self._dn_lat_gld_tgt * lat_hill
-            if self.pharm_rdl_avail < 1.0:
-                lat_g_tot = lat_g_tot * self.pharm_rdl_avail
-            self._gk_dend_mod.index_add_(0, self._dn_lat_tgt_global, (0.35 * lat_g_tot).unsqueeze(1))
-            self._gk_extra.index_add_(0, self._dn_lat_tgt_global, (0.65 * lat_g_tot).unsqueeze(1))
-
-        # 3c. Locomotor AN -> LAL/CX sub-threshold behavioral-state modulation (Chen et al. 2023; strictly 0.0 at rest)
-        if self._an_lal_cx_tgt.numel() > 0:
-            cx_b_g = 0.15 * self.an_broadcast_gains[1]
-            self._ge_mod.index_add_(
-                0,
-                self._an_lal_cx_tgt,
-                cx_b_g.expand(self._an_lal_cx_tgt.numel()).unsqueeze(1),
-            )
-
-        # 3d. Zacarias et al. (Nat. Commun. 2018) walking-speed GABAergic shunting on DNp09 freezing command
-        if self._locomotor_speed_mm_s >= 0.5 and self._dnp09_idx_t.numel() > 0:
-            v_spd = self._locomotor_speed_mm_s
-            g_shunt_dnp09 = 6.5 * (v_spd * v_spd) / (v_spd * v_spd + 16.0)
-            if self.pharm_rdl_avail < 1.0:
-                g_shunt_dnp09 *= self.pharm_rdl_avail
-            k_dnp09 = int(self._dnp09_idx_t.numel())
-            g_s_t = torch.full((k_dnp09, 1), float(g_shunt_dnp09), dtype=torch.float32, device=self.device)
-            self._gk_dend_mod.index_add_(0, self._dnp09_idx_t, 0.50 * g_s_t)
-            self._gk_extra.index_add_(0, self._dnp09_idx_t, 0.50 * g_s_t)
-
         # 4. Presynaptic axo-axonic bouton shunting & GABA_B Cav2 release gating (Dallmann et al. Nature 2025; Olsen & Wilson 2008)
-        feco_shunt = (
-            self._feco_hook_efference_shunt * self.pharm_rdl_avail
-            if self.pharm_rdl_avail < 1.0
-            else self._feco_hook_efference_shunt
-        )
-        axo_ion_shunt = self.axo_shunt_vec * ((self.g_gaba + self.g_glucl) * norm_g) + feco_shunt
+        #    Uses EM-connected GABA/GluCla synapses natively (no CPU _feco_hook_efference_shunt override).
+        axo_ion_shunt = self.axo_shunt_vec * ((self.g_gaba + self.g_glucl) * norm_g)
         axo_gb_shunt = self.axo_gabab_beta * self.alpha_gabab * hill_gabab
         denom_axo = 1.0 + axo_ion_shunt + axo_gb_shunt
         if self.enable_machrb and self.n_kc > 0:
@@ -2379,7 +2438,6 @@ class MaleCNSEngine:
             tri_ach_raw = tri[:n]
             tri_gaba_raw = tri[n : 2 * n]
             tri_glucl_raw = tri[2 * n :]
-            tri_ach_meta, tri_gaba_meta, tri_glucl_meta = tri_ach_raw, tri_gaba_raw, tri_glucl_raw
 
             if self._has_ort_csr:
                 tri_ort_raw = torch.sparse.mm(self.w_ort_gpu, self.sp_stack)
@@ -2387,6 +2445,15 @@ class MaleCNSEngine:
             else:
                 tri_ort_raw = self._zero_col
                 tri_gaba_pure = tri_gaba_raw
+
+            # Pass pure GABA (post-Ort subtraction) to metabotropic GABA_B so Ort never cross-activates GABA_B!
+            tri_ach_meta, tri_gaba_meta, tri_glucl_meta = tri_ach_raw, tri_gaba_pure, tri_glucl_raw
+
+            if self.enable_nmda and self._has_nmda_csr:
+                tri_nmda_raw = torch.sparse.mm(self.w_nmda_gpu, self.sp_stack)
+                torch.minimum(self.g_nmda * self.q_nmda + tri_nmda_raw, self._g_nmda_cap, out=self.g_nmda)
+            elif not self.enable_nmda:
+                self.g_nmda.zero_()
 
             # Apply ionotropic pharmacology scaling cleanly (sparing Ort, GABA_B, mAChR-A, sensory _ext_ge & opsins!)
             if pharm_on:
@@ -2495,6 +2562,13 @@ class MaleCNSEngine:
             eff_para_avail = self.pharm_para_avail
             eff_ca_rel_avail = self.pharm_ca_rel_avail
 
+        g_tonic_eff = (
+            self.g_tonic + self.g_tonic_ach * self.pharm_nachr_avail
+            if (pharm_on and self.pharm_nachr_avail < 1.0)
+            else self.g_tonic + self.g_tonic_ach
+        )
+        nmda_mg_slope = self.nmda_mg_zdelta / max(15.0, float(self.nernst_rtf))
+
         sp, sp_f, a_eff, v_d_n, p_rel_pre, r_grade_det, r_cat_burst = _fused_unipolar_3comp_step(
             self._v_d,
             self._v_s,
@@ -2528,12 +2602,14 @@ class MaleCNSEngine:
             g_ach_fast_d,
             g_ach_slow_d,
             ge_bg_eff,
-            self.g_tonic,
+            g_tonic_eff,
             self._ge_mod,
             g_gaba_d,
             gi_bg_eff,
             g_glucl_d,
             g_ort_d,
+            self.g_nmda,
+            self.nmda_unblock,
             self.g_ach,
             self.g_gaba,
             self.g_glucl,
@@ -2630,7 +2706,7 @@ class MaleCNSEngine:
             self.q_ca_i,
             self.ca_i_rest,
             self.f_ca_ach_fast,
-            self.ih_v_half,
+            self.ih_v_half_vec,
             self.ih_inv_k,
             self.q_ih,
             self.shk_v_half_m,
@@ -2651,13 +2727,18 @@ class MaleCNSEngine:
             self.na_spike_load,
             self.q_na_pump,
             self.cl_i_rest,
+            self.cl_ext_mM,
             self.q_kcc,
+            self.nmda_mg_coeff,
+            nmda_mg_slope,
+            self.enable_nmda,
             self.nernst_rtf,
             self.e_na,
             self.e_ca,
             self.e_h,
             self.e_k,
             self.graded_rrp_beta,
+            self.stp_x_floor,
             eff_para_avail,
             self.pharm_cav12_avail,
             self.pharm_cav3_avail,
@@ -2760,7 +2841,7 @@ class MaleCNSEngine:
             "m_a", "h_a", "m_shab", "m_nap", "m_cat", "h_cat", "m_cal", "h_cal", "r_ih", "m_shk", "h_shk", "g_nar",
             "ca_i", "na_i", "cl_i", "k_ext_neuron_mM", "e_gaba_vec", "e_glucl_vec",
             "g_bk", "g_dsk", "g_kcnq", "ref",
-            "g_ach", "g_ach_fast", "g_ach_slow", "g_gaba", "g_glucl", "g_ort",
+            "g_ach", "g_ach_fast", "g_ach_slow", "g_gaba", "g_glucl", "g_ort", "g_nmda",
             "g_ach_ext", "g_gaba_ext", "g_glucl_ext",
             "r_gabab_on", "r_gabab", "r_mglura", "r_machra",
             "ge_bg", "gi_bg",
@@ -2837,6 +2918,8 @@ class MaleCNSEngine:
             self.g_ach_slow.copy_(self.g_ach * self.f_ach_slow)
         if "g_ort" not in tensors:
             self.g_ort.zero_()
+        if "g_nmda" not in tensors:
+            self.g_nmda.zero_()
         if "g_glucl_ext" not in tensors:
             self.g_glucl_ext.zero_()
         if "h_cal" not in tensors:

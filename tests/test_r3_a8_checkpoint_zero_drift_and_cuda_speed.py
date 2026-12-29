@@ -504,7 +504,7 @@ def test_r3_a8_win32_cuda_zero_hang_and_kernel_parity(tmp_path: Path) -> None:
     # 4. 50 Consecutive 1 ms CUDA Steps on `fast_75k` (Zero Hangs, Zero NaNs/Infs)
     # -----------------------------------------------------------------------
     fly_75k = FlyNet(preset="fast_75k", body="dn_direct", device="cuda", seed=42, step_ms=1)
-    assert fly_75k.num_neurons == 71_094
+    assert fly_75k.num_neurons == 71_111
     assert fly_75k.dendrites is not None and fly_75k.dendrites.n_branches == 8
     for k in range(50):
         fly_75k.step(

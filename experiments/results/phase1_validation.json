@@ -1,0 +1,137 @@
+{
+  "version": "1.5.1",
+  "phase": "phase1_targeted_biological_audit",
+  "all_passed": true,
+  "checks": [
+    {
+      "name": "P1.1_slow_mn_spontaneous_and_mla_blockade",
+      "category": "calibrated_plus_independent_pharmacology_test",
+      "preset": "lite_6k",
+      "baseline": {
+        "ti_flex_slow_hz": 23.05555534362793,
+        "ti_flex_acc_hz": 0.0,
+        "ti_ext_slow_hz": 8.75,
+        "inter_hz": 0.0,
+        "fast_hz": 0.0
+      },
+      "nachr_blocked": {
+        "ti_flex_slow_hz": 0.0,
+        "ti_flex_acc_hz": 0.0,
+        "ti_ext_slow_hz": 0.0,
+        "inter_hz": 0.0,
+        "fast_hz": 0.0
+      },
+      "flex_suppression_frac": 1.0,
+      "n_ti_flex_slow": 18,
+      "n_ti_ext_slow": 6,
+      "passed": true
+    },
+    {
+      "name": "P1.2_central_vnc_glutamate_inhibitory_sign",
+      "category": "structural_biological_correction",
+      "preset": "fast_75k",
+      "edges": {
+        "IN08A_to_leg_mn": {
+          "blk0_exc": 0.0,
+          "blk1_gaba": 0.0,
+          "blk2_glucl": 775.1406
+        },
+        "IN14A_to_leg_mn": {
+          "blk0_exc": 0.0,
+          "blk1_gaba": 0.0,
+          "blk2_glucl": 154.1423
+        },
+        "IN16B_to_leg_mn": {
+          "blk0_exc": 0.0,
+          "blk1_gaba": 0.0,
+          "blk2_glucl": 570.8464
+        },
+        "IN21A_to_leg_mn": {
+          "blk0_exc": 0.0,
+          "blk1_gaba": 0.0,
+          "blk2_glucl": 822.1994
+        },
+        "LAL126_to_DNa02": {
+          "blk0_exc": 0.0,
+          "blk1_gaba": 0.0,
+          "blk2_glucl": 6.1455
+        },
+        "LAL121_to_DNa03": {
+          "blk0_exc": 0.0,
+          "blk1_gaba": 0.0,
+          "blk2_glucl": 6.0378
+        }
+      },
+      "passed": true
+    },
+    {
+      "name": "P1.3_gap_junction_anatomy_and_order_invariance",
+      "category": "structural_biological_correction",
+      "preset": "fast_75k",
+      "self_loops": 0,
+      "dn_same_type_same_side": 0,
+      "dn_same_type_contra": 760,
+      "dlmn_dend_nnz": 0,
+      "dlmn_siz_nnz": 40,
+      "leg_mn_gap_nnz": 0,
+      "ocg_dnp28_nnz": 0,
+      "ocg_dnp20_22_contra_nnz": 16,
+      "cx_ring_pairs": 0,
+      "passed": true
+    },
+    {
+      "name": "P1.4_mb_15comp_valence_and_no_rpe_bypass",
+      "category": "structural_biological_correction",
+      "preset": "lite_6k",
+      "n_compartments": 15,
+      "mbon06_avoid": 2,
+      "mbon06_app": 0,
+      "mbon09_app": 4,
+      "pam12_in_pam_mask": 0.0,
+      "ppl101_alpha1_bleed": 0.0,
+      "pam11_gamma1_bleed": 0.0,
+      "dan_rpe_brake_min": 1.0,
+      "mvp2_shunt_max": 0.0,
+      "nuclear_da_csw_leak": 0.0,
+      "passed": true
+    },
+    {
+      "name": "P1.5_vision_species_purity_defaults",
+      "category": "calibrated_parameter_check",
+      "enable_male_love_spot": false,
+      "enable_diagnostic_saccade_ec": false,
+      "dra_cols_per_eye": 38,
+      "cm_photo_pf": 53.5,
+      "passed": true
+    },
+    {
+      "name": "P1.6_biomechanics_no_scripted_torques",
+      "category": "independent_physics_and_bypass_removal",
+      "max_non_haltere_ctrl_under_dust_and_bristle_no_spikes": 1.3933511251286662e-15,
+      "max_haltere_rest_spring_ctrl": 5.841000560362074,
+      "tr_dep_gt_tr_lev": true,
+      "t1_ft_stiffness_uNmm_rad": 3.96,
+      "t1_ft_armature_g_mm2": 3e-05,
+      "n_premotor_hemilineages": 15,
+      "nan_found": false,
+      "passed": true
+    },
+    {
+      "name": "P1.7_checkpoint_zero_drift",
+      "category": "software_regression",
+      "meta_flynet_version": "1.5.1",
+      "max_v_dend_drift_mV": 0.0,
+      "spike_diff": 0,
+      "passed": true
+    },
+    {
+      "name": "P1.8_organic_acv_sugar_kc_mbon_plasticity",
+      "category": "independent_prediction_no_bypass",
+      "preset": "lite_6k",
+      "max_abs_dw": 0.0002130270004272461,
+      "n_edges_changed": 258,
+      "max_da_uM": 0.15130706131458282,
+      "passed": true
+    }
+  ]
+}

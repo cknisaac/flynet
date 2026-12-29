@@ -52,6 +52,20 @@ from typing import Any, Literal, Mapping, Sequence
 import mujoco
 import numpy as np
 
+from flynet.outputs.vnc_motor import (
+    LEG_MUSCLE_PARAMS,
+    LEG_STIFFNESS_SCALE as _LEG_STIFFNESS_SCALE,
+    MUSCLE_NAMES,
+    NMJ_PARAMS as _NMJ_PARAMS,
+    PASSIVE_CUTICLE as _PASSIVE_CUTICLE,
+    PREMOTOR_IN_NAMES,
+    PREMOTOR_IN_NAMES_7,
+    _filter_pure_leg_cs_indices,
+    _partition_vnc_indices_per_leg,
+    hill_force_length,
+    hill_force_velocity,
+    hill_passive_pe,
+)
 from flynet.types import MotorOutput
 
 # ---------------------------------------------------------------------------
@@ -74,20 +88,6 @@ MN_POOL_NAMES: tuple[str, ...] = (
     "ThC_rot_post",
     "Fe_red",
     "TTM_jump",
-)
-MUSCLE_NAMES: tuple[str, ...] = (
-    "Tr_dep",
-    "Tr_lev",
-    "Ti_flex",
-    "Ti_ext",
-    "Ta_dep_LTM",
-    "Ta_lev",
-    "ThC_prom",
-    "ThC_rem",
-    "ThC_add",
-    "ThC_rot_ant",
-    "ThC_rot_post",
-    "Fe_red",
 )
 TIER_NAMES: tuple[str, ...] = ("slow", "intermediate", "fast")
 JOINT_PREFIXES_7: tuple[str, ...] = (
@@ -148,7 +148,6 @@ _ORGAN_BODY_NAMES: tuple[str, ...] = (
     "proboscis_rostrum",
     "proboscis_haustellum",
 )
-PREMOTOR_IN_NAMES_7: tuple[str, ...] = ("IN06B", "IN07B", "IN08A", "IN09A", "IN19A", "IN19B", "IN21A")
 
 NMJ_DELAY_MS = 5
 ASCENDING_SN_DELAY_MS = 5
@@ -262,90 +261,41 @@ DEFAULT_MUJOCO_CFG: dict[str, float] = {
     "ball_damping_uNmms_rad": 12.0,  # Air-cushion bearing drag -> realistic 15-40 mm/s walking
     "thorax_z_terrain_mm": 0.996,  # All 6 tarsus tips touch z=0 cleanly at t=0
     "thorax_z_treadmill_mm": 0.870,  # Tethered height above ball apex z=0
-    # Passive socket & roll stabilization (tonic coxal/trochanteral musculature)
-    "thc_yaw_k": 30.0,
-    "thc_yaw_b": 1.80,
-    "thc_pitch_k": 140.0,
-    "thc_pitch_b": 1.80,
-    "thc_roll_k": 140.0,
-    "thc_roll_b": 1.80,
-    "cxtr_roll_k": 130.0,
-    "cxtr_roll_b": 1.70,
-    "neural_vestibular_only": 1.0,  # Route haltere hCS gaze strictly through MaleCNS SNha->neck MN when engine is bound
+    # Passive socket & roll stabilization calibrated to physiological D. melanogaster ranges
+    # (Ache & Matheson 2013; Azevedo 2020), scaled per leg by LEG_STIFFNESS_SCALE (0.88 T1, 1.00 T2, 1.16 T3)
+    "thc_yaw_k": float(_PASSIVE_CUTICLE["thc_yaw_k"]),
+    "thc_yaw_b": float(_PASSIVE_CUTICLE["thc_yaw_b"]),
+    "thc_pitch_k": float(_PASSIVE_CUTICLE["thc_pitch_k"]),
+    "thc_pitch_b": float(_PASSIVE_CUTICLE["thc_pitch_b"]),
+    "thc_roll_k": float(_PASSIVE_CUTICLE["thc_roll_k"]),
+    "thc_roll_b": float(_PASSIVE_CUTICLE["thc_roll_b"]),
+    "cxtr_roll_k": float(_PASSIVE_CUTICLE["cxtr_roll_k"]),
+    "cxtr_roll_b": float(_PASSIVE_CUTICLE["cxtr_roll_b"]),
+    "neural_vestibular_only": 1.0,  # When engine bound, neck torques come strictly from live 44 Neck_MN spikes
     "enable_clap_and_fling": 1.0,  # Weis-Fogh dorsal clap-and-fling wing interaction (inactive at <=155 deg hover)
-    "enable_gaze_haltere": 1.0,    # 5 ms haltere Coriolis inverse-dynamics feedforward neck reflex
-    "enable_gaze_ocelli": 1.0,     # 5 ms world-frame ocellar horizon roll/pitch neck reflex
-    "enable_gaze_optomotor": 1.0,  # 15 ms visual optomotor leaky gaze-hold neck feedback
-    "ttm_jump_peak_uN_per_t2": 340.0,  # Calibrated so a single 1 ms TTMn spike crests at ~485 µN bilateral takeoff force!
+    "enable_gaze_haltere": 1.0,    # 5 ms haltere Coriolis inverse-dynamics feedforward neck reflex (unbound / disabled-only)
+    "enable_gaze_ocelli": 1.0,     # 5 ms world-frame ocellar horizon roll/pitch neck reflex (unbound / disabled-only)
+    "enable_gaze_optomotor": 1.0,  # 15 ms visual optomotor leaky gaze-hold neck feedback (unbound / disabled-only)
+    "ttm_jump_peak_uN_per_t2": 340.0,  # T2 leg extensor/depressor takeoff torque amplitude (no thorax xfrc cheat)
 }
 
 # ---------------------------------------------------------------------------
-# 3-Tier Glutamatergic NMJ Parameters (Calibrated to 57.9x Fast:Slow Ratio)
+# Canonical 3-Tier Muscle Parameters (Imported from vnc_motor.LEG_MUSCLE_PARAMS)
 # ---------------------------------------------------------------------------
-
-_NMJ_PARAMS: dict[str, Any] = {
-    # Relative tetanic force capacity per tier (sums to 1.0 across full muscle pool)
-    "tier_weights": np.array([0.055, 0.235, 0.710], dtype=np.float64),
-    # Tsodyks-Markram presynaptic STP: slow facilitates, fast depresses mildly
-    "u0": np.array([0.16, 0.30, 0.50], dtype=np.float64),
-    "tau_fac_ms": np.array([90.0, 50.0, 18.0], dtype=np.float64),
-    "tau_rec_ms": np.array([75.0, 75.0, 35.0], dtype=np.float64),
-    # Dual GluRIIA (slow, high-charge) vs GluRIIB (fast, desensitizing) receptor mix
-    "frac_iia": np.array([0.85, 0.50, 0.15], dtype=np.float64),
-    "frac_iib": np.array([0.15, 0.50, 0.85], dtype=np.float64),
-    "tau_iia_ms": 7.0,
-    "tau_iib_ms": 2.8,
-    "desens_iia": 0.015,
-    "desens_iib": 0.07,
-    "tau_des_ms": 24.0,
-    # Calibrated so single-spike fast:slow Ti_flex isometric peak ratio == 57.9x
-    "ca_gain": np.array([0.3138, 0.280, 0.305], dtype=np.float64),
-    "tau_ca_ms": np.array([18.0, 7.5, 5.5], dtype=np.float64),
-    # Cooperative troponin-C Hill (nH = 3) activation kinetics
-    "k50": np.array([0.44, 0.44, 0.41], dtype=np.float64),
-    "tau_rise_ms": np.array([24.0, 9.0, 4.2], dtype=np.float64),
-    "tau_fall_ms": np.array([32.0, 9.0, 5.5], dtype=np.float64),
-    # C1-smooth Zajac/Full-Ahn Hill force-length and force-velocity parameters
-    "vmax_l0_s": np.array([5.5, 11.0, 21.0], dtype=np.float64),
-    "vmax_rad_s": np.array([18.1, 36.3, 69.2], dtype=np.float64),
-    "hill_a_f0": 0.25,
-    "hill_f_ecc": 1.40,
-    "hill_v_ecc50": 0.080,
-    "hill_wl": 0.45,
-    "hill_curvature": 4.0,
-    "tau_se_vel_ms": 2.0,
-    # Octopamine (OA in [0, 1]) modulation
-    "oa_release_gain": 0.28,
-    "oa_relax_accel": 0.60,
-}
-
-# Peak tetanic isometric torque per muscle (µN*mm) scaled for 0.820 mg adult male
-# Order: (Tr_dep, Tr_lev, Ti_flex, Ti_ext, Ta_dep_LTM, Ta_lev, ThC_prom, ThC_rem, ThC_add, ThC_rot_ant, ThC_rot_post, Fe_red)
-_MUSCLE_MAX_TORQUE_UNMM = np.array(
-    [360.0, 390.0, 145.0, 130.0, 75.0, 65.0, 165.0, 185.0, 130.0, 95.0, 95.0, 90.0],
-    dtype=np.float64,
-)
-# Effective tip force lever arm (mm), anatomical internal apodeme moment arm r_apo (mm), & optimal fiber length l0 (mm)
-_MUSCLE_LEVER_MM = np.array(
-    [1.15, 1.15, 0.94, 0.94, 0.45, 0.45, 1.15, 1.15, 1.10, 0.85, 0.85, 0.85],
-    dtype=np.float64,
-)
-_APODEME_LEVER_MM = np.array(
-    [0.048, 0.044, 0.044, 0.040, 0.032, 0.026, 0.045, 0.045, 0.040, 0.030, 0.030, 0.028],
-    dtype=np.float64,
-)
-_MUSCLE_L0_MM = np.array(
-    [0.195, 0.175, 0.145, 0.160, 0.115, 0.095, 0.185, 0.185, 0.160, 0.125, 0.125, 0.120],
-    dtype=np.float64,
-)
-# Bi-articular secondary joint moment arms (mm): proximal Ti_flex -> CxTr & femoral LTM -> FTi
-_BIART_TI_FLEX_CXTR_MM = 0.010
-_BIART_LTM_FTI_MM = 0.018
-_HILL_VMAX_L0_S = np.array([5.5, 11.0, 21.0], dtype=np.float64)
-_HILL_K_AF0 = 0.25
-_HILL_F_ECC = 1.40
-_HILL_V_ECC50 = (_HILL_F_ECC - 1.0) / (1.0 + 1.0 / _HILL_K_AF0)  # Exact C1 match at v=0 (0.080)
-_HILL_WL = 0.45
+# Peak tetanic isometric torques (uN*mm) calibrated to Azevedo et al. (2020 eLife):
+#   - Ti_flex: 29.0 uN*mm / 0.94 mm = 30.85 uN (~25-35 uN physiological range)
+#   - Tr_dep (72.0 uN*mm) > Tr_lev (56.0 uN*mm) by +28.6%
+_MUSCLE_MAX_TORQUE_UNMM = LEG_MUSCLE_PARAMS["max_torque_uNmm"]
+_MUSCLE_LEVER_MM = LEG_MUSCLE_PARAMS["lever_mm"]
+_APODEME_LEVER_MM = LEG_MUSCLE_PARAMS["apodeme_lever_mm"]
+_MUSCLE_L0_MM = LEG_MUSCLE_PARAMS["l0_mm"]
+_BIART_TI_FLEX_CXTR_MM = float(LEG_MUSCLE_PARAMS["biart_ti_flex_cxtr_mm"])
+_BIART_LTM_FTI_MM = float(LEG_MUSCLE_PARAMS["biart_ltm_fti_mm"])
+_HILL_VMAX_L0_S = LEG_MUSCLE_PARAMS["hill_vmax_l0_s"]
+_HILL_K_AF0 = float(LEG_MUSCLE_PARAMS["hill_k_af0"])
+_HILL_F_ECC = float(LEG_MUSCLE_PARAMS["hill_f_ecc"])
+_HILL_V_ECC50 = float(LEG_MUSCLE_PARAMS["hill_v_ecc50"])
+_HILL_WL = float(LEG_MUSCLE_PARAMS["hill_wl"])
 _CAPSULE_MARGIN_RAD = math.radians(12.0)
 
 # Expanded non-leg organ pool count: 26 legacy + 10 gaze/neck 3-axis + 4 aMN + 2 cibarial (MN11/MN12)
@@ -361,36 +311,7 @@ _ANT_SLOW_MAX_RAD = math.radians(15.0)
 _ANT_FAST_MAX_RAD = math.radians(14.0)
 _ANT_TAU_SLOW_MS = 85.0
 _ANT_TAU_FAST_MS = 12.0
-_LEG_STIFFNESS_SCALE = np.array([0.88, 1.00, 0.88, 1.00, 1.16, 1.16], dtype=np.float64)  # T1 < T2 < T3
-_POOL_NEFF = np.array([
-    [3.0, 2.0, 1.5],  # 0: Tr_dep
-    [4.0, 2.5, 1.5],  # 1: Tr_lev
-    [5.0, 3.0, 2.0],  # 2: Ti_flex
-    [1.0, 1.0, 1.0],  # 3: Ti_ext (SETi / FETi)
-    [4.0, 2.5, 1.5],  # 4: Ta_dep_LTM
-    [2.0, 1.5, 1.0],  # 5: Ta_lev
-    [3.0, 2.0, 1.5],  # 6: ThC_prom
-    [3.0, 2.0, 1.5],  # 7: ThC_rem
-    [2.5, 1.5, 1.0],  # 8: ThC_add
-    [2.0, 1.5, 1.0],  # 9: ThC_rot_ant
-    [2.0, 1.5, 1.0],  # 10: ThC_rot_post
-    [2.0, 1.5, 1.0],  # 11: Fe_red
-], dtype=np.float64)
-
-# Ache & Matheson (2013 Curr Biol) nonlinear passive cuticular elasticity
-_PASSIVE_CUTICLE: dict[str, float] = {
-    "cxtr_k": 55.0,      # µN*mm/rad (compliant postural support carrying 8.04 µN cleanly)
-    "cxtr_alpha": 4.5,   # rad^-2 cubic stiffening
-    "cxtr_b": 0.65,      # µN*mm*s/rad
-    "ft_k": 42.0,        # µN*mm/rad
-    "ft_alpha": 4.5,
-    "ft_b": 0.48,
-    "ta_k": 24.0,
-    "ta_alpha": 3.5,
-    "ta_b": 0.26,
-    "kappa_hist": 0.08,
-    "tau_hist_ms": 250.0,
-}
+_POOL_NEFF = LEG_MUSCLE_PARAMS["pool_neff"]
 
 # 100-400 Hz substrate/stepping vibration modal oscillators (Club FeCO tonotopy)
 _VIB_MODES_HZ = np.array([140.0, 250.0, 370.0], dtype=np.float64)
@@ -416,57 +337,9 @@ _BRISTLE_SITE_ALIAS: dict[str, int] = {
 }
 
 
-def _filter_pure_leg_cs_indices(engine: Any | None, idx: np.ndarray) -> np.ndarray:
-    """Exclude wing/neck/haltere SApp & non-leg SNpp20/24/34 types from leg cs_load (ch7)."""
-    if engine is None or idx.size == 0:
-        return idx
-    cell_types = getattr(engine, "cell_types", None)
-    if cell_types is None:
-        tables = getattr(engine, "tables_np", None)
-        if isinstance(tables, dict):
-            cell_types = tables.get("cell_types", None)
-    if cell_types is None:
-        return idx
-    n_ct = len(cell_types)
-    keep: list[int] = []
-    for raw_i in idx:
-        ii = int(raw_i)
-        if ii < 0 or ii >= n_ct:
-            continue
-        ct_str = str(cell_types[ii])
-        tokens = [tok.strip() for tok in ct_str.split(",") if tok.strip()]
-        if any(tok.startswith(pref) for tok in tokens for pref in _NON_LEG_CS_PREFIXES):
-            continue
-        keep.append(ii)
-    return np.asarray(keep, dtype=np.int64) if keep else np.empty(0, dtype=np.int64)
-
-
 # ---------------------------------------------------------------------------
-# Geometry, Hill Muscle & Physics Helpers
+# Geometry & Physics Helpers (Hill helpers & CS/neuromere helpers imported from vnc_motor)
 # ---------------------------------------------------------------------------
-
-def hill_force_length(l_norm: np.ndarray | float) -> np.ndarray:
-    """Active insect sarcomere force-length relation f_L(l / l_0) with f_L(1.0) == 1.0."""
-    ln = np.asarray(l_norm, dtype=np.float64)
-    return np.maximum(0.05, np.exp(-(((ln - 1.0) / _HILL_WL) ** 2)))
-
-
-def hill_force_velocity(v_norm: np.ndarray | float) -> np.ndarray:
-    """Exact C1-smooth Hill force-velocity curve f_V(v / v_max) (K_Hill = 0.25, f_ecc = 1.40, v_ecc50 = 0.080)."""
-    vn = np.asarray(v_norm, dtype=np.float64)
-    v_pos = np.maximum(0.0, vn)
-    v_neg = np.maximum(0.0, -vn)
-    f_conc = np.maximum(0.05, (1.0 - v_pos) / (1.0 + v_pos / _HILL_K_AF0))
-    f_ecc = 1.0 + (_HILL_F_ECC - 1.0) * (v_neg / (v_neg + _HILL_V_ECC50))
-    return np.where(vn >= 0.0, f_conc, f_ecc)
-
-
-def hill_passive_pe(l_norm: np.ndarray | float) -> np.ndarray:
-    """Passive parallel-elastic sarcomere force f_PE(l / l_0) (strictly 0.0 for l / l_0 <= 1.08)."""
-    ln = np.asarray(l_norm, dtype=np.float64)
-    stretch = np.maximum(0.0, ln - 1.08)
-    return 0.06 * np.expm1(np.minimum(3.0, 5.5 * stretch))
-
 
 def cuticular_capsule_stop_torque(
     q: np.ndarray,
@@ -478,8 +351,9 @@ def cuticular_capsule_stop_torque(
     """Outer-margin exponential cuticular joint-capsule end-stop torque (exact 0.0 across interior ROM)."""
     e_hi = np.maximum(0.0, q - (q_max - margin_rad))
     e_lo = np.maximum(0.0, (q_min + margin_rad) - q)
-    elastic = -14.0 * (np.expm1(np.minimum(3.5, 11.0 * e_hi)) - np.expm1(np.minimum(3.5, 11.0 * e_lo)))
-    damp = -0.45 * np.minimum(1.0, (e_hi + e_lo) / max(1e-6, margin_rad)) * qdot
+    elastic = -3.0 * (np.expm1(np.minimum(3.5, 11.0 * e_hi)) - np.expm1(np.minimum(3.5, 11.0 * e_lo)))
+    # Mild explicit damping safe for physiological 2e-5..5e-5 g*mm^2 leg armatures at dt=0.5 ms
+    damp = -0.005 * np.minimum(1.0, (e_hi + e_lo) / max(1e-6, margin_rad)) * qdot
     return elastic + damp
 
 
@@ -569,54 +443,6 @@ def _unpack_pcg64(rng: np.random.Generator, arr: np.ndarray) -> None:
         "has_uint32": int(a[4]),
         "uinteger": int(a[5]),
     }
-
-
-def _partition_vnc_indices_per_leg(engine: Any, idx_all: np.ndarray, query_name: str) -> list[np.ndarray]:
-    """Partition VNC interneuron indices into 6 leg neuromeres (T1_L, T2_L, T1_R, T2_R, T3_L, T3_R)."""
-    empty = [np.empty(0, dtype=np.int64) for _ in range(6)]
-    if idx_all.size == 0:
-        return empty
-    tables = getattr(engine, "tables_np", None)
-    if isinstance(tables, dict) and "pos_um" in tables and "sides" in tables:
-        pos_um = np.asarray(tables["pos_um"], dtype=np.float64)
-        sides = tables["sides"]
-        z_cent = np.array([540.0, 730.0, 980.0], dtype=np.float64)
-        if "mn_leg_id" in tables:
-            mn_leg = np.asarray(tables["mn_leg_id"])
-            for seg_i, leg_pair in enumerate(((0, 2), (1, 3), (4, 5))):
-                m = (mn_leg == leg_pair[0]) | (mn_leg == leg_pair[1])
-                if np.any(m):
-                    z_cent[seg_i] = float(np.mean(pos_um[m, 2]))
-        seg_side_to_leg = {
-            (0, "L"): 0,
-            (1, "L"): 1,
-            (0, "R"): 2,
-            (1, "R"): 3,
-            (2, "L"): 4,
-            (2, "R"): 5,
-        }
-        buckets: list[list[int]] = [[] for _ in range(6)]
-        x_mid = float(np.median(pos_um[idx_all, 0])) if idx_all.size > 0 else 400.0
-        for nid in idx_all:
-            ii = int(nid)
-            if ii >= pos_um.shape[0]:
-                continue
-            seg_i = int(np.argmin(np.abs(z_cent - pos_um[ii, 2])))
-            sd = str(sides[ii]).strip().upper()
-            if sd in ("L", "LEFT"):
-                buckets[seg_side_to_leg[(seg_i, "L")]].append(ii)
-            elif sd in ("R", "RIGHT"):
-                buckets[seg_side_to_leg[(seg_i, "R")]].append(ii)
-            else:
-                s_est = "L" if pos_um[ii, 0] >= x_mid else "R"
-                buckets[seg_side_to_leg[(seg_i, s_est)]].append(ii)
-        return [np.unique(np.asarray(b, dtype=np.int64)) if b else np.empty(0, dtype=np.int64) for b in buckets]
-
-    idx_l = _resolve_query_indices(engine, (query_name,), side="L")
-    idx_r = _resolve_query_indices(engine, (query_name,), side="R")
-    if idx_l.size > 0 or idx_r.size > 0:
-        return [idx_l, idx_l, idx_r, idx_r, idx_l, idx_r]
-    return [idx_all.copy() for _ in range(6)]
 
 
 def _resolve_query_indices(
@@ -875,24 +701,26 @@ def build_male_fly_mjcf_xml(
                 f'density="0" contype="0" conaffinity="0" rgba="0.10 0.07 0.05 1"/>'
             )
 
+        # Per-leg segment scaling (T1: 0.88, T2: 1.00, T3: 1.16) applied consistently to MJCF stiffness & damping
+        leg_sc = float(_LEG_STIFFNESS_SCALE[idx])
         legs_xml.append(f"""
       <body name="coxa_{leg_name}" pos="{sx:.4f} {sy:.4f} {sz:.4f}" euler="0 0 {yaw_deg:.1f}">
         <inertial pos="{0.5 * cx_x:.4f} 0 {0.5 * cx_z:.4f}" mass="{m_cx:.8e}" diaginertia="{icx[0]:.4e} {icx[1]:.4e} {icx[2]:.4e}"/>
         <joint name="thc_yaw_{leg_name}" type="hinge" axis="0 0 1" limited="true" range="-42.0 42.0"
-               stiffness="{thc_yk:.3f}" damping="{thc_yb:.4f}" armature="4.5e-3" solreflimit="0.002 1.0" solimplimit="0.97 0.998 0.001"/>
+               stiffness="{thc_yk * leg_sc:.3f}" damping="{thc_yb * leg_sc:.4f}" armature="4.5e-5" solreflimit="0.002 1.0" solimplimit="0.97 0.998 0.001"/>
         <joint name="thc_pitch_{leg_name}" type="hinge" axis="0 1 0" limited="true" range="-35.0 45.0"
-               stiffness="{thc_pk:.3f}" damping="{thc_pb:.4f}" armature="5.0e-3" solreflimit="0.002 1.0" solimplimit="0.97 0.998 0.001"/>
+               stiffness="{thc_pk * leg_sc:.3f}" damping="{thc_pb * leg_sc:.4f}" armature="5.0e-5" solreflimit="0.002 1.0" solimplimit="0.97 0.998 0.001"/>
         <joint name="thc_roll_{leg_name}" type="hinge" axis="1 0 0" limited="true" range="-25.0 25.0"
-               stiffness="{thc_rk:.3f}" damping="{thc_rb:.4f}" armature="5.0e-3" solreflimit="0.002 1.0" solimplimit="0.97 0.998 0.001"/>
+               stiffness="{thc_rk * leg_sc:.3f}" damping="{thc_rb * leg_sc:.4f}" armature="5.0e-5" solreflimit="0.002 1.0" solimplimit="0.97 0.998 0.001"/>
         <geom name="coxa_geom_{leg_name}" type="capsule" fromto="0 0 0 {cx_x:.4f} 0 {cx_z:.4f}" size="{gs['r_coxa']:.4f}"
               density="0" contype="0" conaffinity="0" rgba="0.30 0.19 0.11 1"/>
         <body name="femur_{leg_name}" pos="{cx_x:.4f} 0 {cx_z:.4f}">
           <inertial pos="{0.5 * fe_x:.4f} 0 {0.5 * fe_z:.4f}" mass="{m_fe:.8e}" diaginertia="{ife[0]:.4e} {ife[1]:.4e} {ife[2]:.4e}"/>
           <joint name="coxa_pitch_{leg_name}" type="hinge" axis="0 1 0" limited="true" range="-55.0 65.0"
-                 springref="{cx_ref_deg:.2f}" stiffness="{cx_k:.3f}" damping="{cx_b:.4f}" armature="3.5e-3"
+                 springref="{cx_ref_deg:.2f}" stiffness="{cx_k * leg_sc:.3f}" damping="{cx_b * leg_sc:.4f}" armature="4.0e-5"
                  solreflimit="0.002 1.0" solimplimit="0.97 0.998 0.001"/>
           <joint name="cxtr_roll_{leg_name}" type="hinge" axis="1 0 0" limited="true" range="-30.0 30.0"
-                 stiffness="{cxtr_rk:.3f}" damping="{cxtr_rb:.4f}" armature="5.0e-3"
+                 stiffness="{cxtr_rk * leg_sc:.3f}" damping="{cxtr_rb * leg_sc:.4f}" armature="5.0e-5"
                  solreflimit="0.002 1.0" solimplimit="0.97 0.998 0.001"/>
           <geom name="femur_geom_{leg_name}" type="capsule" fromto="0 0 0 {fe_x:.4f} 0 {fe_z:.4f}" size="{gs['r_femur']:.4f}"
                 density="0" contype="0" conaffinity="0" rgba="0.54 0.35 0.16 1"/>
@@ -901,14 +729,14 @@ def build_male_fly_mjcf_xml(
           <body name="tibia_{leg_name}" pos="{fe_x:.4f} 0 {fe_z:.4f}">
             <inertial pos="{0.5 * ti_x:.4f} 0 {0.5 * ti_z:.4f}" mass="{m_ti:.8e}" diaginertia="{iti[0]:.4e} {iti[1]:.4e} {iti[2]:.4e}"/>
             <joint name="femur_tibia_{leg_name}" type="hinge" axis="0 1 0" limited="true" range="-75.0 75.0"
-                   springref="0.0" stiffness="{ft_k:.3f}" damping="{ft_b:.4f}" armature="2.5e-3"
+                   springref="0.0" stiffness="{ft_k * leg_sc:.3f}" damping="{ft_b * leg_sc:.4f}" armature="3.0e-5"
                    solreflimit="0.002 1.0" solimplimit="0.97 0.998 0.001"/>
             <geom name="tibia_geom_{leg_name}" type="capsule" fromto="0 0 0 {ti_x:.4f} 0 {ti_z:.4f}" size="{gs['r_tibia']:.4f}"
                   density="0" contype="0" conaffinity="0" rgba="0.64 0.43 0.20 1"/>
             <body name="tarsus_{leg_name}" pos="{ti_x:.4f} 0 {ti_z:.4f}">
               <inertial pos="{0.5 * ta_x:.4f} 0 {0.5 * ta_z:.4f}" mass="{m_ta:.8e}" diaginertia="{ita[0]:.4e} {ita[1]:.4e} {ita[2]:.4e}"/>
               <joint name="tibia_tarsus_{leg_name}" type="hinge" axis="0 1 0" limited="true" range="-60.0 60.0"
-                     springref="0.0" stiffness="{ta_k:.3f}" damping="{ta_b:.4f}" armature="1.5e-3"
+                     springref="0.0" stiffness="{ta_k * leg_sc:.3f}" damping="{ta_b * leg_sc:.4f}" armature="2.0e-5"
                      solreflimit="0.002 1.0" solimplimit="0.97 0.998 0.001"/>
               <geom name="tarsus_geom_{leg_name}" type="capsule" fromto="0 0 0 {ta_x:.4f} 0 {ta_z:.4f}" size="{gs['r_tarsus']:.4f}"
                     density="0" contype="0" conaffinity="0" rgba="0.72 0.50 0.25 1"/>
@@ -1169,6 +997,7 @@ class MuJoCoFlyBodyPort:
         self._wing_hinge_c_scale = 1.0
         self._wing_hinge_k_scale = 1.0
         self._wing_hinge_phasic_adv = 0.0
+        self.neural_vestibular_only: bool = bool(float(self.cfg.get("neural_vestibular_only", 1.0)) >= 0.5)
         self.enable_clap_and_fling: bool = bool(float(self.cfg.get("enable_clap_and_fling", 1.0)) >= 0.5)
         self.enable_gaze_haltere: bool = bool(float(self.cfg.get("enable_gaze_haltere", 1.0)) >= 0.5)
         self.enable_gaze_ocelli: bool = bool(float(self.cfg.get("enable_gaze_ocelli", 1.0)) >= 0.5)
@@ -1342,8 +1171,8 @@ class MuJoCoFlyBodyPort:
         self._in19a_idx_per_leg: list[np.ndarray] = [np.empty(0, dtype=np.int64) for _ in range(6)]
         self._feco_hook_idx_per_leg: list[np.ndarray] = [np.empty(0, dtype=np.int64) for _ in range(6)]
         self._leg_cs_idx_per_leg: list[np.ndarray] = [np.empty(0, dtype=np.int64) for _ in range(6)]
-        self._premotor_indices: dict[str, np.ndarray] = {k: np.empty(0, dtype=np.int64) for k in PREMOTOR_IN_NAMES_7}
-        self._premotor_rates_hz: dict[str, float] = {k: 0.0 for k in PREMOTOR_IN_NAMES_7}
+        self._premotor_indices: dict[str, np.ndarray] = {k: np.empty(0, dtype=np.int64) for k in PREMOTOR_IN_NAMES}
+        self._premotor_rates_hz: dict[str, float] = {k: 0.0 for k in PREMOTOR_IN_NAMES}
         self._in09a_rate_hz_6 = np.zeros(6, dtype=np.float64)
         self._in19a_rate_hz_6 = np.zeros(6, dtype=np.float64)
         self._mn_count_per_leg = np.ones(6, dtype=np.float64)
@@ -1580,21 +1409,21 @@ class MuJoCoFlyBodyPort:
             )
         self._oa_eff_idx = _resolve_query_indices(engine, ("vnc_efferent", "EN00B", "OA-VUM"))
         # Segregate IN09A (20.1x Hook-selective 100% GABA canceller) from IN19A (34.8x Claw-selective brake)
-        # and bind full VNC premotor interneuron complement (IN06B/07B/08A/09A/19A/19B/21A)
+        # and bind all 15 core leg VNC premotor hemilineages (PREMOTOR_IN_NAMES).
+        # Note: IN21A is predominantly glutamatergic (inhibitory GluCla), NOT excitatory.
         in09a_all = _resolve_query_indices(engine, ("IN09A",))
         in19a_all = _resolve_query_indices(engine, ("IN19A",))
         if in09a_all.size > 0 and in19a_all.size > 0:
             in09a_all = np.setdiff1d(in09a_all, in19a_all, assume_unique=True)
         self._premotor_indices = {
-            "IN06B": _resolve_query_indices(engine, ("IN06B",)),
-            "IN07B": _resolve_query_indices(engine, ("IN07B",)),
-            "IN08A": _resolve_query_indices(engine, ("IN08A",)),
-            "IN09A": in09a_all,
-            "IN19A": in19a_all,
-            "IN19B": _resolve_query_indices(engine, ("IN19B",)),
-            "IN21A": _resolve_query_indices(engine, ("IN21A",)),
+            name: (
+                in09a_all
+                if name == "IN09A"
+                else (in19a_all if name == "IN19A" else _resolve_query_indices(engine, (name,)))
+            )
+            for name in PREMOTOR_IN_NAMES
         }
-        self._premotor_rates_hz = {k: 0.0 for k in PREMOTOR_IN_NAMES_7}
+        self._premotor_rates_hz = {k: 0.0 for k in PREMOTOR_IN_NAMES}
         self._in09a_idx_per_leg = _partition_vnc_indices_per_leg(engine, in09a_all, "IN09A")
         self._in19a_idx_per_leg = _partition_vnc_indices_per_leg(engine, in19a_all, "IN19A")
         self._in09_19_idx = np.unique(np.concatenate([in09a_all, in19a_all])) if (in09a_all.size + in19a_all.size) > 0 else np.empty(0, dtype=np.int64)
@@ -2313,7 +2142,7 @@ class MuJoCoFlyBodyPort:
         self,
         drive_10: Sequence[float] | np.ndarray | Mapping[str, float] | None,
     ) -> np.ndarray:
-        """Set 10-site bilateral mechanosensory bristle deflection drive for ipsilateral aimed leg scratching."""
+        """Read-only telemetry shim storing 10-site bristle input (ZERO scripted torque injection)."""
         out = np.zeros(10, dtype=np.float64)
         if drive_10 is not None:
             if isinstance(drive_10, Mapping):
@@ -2516,7 +2345,8 @@ class MuJoCoFlyBodyPort:
         self.ltm_activation += (ltm_drive - self.ltm_activation) * (1.0 - math.exp(-1.0 / 12.0))
         self.ltm_activation = np.maximum(0.0, self.ltm_activation * (1.0 - 0.55 * ta_lev_peel))
 
-        # Dedicated fast TTMn (tergotrochanteral jump muscle) twitch (tau_rise ~ 0.8 ms, tau_fall ~ 3.5 ms)
+        # Dedicated fast mesothoracic T2 TTMn (tergotrochanteral jump muscle) twitch
+        # Generates jump takeoff strictly via T2 leg extensor/depressor joint torques + physical GRFs.
         ttm_tgt = np.clip(incoming_ttm_6, 0.0, 1.0)
         self._ttm_act = np.where(
             ttm_tgt > self._ttm_act,
@@ -2524,7 +2354,7 @@ class MuJoCoFlyBodyPort:
             self._ttm_act * math.exp(-1.0 / 3.5),
         )
         peak_t2 = float(self.cfg.get("ttm_jump_peak_uN_per_t2", 340.0))
-        ttm_profile = np.array([0.12 * peak_t2, peak_t2, 0.12 * peak_t2, peak_t2, 0.18 * peak_t2, 0.18 * peak_t2])
+        ttm_profile = np.array([0.0, peak_t2, 0.0, peak_t2, 0.0, 0.0], dtype=np.float64)
         self._jump_leg_uN[:] = self._ttm_act * ttm_profile
         self.jump_force_uN = float(self._jump_leg_uN.sum())
 
@@ -2577,276 +2407,40 @@ class MuJoCoFlyBodyPort:
         self.muscle_torque_uNmm[:] = act_weighted * _MUSCLE_MAX_TORQUE_UNMM[None, :]
         self.muscle_force_uN[:] = self.muscle_torque_uNmm / _MUSCLE_LEVER_MM[None, :]
 
-        # Bi-articular secondary joint torques: femoral LTM -> FTi & proximal Ti_flex -> CxTr
-        self._biart_tau_ft[:] = self.muscle_force_uN[:, 4] * _BIART_LTM_FTI_MM
-        self._biart_tau_cxtr[:] = self.muscle_force_uN[:, 2] * _BIART_TI_FLEX_CXTR_MM
+        # Bi-articular secondary joint torques use internal apodeme tension (torque / r_apo),
+        # NOT external tarsal tip force (torque / r_tip)!
+        apodeme_force_uN = self.muscle_torque_uNmm / _APODEME_LEVER_MM[None, :]
+        self._biart_tau_ft[:] = apodeme_force_uN[:, 4] * _BIART_LTM_FTI_MM
+        self._biart_tau_cxtr[:] = apodeme_force_uN[:, 2] * _BIART_TI_FLEX_CXTR_MM
 
-        # Dallmann et al. (Nature 2025): segregated IN09A direction-selective efference copy for FeCO Hook gating!
+        # Efference-copy telemetry (IN09A -> Hook inhibition acts strictly via real EM GABA synapses when bound)
         act_iso = (self.activation * self._tier_w[None, None, :]).sum(axis=2)
-        gaba_boost = 1.0 + 0.35 * np.minimum(1.0, self._in09a_rate_hz_6 / 40.0)
-        self._active_flex_ec[:] = np.clip(act_iso[:, 2] * 1.35 * gaba_boost, 0.0, 1.5)
-        self._active_ext_ec[:] = np.clip(act_iso[:, 3] * 1.35 * gaba_boost, 0.0, 1.5)
+        self._active_flex_ec[:] = np.clip(act_iso[:, 2] * 1.35, 0.0, 1.5)
+        self._active_ext_ec[:] = np.clip(act_iso[:, 3] * 1.35, 0.0, 1.5)
         leg_mech_uW = float(np.sum(np.abs(self.muscle_torque_uNmm) * np.abs(v_raw)) * 1e-3)
         self._leg_power_uW = leg_mech_uW / 0.12
 
-        # Closed-loop Campaniform Sensilla (TrCS/fCS/tiCS) stance reinforcement & unloading swing gate
-        # (Zill et al. 2012, 2015; Dallmann et al. 2017)
-        c_tr = self._cs_tr_fe_ti_3x6[0]
-        c_fe = self._cs_tr_fe_ti_3x6[1]
-        u_ul = self._cs_tr_fe_ti_3x6[2]
-        gamma_st = np.clip(0.65 * c_tr + 0.35 * c_fe, 0.0, 1.0)
-
-        rel_tgt = np.where(u_ul > 0.28, np.clip(u_ul / 0.42, 0.0, 1.0), 0.0)
-        a_rel_r = 1.0 - math.exp(-1.0 / 2.0)
-        a_rel_f = 1.0 - math.exp(-1.0 / 18.0)
-        self._cs_swing_release_6 += np.where(rel_tgt > self._cs_swing_release_6, a_rel_r, a_rel_f) * (
-            rel_tgt - self._cs_swing_release_6
-        )
-
-        cs_postural_cxtr = np.zeros(6, dtype=np.float64)
-        if self.enable_cs_feedback:
-            self._cs_stance_reinforce_6[:] = gamma_st
-            dep_boost = np.minimum(0.45, 0.65 * gamma_st)
-            ext_boost = np.minimum(0.40, 0.48 * gamma_st)
-            self.muscle_torque_uNmm[:, 0] *= (1.0 + dep_boost)
-            self.muscle_torque_uNmm[:, 3] *= (1.0 + ext_boost)
-            # Smooth tonic postural resistance (zero contact chatter) when grounded and not in grooming anchor mode
-            fn_gate = self.ground_forces_uN / (0.60 + self.ground_forces_uN)
-            cs_postural_cxtr = np.where(self.ground_forces_uN > 0.35, 2.4 * gamma_st * fn_gate, 0.0)
-            if self._groom_active_zone >= 0:
-                cs_postural_cxtr *= 0.25
-
-            load_lock = np.clip((gamma_st - 0.315) / 0.045, 0.0, 1.0)
-            ul_clear = 1.0 - np.clip((u_ul - 0.20) / 0.15, 0.0, 1.0)
-            rel = self._cs_swing_release_6
-            lev_supp = 0.86 * load_lock * ul_clear * (1.0 - 0.85 * rel)
-            self.muscle_torque_uNmm[:, 1] *= (1.0 - lev_supp)
-
-            self.muscle_torque_uNmm[:, 0] *= (1.0 - 0.65 * rel)
-            self.muscle_torque_uNmm[:, 1] *= (1.0 + 0.45 * rel)
-            self.muscle_force_uN[:, 0] = self.muscle_torque_uNmm[:, 0] / _MUSCLE_LEVER_MM[0]
-            self.muscle_force_uN[:, 1] = self.muscle_torque_uNmm[:, 1] / _MUSCLE_LEVER_MM[1]
-            self.muscle_force_uN[:, 3] = self.muscle_torque_uNmm[:, 3] / _MUSCLE_LEVER_MM[3]
-        else:
-            self._cs_stance_reinforce_6.fill(0.0)
+        # Zero direct Python Campaniform Sensilla, grooming, or bristle torque multipliers!
+        # All CS strain/unloading signals enter strictly as sensory afferents (ch 7 cs_load),
+        # and all leg motions arise strictly from decoded motor neuron spikes + bi-articular mechanics.
+        self._cs_swing_release_6.fill(0.0)
+        self._cs_stance_reinforce_6.fill(0.0)
+        self._groom_active_zone = -1
+        self._groom_bout_mode = "idle"
+        self._groom_neural_fraction = 0.0
+        self._groom_act_5.fill(0.0)
+        self._bristle_scratch_env_6.fill(0.0)
 
         t_m = self.muscle_torque_uNmm
-        # Independent actuation of all 42 leg DOFs (7 joints x 6 legs):
-        #   - ThC yaw: independent ThC_rem (7) - ThC_prom (6) enables MDN 3D backward walking!
-        #     (Softly falls back to coxotrochanteral synergy only if legacy 6-pool input leaves ThC silent.)
-        thc_active = (t_m[:, 6] + t_m[:, 7]) > 0.25
-        synergy_yaw = (0.72 * t_m[:, 0] + 0.40 * t_m[:, 4]) - (0.78 * t_m[:, 1] + 0.35 * t_m[:, 5])
-        neural_thc_yaw = (t_m[:, 7] - t_m[:, 6]) + 0.16 * (t_m[:, 0] - t_m[:, 1])
-        tau_thc_yaw = self._retract_yaw_sign * np.where(thc_active, neural_thc_yaw, synergy_yaw)
+        # Independent anatomical actuation of all 42 leg DOFs (7 joints x 6 legs):
+        #   - ThC yaw strictly from ThC_rem (7) - ThC_prom (6) (no coxotrochanteral fallback synergy)
+        tau_thc_yaw = self._retract_yaw_sign * (t_m[:, 7] - t_m[:, 6])
         tau_thc_pitch = t_m[:, 8]
         tau_thc_roll = self._side_sign * (t_m[:, 9] - t_m[:, 10])
-        tau_cxtr = (t_m[:, 0] - t_m[:, 1]) + self._biart_tau_cxtr + 0.85 * self._jump_leg_uN + cs_postural_cxtr
+        tau_cxtr = (t_m[:, 0] - t_m[:, 1]) + self._biart_tau_cxtr + 0.85 * self._jump_leg_uN
         tau_cxtr_roll = self._side_sign * t_m[:, 11]
         tau_ft = (t_m[:, 2] - t_m[:, 3]) + self._biart_tau_ft - 0.65 * self._jump_leg_uN
         tau_ta = t_m[:, 4] - t_m[:, 5]
-
-        # Strict Seeds et al. (eLife 2014) 5-zone anterior-to-posterior suppression hierarchy
-        # + nested 6.2 Hz fast stroke / 0.46 Hz sweep-vs-leg-rub bout CPG (Mueller 2019; Ravbar 2021)
-        # + T2 thorax/notum grooming & neural-first DN gating (zero walking MN false positives!)
-        groom_ant_dn = float(np.clip(1.0 - math.exp(-self._aux_rates_hz.get("groom_ant", 0.0) / 50.0), 0.0, 1.0))
-        groom_post_dn = float(np.clip(1.0 - math.exp(-self._aux_rates_hz.get("groom_post", 0.0) / 50.0), 0.0, 1.0))
-        groom_dn = float(np.clip(1.0 - math.exp(-self._aux_rates_hz.get("groom", 0.0) / 60.0), 0.0, 1.0))
-        mn_t1_hz = 0.5 * (float(self._leg_mn_rate_hz[0]) + float(self._leg_mn_rate_hz[2]))
-        mn_t2_hz = 0.5 * (float(self._leg_mn_rate_hz[1]) + float(self._leg_mn_rate_hz[3]))
-        mn_t3_hz = 0.5 * (float(self._leg_mn_rate_hz[4]) + float(self._leg_mn_rate_hz[5]))
-
-        has_dust = float(np.max(self._body_dust_5)) > 0.02
-        has_act = float(np.max(self._groom_act_5)) > 0.02
-        dn_groom_active = (groom_ant_dn > 0.12) or (groom_post_dn > 0.12) or (groom_dn > 0.15)
-        is_bound_neural = bool(
-            self._engine is not None
-            and self._last_had_spike_stream
-            and (groom_ant_dn > 0.12 or groom_post_dn > 0.12)
-        )
-
-        if has_dust or has_act or dn_groom_active:
-            s_drv = self._body_dust_5.copy()
-            if groom_ant_dn > 0.12:
-                if s_drv[0] > 0.02 or (s_drv[0] <= 0.02 and s_drv[1] <= 0.02):
-                    s_drv[0] = max(s_drv[0], groom_ant_dn)
-                if s_drv[1] > 0.02:
-                    s_drv[1] = max(s_drv[1], 0.90 * groom_ant_dn)
-            elif groom_dn > 0.15 and not has_dust:
-                s_drv[0] = max(s_drv[0], 0.65 * groom_dn)
-            if groom_post_dn > 0.12:
-                post_has_dust = bool(np.any(s_drv[2:5] > 0.02))
-                for z_i in (2, 3, 4):
-                    if s_drv[z_i] > 0.02 or (not post_has_dust and z_i == 2):
-                        s_drv[z_i] = max(s_drv[z_i], groom_post_dn)
-
-            a_g = 1.0 - math.exp(-1.0 / 18.0)
-            prev_act = self._groom_act_5.copy()
-            for z_i in range(5):
-                ant_inh = 16.0 * float(np.sum(np.maximum(0.0, s_drv[:z_i] - 0.04) + 1.5 * prev_act[:z_i]))
-                if s_drv[z_i] > 0.03:
-                    # Saturating sensory drive stays suprathreshold (>0.40) until dust clears below 0.03,
-                    # preventing low-dust deadlock while preserving strict anterior-to-posterior suppression!
-                    s_sat = (1.35 * s_drv[z_i]) / (0.08 + s_drv[z_i])
-                    tgt_z = s_sat / (1.0 + ant_inh)
-                else:
-                    tgt_z = 0.0
-                self._groom_act_5[z_i] += a_g * (float(np.clip(tgt_z, 0.0, 1.0)) - self._groom_act_5[z_i])
-
-            z_star = -1
-            for z_i in range(5):
-                if self._groom_act_5[z_i] > 0.22:
-                    z_star = z_i
-                    break
-            self._groom_active_zone = z_star
-            self._groom_neural_fraction = 1.0 if is_bound_neural else 0.0
-
-            if z_star >= 0:
-                act_z = float(self._groom_act_5[z_star])
-                # Nested CPG: 6.2 Hz fast stroke oscillator inside 0.46 Hz slow sweep/leg-rub bout cycle
-                self._groom_phase_rad = (self._groom_phase_rad + 2.0 * math.pi * 6.2 * 0.001) % (2.0 * math.pi)
-                self._groom_bout_phase_rad = (self._groom_bout_phase_rad + 2.0 * math.pi * 0.46 * 0.001) % (2.0 * math.pi)
-                is_sweep = math.sin(self._groom_bout_phase_rad) >= -0.15
-                self._groom_bout_mode = "sweep" if is_sweep else "leg_rub"
-                sw = math.sin(self._groom_phase_rad)
-                rb = math.cos(self._groom_phase_rad)
-                in07b_gate = (
-                    (0.55 + 0.45 * min(1.0, self._premotor_rates_hz.get("IN07B", 0.0) / 30.0))
-                    if is_bound_neural
-                    else 1.0
-                )
-
-                if z_star in (0, 1):
-                    # Anterior eyes/head (0) or antennae (1) -> T1 ([0, 2]); posterior T2+T3 anchor (>= 3 contacts)
-                    anchor_w = float(np.clip(act_z * in07b_gate, 0.0, 1.0))
-                    tau_cxtr[[1, 3]] += 11.0 * anchor_w
-                    tau_cxtr[[4, 5]] += 22.0 * anchor_w
-                    self.ltm_activation[[1, 3, 4, 5]] = np.maximum(self.ltm_activation[[1, 3, 4, 5]], 0.72 * anchor_w)
-                    if not (is_bound_neural and mn_t1_hz > 12.0):
-                        if is_sweep:
-                            tau_cxtr[[0, 2]] -= 82.0 * act_z
-                            tau_thc_yaw[0] -= 60.0 * act_z
-                            tau_thc_yaw[2] += 60.0 * act_z
-                            tau_thc_pitch[[0, 2]] += 26.0 * act_z * max(0.0, rb)
-                            tau_ft[[0, 2]] += 86.0 * act_z * sw
-                        else:
-                            # Bilateral T1 tarsal rubbing clears transferred foreleg dust
-                            tau_cxtr[[0, 2]] -= 64.0 * act_z
-                            tau_thc_yaw[0] -= 72.0 * act_z
-                            tau_thc_yaw[2] += 72.0 * act_z
-                            tau_ft[0] += 72.0 * act_z * sw
-                            tau_ft[2] -= 72.0 * act_z * sw
-                            tau_ta[[0, 2]] += 22.0 * act_z * rb
-                    v_tip_0 = float(np.linalg.norm(self.data.sensordata[self._tip_vel_adr[0] : self._tip_vel_adr[0] + 3]))
-                    v_tip_2 = float(np.linalg.norm(self.data.sensordata[self._tip_vel_adr[2] : self._tip_vel_adr[2] + 3]))
-                    v_pair = 0.5 * (abs(float(v_ft[0])) + abs(float(v_ft[2]))) + 0.05 * 0.5 * (v_tip_0 + v_tip_2)
-                elif z_star in (2, 3):
-                    # Posterior abdomen (2) or wings (3) -> T3 ([4, 5]); anterior T1+T2 anchor (>= 3 contacts)
-                    anchor_w = float(np.clip(act_z * in07b_gate, 0.0, 1.0))
-                    tau_cxtr[[0, 2]] += 22.0 * anchor_w
-                    tau_cxtr[[1, 3]] += 8.0 * anchor_w
-                    self.ltm_activation[[0, 1, 2, 3]] = np.maximum(self.ltm_activation[[0, 1, 2, 3]], 0.72 * anchor_w)
-                    if not (is_bound_neural and mn_t3_hz > 12.0):
-                        if is_sweep:
-                            tau_cxtr[[4, 5]] -= 82.0 * act_z
-                            tau_thc_yaw[4] += 52.0 * act_z
-                            tau_thc_yaw[5] -= 52.0 * act_z
-                            tau_thc_pitch[[4, 5]] += 24.0 * act_z * max(0.0, rb)
-                            tau_ft[[4, 5]] += 86.0 * act_z * sw
-                        else:
-                            tau_cxtr[[4, 5]] -= 64.0 * act_z
-                            tau_thc_yaw[4] += 66.0 * act_z
-                            tau_thc_yaw[5] -= 66.0 * act_z
-                            tau_ft[4] += 72.0 * act_z * sw
-                            tau_ft[5] -= 72.0 * act_z * sw
-                            tau_ta[[4, 5]] += 22.0 * act_z * rb
-                    v_tip_4 = float(np.linalg.norm(self.data.sensordata[self._tip_vel_adr[4] : self._tip_vel_adr[4] + 3]))
-                    v_tip_5 = float(np.linalg.norm(self.data.sensordata[self._tip_vel_adr[5] : self._tip_vel_adr[5] + 3]))
-                    v_pair = 0.5 * (abs(float(v_ft[4])) + abs(float(v_ft[5]))) + 0.05 * 0.5 * (v_tip_4 + v_tip_5)
-                else:
-                    # Thorax / notum (4) -> T2 ([1, 3]) dorsal sweep + posterior T3 postural assist; T1+T3 anchor (>= 3 contacts)
-                    anchor_w = float(np.clip(act_z * in07b_gate, 0.0, 1.0))
-                    tau_cxtr[[0, 2]] += 22.0 * anchor_w
-                    tau_cxtr[[4, 5]] += 22.0 * anchor_w
-                    self.ltm_activation[[0, 2, 4, 5]] = np.maximum(self.ltm_activation[[0, 2, 4, 5]], 0.72 * anchor_w)
-                    if not (is_bound_neural and mn_t2_hz > 12.0):
-                        if is_sweep:
-                            tau_cxtr[[1, 3]] -= 76.0 * act_z
-                            tau_thc_yaw[1] -= 36.0 * act_z
-                            tau_thc_yaw[3] += 36.0 * act_z
-                            tau_thc_pitch[[1, 3]] += 24.0 * act_z * max(0.0, rb)
-                            tau_ft[[1, 3]] += 82.0 * act_z * sw
-                            tau_ft[[4, 5]] += 4.0 * act_z * sw  # mild posterior T3 thoracic assist while anchored
-                        else:
-                            tau_cxtr[[1, 3]] -= 62.0 * act_z
-                            tau_thc_yaw[1] -= 48.0 * act_z
-                            tau_thc_yaw[3] += 48.0 * act_z
-                            tau_ft[1] += 70.0 * act_z * sw
-                            tau_ft[3] -= 70.0 * act_z * sw
-                            tau_ta[[1, 3]] += 20.0 * act_z * rb
-                    v_tip_1 = float(np.linalg.norm(self.data.sensordata[self._tip_vel_adr[1] : self._tip_vel_adr[1] + 3]))
-                    v_tip_3 = float(np.linalg.norm(self.data.sensordata[self._tip_vel_adr[3] : self._tip_vel_adr[3] + 3]))
-                    v_pair = 0.5 * (abs(float(v_ft[1])) + abs(float(v_ft[3]))) + 0.05 * 0.5 * (v_tip_1 + v_tip_3)
-
-                # Strict single-zone dust clearance: ONLY z_star clears, and primarily during sweep bouts!
-                if self._body_dust_5[z_star] > 0.0 and is_sweep:
-                    if is_bound_neural and ((z_star in (0, 1) and mn_t1_hz > 12.0) or (z_star in (2, 3) and mn_t3_hz > 12.0)):
-                        if v_pair > 0.15:
-                            self._body_dust_5[z_star] = max(
-                                0.0,
-                                self._body_dust_5[z_star] - 0.34 * max(0.35, act_z) * min(2.0, v_pair / 3.5) * 0.001,
-                            )
-                    else:
-                        self._body_dust_5[z_star] = max(
-                            0.0,
-                            self._body_dust_5[z_star] - 0.36 * act_z * min(2.0, 0.50 + v_pair / 3.5) * 0.001,
-                        )
-            else:
-                self._groom_bout_mode = "idle"
-        else:
-            self._groom_neural_fraction = 0.0
-            self._groom_act_5 *= math.exp(-1.0 / 18.0)
-            self._groom_active_zone = -1
-            self._groom_bout_mode = "idle"
-
-        # Somatotopic single-bristle aimed leg scratching reflex (25 ms causal FIFO; works with body_dust == 0!)
-        # Vandervorst & Ghysen (Nature 1980): eye/ant -> ipsi T1, notum -> ipsi T2, wing/abdomen -> ipsi T3
-        bm_slot = self.t_ms % 25
-        delayed_bm = self._bristle_fifo_25x10[bm_slot].copy()
-        self._bristle_fifo_25x10[bm_slot] = self._bristle_drive_10
-        leg_bm_in = np.array(
-            [
-                max(delayed_bm[0], delayed_bm[2]),  # 0: T1_L <- eye_head_L, antenna_L
-                delayed_bm[4],                      # 1: T2_L <- notum_L
-                max(delayed_bm[1], delayed_bm[3]),  # 2: T1_R <- eye_head_R, antenna_R
-                delayed_bm[5],                      # 3: T2_R <- notum_R
-                max(delayed_bm[6], delayed_bm[8]),  # 4: T3_L <- wing_margin_L, abdomen_L
-                max(delayed_bm[7], delayed_bm[9]),  # 5: T3_R <- wing_margin_R, abdomen_R
-            ],
-            dtype=np.float64,
-        )
-        a_scr_r = 1.0 - math.exp(-1.0 / 12.0)
-        a_scr_f = 1.0 - math.exp(-1.0 / 140.0)
-        self._bristle_scratch_env_6 += np.where(leg_bm_in > self._bristle_scratch_env_6, a_scr_r, a_scr_f) * (
-            leg_bm_in - self._bristle_scratch_env_6
-        )
-        max_scr = float(np.max(self._bristle_scratch_env_6))
-        if self._groom_active_zone < 0 and max_scr > 0.05:
-            self._groom_phase_rad = (self._groom_phase_rad + 2.0 * math.pi * 6.5 * 0.001) % (2.0 * math.pi)
-            sw_bm = math.sin(self._groom_phase_rad)
-            rb_bm = math.cos(self._groom_phase_rad)
-            yaw_aim = (-52.0, -42.0, +52.0, +42.0, +52.0, -52.0)
-            for l_i in range(6):
-                env_i = float(self._bristle_scratch_env_6[l_i])
-                if env_i > 0.05:
-                    eff_i = env_i * (0.30 + 0.70 * env_i)
-                    tau_cxtr[l_i] -= 94.0 * eff_i
-                    tau_thc_yaw[l_i] += yaw_aim[l_i] * eff_i
-                    tau_thc_pitch[l_i] += 28.0 * eff_i * (0.55 + 0.45 * max(0.0, rb_bm))
-                    tau_ft[l_i] += 108.0 * eff_i * sw_bm
-                else:
-                    # Pentapod stance reinforcement on the 5 non-scratching anchor legs
-                    tau_cxtr[l_i] += 14.0 * max_scr
-                    self.ltm_activation[l_i] = max(self.ltm_activation[l_i], 0.65 * max_scr)
 
         return tau_thc_yaw, tau_thc_pitch, tau_thc_roll, tau_cxtr, tau_cxtr_roll, tau_ft, tau_ta
 
@@ -3003,22 +2597,15 @@ class MuJoCoFlyBodyPort:
             self.tarsal_peel_angle_deg[i] = math.degrees(phi_peel_rad)
 
     def _apply_tarsal_adhesion(self) -> None:
-        """Apply directional proximal-shear & Kendall peel-off LTM pulvilli adhesion + TTMn takeoff impulse."""
+        """Apply directional proximal-shear & Kendall peel-off LTM pulvilli adhesion.
+
+        Note: TTMn jump takeoff is generated strictly from T2 leg extensor/depressor
+        joint torques and physical ground-reaction forces (NO direct thorax wrench).
+        """
         self.data.xfrc_applied[:] = 0.0
         self.ltm_adhesion_uN.fill(0.0)
         if self.mode != "mujoco_terrain":
             return
-
-        # 1. TTMn mesothoracic takeoff ground-reaction impulse when standing/near substrate
-        if self.jump_force_uN > 1.0:
-            z_th = float(self.data.xpos[self._thorax_body_id, 2])
-            if z_th < 1.65 or float(self.ground_forces_uN.sum()) > 0.15:
-                r_th = self.data.xmat[self._thorax_body_id].reshape(3, 3)
-                # T2 jump launches upward (+Z) and slightly forward (+X, ~68 deg takeoff angle; Card & Dickinson 2008)
-                f_jmp = self.jump_force_uN * (0.92 * self._surface_normal + 0.38 * r_th[:, 0])
-                self.data.xfrc_applied[self._thorax_body_id, 0:3] += f_jmp
-                self.tarsal_detachment_mode = ["air"] * 6
-                return  # TTMn jump detaches tarsal pads cleanly for takeoff!
 
         if self.adhesion_max_uN <= 0.0:
             self.tarsal_detachment_mode = ["air"] * 6
@@ -3177,10 +2764,16 @@ class MuJoCoFlyBodyPort:
         a_ph = _n(max(r[14], r[15]), 42.0)
         a_abL, a_abR = _n(r[16], 50.0), _n(r[17], 50.0)
 
-        # 1. Segregated 3-axis Neck MN + Gaze DN/LPTC/OCG torques (µN*mm; signed yaw, pitch, roll)
-        self._neck_mn_tau[0] = 28.0 * (a_nyL - a_nyR) + 10.0 * (a_gyL - a_gyR) + 6.0 * (a_lptc_L - a_lptc_R)
-        self._neck_mn_tau[1] = 22.0 * (a_npD - a_npU)
-        self._neck_mn_tau[2] = 24.0 * (a_nrR - a_nrL) + 10.0 * (a_grR - a_grL)
+        # 1. Segregated 3-axis Neck MN torques (µN*mm; signed yaw, pitch, roll).
+        # When engine is bound with neural_vestibular_only=True, drive neck strictly from the 44 Neck_MN spikes!
+        if self._engine is not None and self.neural_vestibular_only:
+            self._neck_mn_tau[0] = 28.0 * (a_nyL - a_nyR)
+            self._neck_mn_tau[1] = 22.0 * (a_npD - a_npU)
+            self._neck_mn_tau[2] = 24.0 * (a_nrR - a_nrL)
+        else:
+            self._neck_mn_tau[0] = 28.0 * (a_nyL - a_nyR) + 10.0 * (a_gyL - a_gyR) + 6.0 * (a_lptc_L - a_lptc_R)
+            self._neck_mn_tau[1] = 22.0 * (a_npD - a_npU)
+            self._neck_mn_tau[2] = 24.0 * (a_nrR - a_nrL) + 10.0 * (a_grR - a_grL)
 
         # 1b. Zero-DOF active antennal scape-pedicel ODE (slow 85 ms wind/visual abductors vs fast 12 ms adductors)
         r_abd_L = float(r[36])
@@ -3354,47 +2947,55 @@ class MuJoCoFlyBodyPort:
             dtype=np.float64,
         )
 
-        # Causal ring-buffer FIFOs: 5 ms haltere & ocellar latency, 15 ms visual optomotor latency
-        slot5 = self.t_ms % 5
-        slot15 = self.t_ms % 15
-        oh_del = self._gaze_fifo_halt[slot5].copy()
-        oc_del = self._gaze_fifo_oc[slot5].copy()
-        vis_del = self._gaze_fifo_vis[slot15].copy()
-        self._gaze_fifo_halt[slot5] = oh_ypr
-        self._gaze_fifo_oc[slot5] = th_oc_ypr
-        self._gaze_fifo_vis[slot15] = omega_ret_ypr
-
-        # 1. Fast 5 ms haltere inverse-dynamics feedforward (zero DC drift, open-loop stable)
-        self._gaze_halt_th_hat = math.exp(-1.0 / 120.0) * self._gaze_halt_th_hat + oh_del * 1e-3
-        if self.enable_gaze_haltere:
-            self._gaze_tau_halt[:] = -_GAZE_HALT_GAIN * (
-                _GAZE_K_NECK * self._gaze_halt_th_hat + _GAZE_B_NECK * oh_del
-            )
-        else:
+        # When engine is bound and neural_vestibular_only is enabled, disable all 3 analytical PID neck loops
+        # so neck torques arise strictly from live 44 Neck_MN spikes!
+        if self._engine is not None and self.neural_vestibular_only:
             self._gaze_tau_halt.fill(0.0)
-
-        # 2. Fast 5 ms world-frame ocellar horizon reflex (roll & pitch only)
-        a_oc = 1.0 - math.exp(-1.0 / 2.5)
-        self._gaze_oc_lp += a_oc * (oc_del - self._gaze_oc_lp)
-        if self.enable_gaze_ocelli:
-            self._gaze_tau_oc[:] = -_GAZE_K_OC * self._gaze_oc_lp
-        else:
             self._gaze_tau_oc.fill(0.0)
-
-        # 3. 15 ms visual optomotor leaky gaze-hold (K_vis_v = 0.25 < b_neck = 0.85 -> >60 deg phase margin)
-        a_vis = 1.0 - math.exp(-1.0 / 6.0)
-        self._gaze_vis_lp += a_vis * (vis_del - self._gaze_vis_lp)
-        self._gaze_vis_int = math.exp(-1.0 / 240.0) * self._gaze_vis_int + self._gaze_vis_lp * 1e-3
-        if self.enable_gaze_optomotor:
-            self._gaze_tau_vis[:] = -(_GAZE_K_VIS_I * self._gaze_vis_int + _GAZE_K_VIS_V * self._gaze_vis_lp)
-        else:
             self._gaze_tau_vis.fill(0.0)
+            self._gaze_tau_total.fill(0.0)
+        else:
+            # Causal ring-buffer FIFOs: 5 ms haltere & ocellar latency, 15 ms visual optomotor latency
+            slot5 = self.t_ms % 5
+            slot15 = self.t_ms % 15
+            oh_del = self._gaze_fifo_halt[slot5].copy()
+            oc_del = self._gaze_fifo_oc[slot5].copy()
+            vis_del = self._gaze_fifo_vis[slot15].copy()
+            self._gaze_fifo_halt[slot5] = oh_ypr
+            self._gaze_fifo_oc[slot5] = th_oc_ypr
+            self._gaze_fifo_vis[slot15] = omega_ret_ypr
 
-        self._gaze_tau_total[:] = np.clip(
-            self._gaze_tau_halt + self._gaze_tau_oc + self._gaze_tau_vis,
-            -80.0,
-            80.0,
-        )
+            # 1. Fast 5 ms haltere inverse-dynamics feedforward (zero DC drift, open-loop stable)
+            self._gaze_halt_th_hat = math.exp(-1.0 / 120.0) * self._gaze_halt_th_hat + oh_del * 1e-3
+            if self.enable_gaze_haltere:
+                self._gaze_tau_halt[:] = -_GAZE_HALT_GAIN * (
+                    _GAZE_K_NECK * self._gaze_halt_th_hat + _GAZE_B_NECK * oh_del
+                )
+            else:
+                self._gaze_tau_halt.fill(0.0)
+
+            # 2. Fast 5 ms world-frame ocellar horizon reflex (roll & pitch only)
+            a_oc = 1.0 - math.exp(-1.0 / 2.5)
+            self._gaze_oc_lp += a_oc * (oc_del - self._gaze_oc_lp)
+            if self.enable_gaze_ocelli:
+                self._gaze_tau_oc[:] = -_GAZE_K_OC * self._gaze_oc_lp
+            else:
+                self._gaze_tau_oc.fill(0.0)
+
+            # 3. 15 ms visual optomotor leaky gaze-hold (K_vis_v = 0.25 < b_neck = 0.85 -> >60 deg phase margin)
+            a_vis = 1.0 - math.exp(-1.0 / 6.0)
+            self._gaze_vis_lp += a_vis * (vis_del - self._gaze_vis_lp)
+            self._gaze_vis_int = math.exp(-1.0 / 240.0) * self._gaze_vis_int + self._gaze_vis_lp * 1e-3
+            if self.enable_gaze_optomotor:
+                self._gaze_tau_vis[:] = -(_GAZE_K_VIS_I * self._gaze_vis_int + _GAZE_K_VIS_V * self._gaze_vis_lp)
+            else:
+                self._gaze_tau_vis.fill(0.0)
+
+            self._gaze_tau_total[:] = np.clip(
+                self._gaze_tau_halt + self._gaze_tau_oc + self._gaze_tau_vis,
+                -80.0,
+                80.0,
+            )
 
         # Running 200 ms RMS retinal slip reduction telemetry per axis
         a_rms = 1.0 - math.exp(-1.0 / 200.0)
@@ -3873,10 +3474,15 @@ class MuJoCoFlyBodyPort:
         self.data.ctrl[self._act_haltere[0]] = ah_ff + 15.0 * (qh_tgt - q_hL) + 0.018 * (vh_tgt - v_hL)
         self.data.ctrl[self._act_haltere[1]] = ah_ff + 15.0 * (qh_tgt - q_hR) + 0.018 * (vh_tgt - v_hR)
 
-        # 3. 3-DOF Head & Neck: segregated 44-Neck_MN neural drive + 2-loop 3-axis gaze stabilization
-        self.data.ctrl[self._act_neck[0]] = float(np.clip(self._neck_mn_tau[0] + self._gaze_tau_total[0], -80.0, 80.0))
-        self.data.ctrl[self._act_neck[1]] = float(np.clip(self._neck_mn_tau[1] + self._gaze_tau_total[1], -80.0, 80.0))
-        self.data.ctrl[self._act_neck[2]] = float(np.clip(self._neck_mn_tau[2] + self._gaze_tau_total[2], -80.0, 80.0))
+        # 3. 3-DOF Head & Neck: strictly 44-Neck_MN spikes when bound with neural_vestibular_only=True
+        if self._engine is not None and self.neural_vestibular_only:
+            self.data.ctrl[self._act_neck[0]] = float(np.clip(self._neck_mn_tau[0], -80.0, 80.0))
+            self.data.ctrl[self._act_neck[1]] = float(np.clip(self._neck_mn_tau[1], -80.0, 80.0))
+            self.data.ctrl[self._act_neck[2]] = float(np.clip(self._neck_mn_tau[2], -80.0, 80.0))
+        else:
+            self.data.ctrl[self._act_neck[0]] = float(np.clip(self._neck_mn_tau[0] + self._gaze_tau_total[0], -80.0, 80.0))
+            self.data.ctrl[self._act_neck[1]] = float(np.clip(self._neck_mn_tau[1] + self._gaze_tau_total[1], -80.0, 80.0))
+            self.data.ctrl[self._act_neck[2]] = float(np.clip(self._neck_mn_tau[2] + self._gaze_tau_total[2], -80.0, 80.0))
 
         # 4. 2 x 3-DOF Wings (mirror 20 kHz passive torsional pitch + dSA stroke, OR spike-driven courtship song)
         dev_rest = math.radians(5.0)
@@ -4089,8 +3695,8 @@ class MuJoCoFlyBodyPort:
         )
         tau_cxtr_pos = np.maximum(0.0, self.muscle_torque_uNmm[:, 0] - self.muscle_torque_uNmm[:, 1])
         tau_ft_abs = np.abs(self.muscle_torque_uNmm[:, 2] - self.muscle_torque_uNmm[:, 3])
-        s_tr = np.maximum(0.0, forces_uN + 0.008 * tau_cxtr_pos + 0.006 * np.maximum(0.0, self._dfdt_uN_s))
-        s_fe = np.maximum(0.0, 0.75 * forces_uN + 0.010 * tau_ft_abs)
+        s_tr = np.maximum(0.0, forces_uN + 0.040 * tau_cxtr_pos + 0.006 * np.maximum(0.0, self._dfdt_uN_s))
+        s_fe = np.maximum(0.0, 0.75 * forces_uN + 0.050 * tau_ft_abs)
         c_tr = s_tr / (2.8 + s_tr)
         c_fe = s_fe / (3.0 + s_fe)
         sig_ul = 1.0 / (
@@ -4108,8 +3714,11 @@ class MuJoCoFlyBodyPort:
         self._cs_tr_fe_ti_3x6[0] = c_tr
         self._cs_tr_fe_ti_3x6[1] = c_fe
         self._cs_tr_fe_ti_3x6[2] = u_ul
-        s_cs_comb = 0.55 * s_tr + 0.30 * s_fe + 2.0 * u_ul
-        g[:, 7] = 1.95 * (s_cs_comb / (2.8 + s_cs_comb))
+        if self.enable_cs_feedback:
+            s_cs_comb = 0.55 * s_tr + 0.30 * s_fe + 2.0 * u_ul
+            g[:, 7] = 1.95 * (s_cs_comb / (2.8 + s_cs_comb))
+        else:
+            g[:, 7] = 0.0
         # Ch 8: tactile_ta (tarsal touch onset/hold)
         s_ta = np.abs(self._dfdt_uN_s) / 2500.0 + 0.35 * (forces_uN / (8.0 + forces_uN))
         g[:, 8] = 1.90 * (s_ta / (0.35 + s_ta))
@@ -4154,20 +3763,6 @@ class MuJoCoFlyBodyPort:
                 sum_go = np.zeros(self._org_sn_uniq_idx.size, dtype=np.float32)
                 np.add.at(sum_go, self._org_sn_uniq_inv, go_vec)
                 eng.add_external_conductance(self._org_sn_uniq_idx, g_exc_nS=sum_go)
-
-        # Anterior-to-posterior CNS grooming hierarchy inhibition (Seeds et al. 2014):
-        # suppress posterior groom_post DNs (DNp13/DNb01/DNg27) via GABA_A + GABA_B GIRK K+ during anterior cleaning
-        ant_supp = max(float(self._groom_act_5[0]), float(self._groom_act_5[1]))
-        gpost_idx = self._aux_indices.get("groom_post", None)
-        if ant_supp > 0.05 and gpost_idx is not None and gpost_idx.size > 0:
-            try:
-                eng.add_external_conductance(
-                    gpost_idx,
-                    g_inh_nS=float(6.0 * ant_supp),
-                    g_k_nS=float(6.0 * ant_supp),
-                )
-            except TypeError:
-                eng.add_external_conductance(gpost_idx, g_inh_nS=float(6.0 * ant_supp))
 
     def _update_aux_and_custom_channels(self, spikes_1d: np.ndarray) -> None:
         """Update auxiliary non-leg readouts and user-registered custom channels."""
@@ -4331,7 +3926,7 @@ class MuJoCoFlyBodyPort:
         body_pose["tarsal_shear_prox_uN"] = self.tarsal_shear_prox_uN.astype(np.float32)
         body_pose["tarsal_peel_angle_deg"] = self.tarsal_peel_angle_deg.astype(np.float32)
         body_pose["tarsal_detachment_mode"] = list(self.tarsal_detachment_mode)
-        body_pose["vnc_premotor_rates_hz"] = {k: float(self._premotor_rates_hz[k]) for k in PREMOTOR_IN_NAMES_7}
+        body_pose["vnc_premotor_rates_hz"] = {k: float(self._premotor_rates_hz[k]) for k in PREMOTOR_IN_NAMES}
 
         # Physical proboscis extension in [0, 1] directly from 3D rostrum + haustellum unfolding
         ext_ros = float(np.clip(float(prob_ang[0]) / math.radians(74.0), 0.0, 1.0))
@@ -4374,36 +3969,6 @@ class MuJoCoFlyBodyPort:
     # Public Stepping & Inspection API
     # -----------------------------------------------------------------------
 
-    def _write_central_feco_hook_shunt(self, engine: Any | None) -> None:
-        """Write per-leg spiking IN09A central axo-axonic Hook GABA shunt into engine (strictly sparing Claw)."""
-        eng = engine if engine is not None else self._engine
-        if eng is None or not hasattr(eng, "_feco_hook_efference_shunt"):
-            return
-        shunt_buf = eng._feco_hook_efference_shunt
-        if shunt_buf is None:
-            return
-        try:
-            import torch
-
-            with torch.no_grad():
-                n_buf = int(shunt_buf.shape[0])
-                for leg_i in range(6):
-                    rate_i = float(self._in09a_rate_hz_6[leg_i])
-                    hook_idx = self._feco_hook_idx_per_leg[leg_i]
-                    if rate_i <= 1e-4 or hook_idx.size == 0:
-                        continue
-                    valid = hook_idx[hook_idx < n_buf]
-                    if valid.size == 0:
-                        continue
-                    shunt_val = float(4.5 * min(1.5, rate_i / 30.0))
-                    idx_t = torch.as_tensor(valid, dtype=torch.long, device=shunt_buf.device)
-                    shunt_buf[idx_t, 0] = torch.maximum(
-                        shunt_buf[idx_t, 0],
-                        torch.full((valid.size,), shunt_val, dtype=shunt_buf.dtype, device=shunt_buf.device),
-                    )
-        except Exception:
-            pass
-
     def step_1ms(
         self,
         spikes: Any | None = None,
@@ -4442,7 +4007,7 @@ class MuJoCoFlyBodyPort:
         else:
             oa_hz = 0.0
 
-        for name in PREMOTOR_IN_NAMES_7:
+        for name in PREMOTOR_IN_NAMES:
             p_idx = self._premotor_indices[name]
             if n_sp > 0 and p_idx.size > 0:
                 valid_p = p_idx[p_idx < n_sp]
@@ -4472,8 +4037,7 @@ class MuJoCoFlyBodyPort:
         self._oa_eff_rate_hz += (1.0 - math.exp(-1.0 / 60.0)) * (oa_hz - self._oa_eff_rate_hz)
         oa = float(np.clip(oa_base + (0.55 * (1.0 - math.exp(-self._oa_eff_rate_hz / 25.0)) if octopamine is None else 0.0), 0.0, 1.0))
 
-        # Write central axo-axonic Hook GABA shunt directly into bound engine from per-leg spiking IN09A
-        self._write_central_feco_hook_shunt(engine)
+        # No CPU FeCO Hook shunt overwrite: IN09A -> Hook inhibition acts strictly via real EM GABA synapses.
 
         # Causal 5 ms efferent NMJ conduction FIFO (2 ms fast Giant-Fiber/TTMn FIFO)
         slot = self.t_ms % NMJ_DELAY_MS
@@ -4696,7 +4260,7 @@ class MuJoCoFlyBodyPort:
         aux_rates = np.array([float(self._aux_rates_hz[k]) for k in aux_keys], dtype=np.float64)
         custom_keys = sorted(self._custom_channels.keys())
         custom_rates = np.array([float(self._custom_channels[k].rate_hz) for k in custom_keys], dtype=np.float64)
-        premotor_rates = np.array([float(self._premotor_rates_hz[k]) for k in PREMOTOR_IN_NAMES_7], dtype=np.float64)
+        premotor_rates = np.array([float(self._premotor_rates_hz[k]) for k in PREMOTOR_IN_NAMES], dtype=np.float64)
         return {
             "kind": np.array(f"mujoco:{self.mode}"),
             "t_ms": np.array(int(self.t_ms), dtype=np.int64),
@@ -4745,6 +4309,7 @@ class MuJoCoFlyBodyPort:
             "in19a_rate_hz_6": self._in19a_rate_hz_6.copy(),
             "leg_mn_rate_hz": self._leg_mn_rate_hz.copy(),
             "last_had_spike_stream": np.array(int(self._last_had_spike_stream), dtype=np.int8),
+            "premotor_keys": np.array(PREMOTOR_IN_NAMES, dtype="U16"),
             "premotor_rates_hz": premotor_rates,
             "active_flex_ec": self._active_flex_ec.copy(),
             "active_ext_ec": self._active_ext_ec.copy(),
@@ -4910,6 +4475,7 @@ class MuJoCoFlyBodyPort:
                 ],
                 dtype=np.int8,
             ),
+            "neural_vestibular_only": np.array(int(self.neural_vestibular_only), dtype=np.int8),
             "ant_angles": np.vstack([self._ant_angles_rad, self._ant_theta_slow, self._ant_theta_fast]).copy(),
             "amn_extra_R_rate_hz": np.array(float(self._amn_extra_R_rate_hz), dtype=np.float64),
             # Odometry & aux/custom channels
@@ -5132,6 +4698,8 @@ class MuJoCoFlyBodyPort:
                 self.enable_gaze_haltere = bool(int(gf[1]) != 0)
                 self.enable_gaze_ocelli = bool(int(gf[2]) != 0)
                 self.enable_gaze_optomotor = bool(int(gf[3]) != 0)
+        if "neural_vestibular_only" in d:
+            self.neural_vestibular_only = bool(int(np.asarray(d["neural_vestibular_only"]).item()) != 0)
         self.clap_fling_active = bool(
             self.enable_clap_and_fling and (self.aero_lift_cf_uN > 0.05 or self.wing_dorsal_gap_min_deg < 22.0)
         )
@@ -5234,9 +4802,19 @@ class MuJoCoFlyBodyPort:
             self._premotor_rates_hz[k] = 0.0
         if "premotor_rates_hz" in d:
             pr = np.asarray(d["premotor_rates_hz"], dtype=np.float64).ravel()
-            for i, k in enumerate(PREMOTOR_IN_NAMES_7):
-                if i < pr.size:
+            if "premotor_keys" in d:
+                pkeys = [str(k) for k in np.asarray(d["premotor_keys"]).ravel()]
+                for k, v in zip(pkeys, pr):
+                    if k in self._premotor_rates_hz:
+                        self._premotor_rates_hz[k] = float(v)
+            elif pr.size == len(PREMOTOR_IN_NAMES_7):
+                # Legacy v1.5 checkpoint compatibility (7-element order)
+                for i, k in enumerate(PREMOTOR_IN_NAMES_7):
                     self._premotor_rates_hz[k] = float(pr[i])
+            else:
+                for i, k in enumerate(PREMOTOR_IN_NAMES):
+                    if i < pr.size:
+                        self._premotor_rates_hz[k] = float(pr[i])
         if "in09_19_rate_hz" not in d:
             self._in09_19_rate_hz = float(self._premotor_rates_hz.get("IN09A", 0.0))
         if "groom_phase_rad" in d:
@@ -5249,16 +4827,9 @@ class MuJoCoFlyBodyPort:
             self._groom_neural_fraction = float(np.asarray(d["groom_neural_fraction"]).item())
         else:
             self._groom_neural_fraction = 0.0
-        z_restored = -1
-        for z_i in range(5):
-            if self._groom_act_5[z_i] > 0.22:
-                z_restored = z_i
-                break
-        self._groom_active_zone = z_restored
-        if z_restored >= 0:
-            self._groom_bout_mode = "sweep" if math.sin(self._groom_bout_phase_rad) >= -0.15 else "leg_rub"
-        else:
-            self._groom_bout_mode = "idle"
+        self._groom_active_zone = -1
+        self._groom_bout_mode = "idle"
+        self._groom_neural_fraction = 0.0
 
         if "cs_peak_force_6" in d:
             self._cs_peak_force_6[:] = np.asarray(d["cs_peak_force_6"], dtype=np.float64).reshape(6)
@@ -5280,12 +4851,7 @@ class MuJoCoFlyBodyPort:
             self.enable_cs_feedback = bool(int(np.asarray(d["cs_feedback_enabled"]).item()) != 0)
         else:
             self.enable_cs_feedback = True
-        if self.enable_cs_feedback:
-            self._cs_stance_reinforce_6[:] = np.clip(
-                0.65 * self._cs_tr_fe_ti_3x6[0] + 0.35 * self._cs_tr_fe_ti_3x6[1], 0.0, 1.0
-            )
-        else:
-            self._cs_stance_reinforce_6.fill(0.0)
+        self._cs_stance_reinforce_6.fill(0.0)
         if "bristle_drive_10" in d:
             self._bristle_drive_10[:] = np.asarray(d["bristle_drive_10"], dtype=np.float64).reshape(10)
         else:

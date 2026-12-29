@@ -1845,7 +1845,7 @@ class GliaMetabolismSleepEngine:
         pre_c[13] = max(0.0, float(getattr(eng, "pharm_oa_bath", 0.0)))
         pre_c[14] = 0.3 if eff_sleeping else 1.0
         pre_c[15] = 1.0
-        pre_c[16] = float(p["ct_max_c"]) + 2.4 * hsp70_v + 0.25 * max(0.0, e20_v - 0.12)
+        pre_c[16] = float(p["ct_max_c"]) + 0.7 * hsp70_v + 0.25 * max(0.0, e20_v - 0.12)
         pre_c[17] = float(p["ct_min_c"])
         pre_c[18] = hemo_k_v
         ros_20e_mult = 1.0 - 0.15 * max(0.0, e20_v - 0.12) / 0.88

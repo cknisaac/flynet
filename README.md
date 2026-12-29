@@ -8,11 +8,11 @@ Hook **any input** (camera frames, 2D/3D game screens, stereo audio, turbulent o
 
 ---
 
-## Why FlyNet? (`v1.5.0`)
+## Why FlyNet? (`v1.5.1`)
 
-Most embodied AI agents start as blank-slate neural networks trained from scratch with millions of gradient updates. **FlyNet starts with a real animal**: the complete single-specimen Janelia `MaleCNS v1.0` electron-microscopy connectome — optic lobes, central brain, intact neck connective (zero female-on-male neck stitching), and ventral nerve cord — paired with a biophysically scaled `0.820 mg` adult 6-legged body (with complete male and female sexual dimorphism) and validated against **`24 / 24` quantitative *in vivo* wet-lab benchmarks (`B1`–`B24`, `100` quantitative *in vivo* wet-lab sub-metrics)** in **[`docs/VALIDATION.md`](docs/VALIDATION.md)**.
+Most embodied AI agents start as blank-slate neural networks trained from scratch with millions of gradient updates. **FlyNet starts with a real animal**: the complete single-specimen Janelia `MaleCNS v1.0` electron-microscopy connectome — optic lobes, central brain, intact neck connective (zero female-on-male neck stitching), and ventral nerve cord — paired with a biophysically scaled `0.820 mg` adult 6-legged body (with complete male and female sexual dimorphism). In **`v1.5.1`**, all 12 sensory-to-motor and reinforcement domains were audited against primary literature ([`docs/BIOLOGICAL_AUDIT.md`](docs/BIOLOGICAL_AUDIT.md)) and circular/hardcoded bypasses were removed; **`docs/VALIDATION.md`** now transparently separates software regression tests, calibrated parameter checks, and independent biological predictions (`8 / 8` Phase 1 audit checks passing in `experiments/results/phase1_validation.json`).
 
-Out of the box, your digital fly (`FlyNet v1.5.0`) includes:
+Out of the box, your digital fly (`FlyNet v1.5.1`) includes:
 
 - **New in `v1.5.0` — 4 Closed-Loop Biological Circuit & Sensorimotor Layers** *(zero cache rebuild, `SCHEMA v4` preserved)*:
   - **Somatotopic Mechanosensory Bristles, Campaniform Sensilla & Grooming Hierarchy**: Purified leg `TrCS`/`fCS`/`tiCS` cuticular load sensors (`24` pure leg CS in `lite_6k`, `60` in `fast_75k`, `121` wing/neck contaminants stripped) with stance torque reinforcement & Dallmann unloading-triggered swing (`~21 ms`), strict 5-zone anterior-to-posterior Seeds grooming suppression hierarchy + nested `6.2 Hz / 0.46 Hz` sweep/leg-rub CPG + `T2` thorax grooming, and 10-site bilateral `bristle_touch` aimed-leg scratching (`T1`/`T2`/`T3`) with Corfas–Dudai habituation & dishabituation.
@@ -81,15 +81,15 @@ print(f"dist={step.distance_mm:.2f} mm  song={step.acoustic_db_at_b:.1f} dB  rec
 
 ---
 
-## 3 Connectome Presets (`SCHEMA v4`)
+## 3 Connectome Presets (`SCHEMA v5`)
 
 Scale seamlessly from rapid laptop prototyping to the entire single-animal `MaleCNS v1.0` nervous system:
 
 | Preset | Traced Neurons | `w_tri` CSR Edges | Optic Lobe & Circuit Coverage | Hardware Target | Best For |
 | :--- | ---: | ---: | :--- | :--- | :--- |
-| **`full_malecns`** | **164,587** | **7,733,297** *(+64,813 `Ort`)* | Native EM (`4,109` R1–R8 → `93,493` EM optic-lobe cells + `2,998` SWC 8-branch dendrites) | CUDA GPU (≥4 GB VRAM; `~1.11 GB` peak VRAM) | Publication-grade whole-CNS physiology, optogenetics, pharmacology, retinal-to-motor studies |
-| **`fast_75k`** *(default)* | **71,094** | **4,681,419** | Biophysical anisotropic retina (`5.2°`/`3.9°` + sex-specific love spot) → native `9,129` EM VPNs + full brain & VNC | Entry-level GPU or desktop CPU | Closed-loop RL, VR arenas, rapid multi-episode conditioning |
-| **`lite_6k`** | **9,075** | **329,760** | Complete canonical subcircuit retaining all visual `LC`/`MeTu`/`TuBu`, `ER1–6`, `LHON`, auditory `aPN1`/`vPN1`, MB/CX/LAL, and VNC CPG circuits | Any laptop CPU (~200+ sim-Hz) | Unit tests, starter examples, interactive game adapters & two-fly dyads in seconds |
+| **`full_malecns`** | **164,587** | **6,901,264** *(+64,804 `Ort`)* | Native EM (`4,109` R1–R8 → `93,493` EM optic-lobe cells + `2,998` SWC 8-branch dendrites) | CUDA GPU (≥4 GB VRAM; `~1.11 GB` peak VRAM) | Publication-grade whole-CNS physiology, optogenetics, pharmacology, retinal-to-motor studies |
+| **`fast_75k`** *(default)* | **71,111** | **4,054,053** | Biophysical anisotropic retina (`enable_male_love_spot=False` default, 2-row DRA) → native `9,129` EM VPNs + full brain & VNC (`H1`/`l-LNv`/`HBeyelet` rescued) | Entry-level GPU or desktop CPU | Closed-loop RL, VR arenas, rapid multi-episode conditioning |
+| **`lite_6k`** | **13,500** | **459,051** | Complete canonical subcircuit retaining all `2,635` intact MaleCNS ORNs, visual `LC`/`MeTu`/`TuBu` + calyx/LVIN, `ER1–6`, `LHON`, `aPN1`/`vPN1`, 15-comp MB/FBN, CX/FC2, and 15-lineage VNC CPG circuits | Any laptop CPU (~120+ sim-Hz) | Unit tests, starter examples, interactive game adapters & two-fly dyads in seconds |
 
 Inspect available presets and requirements at runtime with `from flynet import list_presets; print(list_presets())`.
 

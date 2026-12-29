@@ -205,19 +205,20 @@ def test_female_optic_lobe_dimorphism_and_zero_lc10a_courtship_boost(
     assert female_fly.sex == "female"
     assert male_fly.sex == "male"
     assert female_fly.vision_port.cfg.enable_male_love_spot is False
-    assert male_fly.vision_port.cfg.enable_male_love_spot is True
+    # v1.5.1: Authentic adult D. melanogaster lacks the Musca/Calliphora dorsal-frontal love spot in BOTH sexes
+    assert male_fly.vision_port.cfg.enable_male_love_spot is False
 
-    # Uniform equatorial ~4.6 deg optics in female vs ~3.2 deg dorsal-frontal acute zone in male
+    # Uniform equatorial ~4.6 deg optics in both female and male D. melanogaster
     fem_df, fem_eq = _measure_interommatidial_spacing(female_fly.vision_port)
     male_df, male_eq = _measure_interommatidial_spacing(male_fly.vision_port)
     assert fem_df == pytest.approx(4.6, abs=0.25)
     assert fem_eq == pytest.approx(4.6, abs=0.25)
     assert abs(fem_df - fem_eq) < 0.05
-    assert 3.0 <= male_df <= 3.6 and male_df < fem_df - 0.8
+    assert male_df == pytest.approx(4.6, abs=0.25)
     assert male_eq == pytest.approx(4.6, abs=0.25)
     assert float(female_fly.vision_port.love_spot_weight.max().item()) == 0.0
     assert float(female_fly.vision_port.facet_photon_gain.max().item()) == pytest.approx(1.0, abs=1e-6)
-    assert float(male_fly.vision_port.facet_photon_gain.max().item()) > 1.35
+    assert float(male_fly.vision_port.facet_photon_gain.max().item()) == pytest.approx(1.0, abs=1e-6)
 
     # Zero LC10a male courtship-chase boost in female vs strong p1_arousal boost in male
     eng = male_fly.engine

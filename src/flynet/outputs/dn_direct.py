@@ -414,19 +414,10 @@ class DirectDNNeuralInterfacePort:
 
         # Symmetric bilateral DNa01/DNa02 co-activation also contributes softly to forward drive
         bilateral_walk = min(turn_l, turn_r) * 0.45
-        # Westeinde et al. (Nature 2024): PFL2 -> DNa03 anti-goal slows forward walking & breaks 180-deg dead-zone into a U-turn!
-        u_anti = self._norm_rate(r.get("DN_antigoal", 0.0), scale_hz=45.0)
-        forward = float(
-            np.clip(
-                (fwd_dn + bilateral_walk - 0.70 * back_dn) * (1.0 - 0.85 * halt) * (1.0 - 0.62 * u_anti),
-                -0.5,
-                1.0,
-            )
-        )
+        # Direct descending-neuron linear readout (no hardcoded halt/anti-goal gates or U-turn symmetry breakers)
+        forward = float(np.clip(fwd_dn + bilateral_walk - 0.70 * back_dn, -0.5, 1.0))
         # Turn in [-1, +1]: <0 left (DN_turn_L), >0 right (DN_turn_R)
-        asym = turn_r - turn_l
-        anti_break = (0.48 * u_anti * (1.0 if asym >= 0.0 else -1.0)) if abs(asym) < 0.08 else 0.0
-        turn = float(np.clip(asym * (1.0 + 1.65 * u_anti) + anti_break, -1.0, 1.0))
+        turn = float(np.clip(turn_r - turn_l, -1.0, 1.0))
         lateral = float(np.clip(lat_r - lat_l, -1.0, 1.0))
 
         custom_out: dict[str, float] = {}

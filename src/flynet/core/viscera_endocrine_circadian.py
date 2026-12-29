@@ -76,11 +76,11 @@ _DESCENDING_SUPERCLASSES: Final[frozenset[str]] = frozenset({
 
 VISCERA_ENDOCRINE_CIRCADIAN_DEFAULTS: Final[dict[str, float]] = {
     "dt_ms": 1.0,
-    # 1. Crop & midgut visceral tank + Piezo ENS stretch (Pool 2014; Wang 2020)
-    "crop_capacity_nL": 1000.0,
-    "crop_rest_nL": 300.0,
-    "crop_stretch_thresh_nL": 450.0,
-    "crop_stretch_span_nL": 400.0,
+    # 1. Crop & midgut visceral tank + Piezo ENS stretch (adult D. melanogaster max ~250 nL; Pool 2014; Wang 2020)
+    "crop_capacity_nL": 250.0,
+    "crop_rest_nL": 120.0,
+    "crop_stretch_thresh_nL": 200.0,
+    "crop_stretch_span_nL": 50.0,
     "ingest_base_nL_per_s": 180.0,      # Baseline contact ingestion rate (nL/s)
     "mn9_pump_max_boost": 2.5,          # Cibarial/PER MN9 pumping amplification
     "mn9_pump_rate_ref_hz": 35.0,
@@ -1053,9 +1053,9 @@ class VisceraEndocrineCircadianEngine:
         self._pco2_head_kPa: float = 2.5
         self._pco2_thorax_kPa: float = 2.5
         self._pco2_abdomen_kPa: float = 2.5
-        self._spiracle_open: float = 0.06
-        self._spiracle_open_thorax: float = 0.06
-        self._spiracle_open_abdomen: float = 0.06
+        self._spiracle_open: float = 0.30
+        self._spiracle_open_thorax: float = 0.30
+        self._spiracle_open_abdomen: float = 0.30
         self._dgc_burst_flag: float = 0.0
         self._hindgut_fill: float = 0.15
         self._mating_drive: float = 0.35
@@ -1659,8 +1659,8 @@ class VisceraEndocrineCircadianEngine:
 
     @property
     def ct_max_effective_c(self) -> float:
-        """Dynamic acute `CTmax` spreading-depolarization threshold (`38.8 C` unprimed -> `~41.2 C` primed)."""
-        return float(38.8 + 2.4 * self._hsp70_level + 0.25 * max(0.0, self._ecdysone_20e - 0.12))
+        """Dynamic acute `CTmax` spreading-depolarization threshold (`38.8 C` unprimed -> `~39.5 C` primed; Sorensen 2001/2019)."""
+        return float(38.8 + 0.7 * self._hsp70_level + 0.25 * max(0.0, self._ecdysone_20e - 0.12))
 
     @property
     def ct_min_effective_c(self) -> float:
@@ -1930,11 +1930,8 @@ class VisceraEndocrineCircadianEngine:
 
     @property
     def leg_hydraulic_tone(self) -> float:
-        """Normalized hemolymph hydraulic extension support tone in `[0.0, 1.0]`."""
-        p = self.params
-        p_min = float(p["pressure_min_kPa"])
-        p_span = max(1e-6, float(p["pressure_max_kPa"]) - p_min)
-        return _clamp((self._hemolymph_pressure_kPa - p_min) / p_span, 0.0, 1.0)
+        """Neutral (`0.0`): adult *D. melanogaster* extends legs via muscles, not spider hydraulics."""
+        return 0.0
 
     @property
     def m_peak_activity(self) -> float:
@@ -2008,7 +2005,7 @@ class VisceraEndocrineCircadianEngine:
         self._glucose_head_mM = 3.0 * e
         self._glucose_thorax_mM = 3.0 * e
         self._glucose_abdomen_mM = 3.0 * e
-        # Coherent physical crop volume (`~300 nL` at h=0.45, `< 60 nL` starving, `> 520 nL` stuffed)
+        # Coherent physical crop volume (~120 nL at h=0.45, <25 nL starving, ~218 nL stuffed; adult max ~250 nL)
         crop_ref = float(self.params["crop_rest_nL"])
         self._crop_volume_nL = _clamp(
             crop_ref * (e / 0.55),
@@ -2243,9 +2240,9 @@ class VisceraEndocrineCircadianEngine:
         self._pco2_head_kPa = 2.5
         self._pco2_thorax_kPa = 2.5
         self._pco2_abdomen_kPa = 2.5
-        self._spiracle_open = 0.06
-        self._spiracle_open_thorax = 0.06
-        self._spiracle_open_abdomen = 0.06
+        self._spiracle_open = 0.30
+        self._spiracle_open_thorax = 0.30
+        self._spiracle_open_abdomen = 0.30
         self._dgc_burst_flag = 0.0
         self._hindgut_fill = 0.15
         self._mating_drive = 0.35
@@ -2560,7 +2557,7 @@ class VisceraEndocrineCircadianEngine:
         if hasattr(eng, "chill_coma_paralysis"):
             eng.chill_coma_paralysis = float(self._chill_coma_state)
 
-        # Sublethal heat-shock Hsp70 priming (36-37 C -> shifts acute CTmax +1.9..+2.4 C)
+        # Sublethal heat-shock Hsp70 priming (36-37 C -> shifts acute CTmax up to +0.7 C; Sorensen 2001/2019)
         if self._temp_thorax_c >= 30.0 or self._hsp70_level > 0.0:
             u_hsp = (
                 1.0 / (1.0 + math.exp(-(self._temp_thorax_c - 34.8) / 0.55))
@@ -2897,8 +2894,8 @@ class VisceraEndocrineCircadianEngine:
         dh44_tgt = self._midgut_hexose / (0.28 + self._midgut_hexose)
         self._dh44_activity = self._dh44_activity * math.exp(-dt_s / 1.5) + (1.0 - math.exp(-dt_s / 1.5)) * dh44_tgt
         if self._dh44_activity > 0.03:
+            # Drive DH44 caloric sensors only; PAM11 receives the signal via the real DH44 -> PAM11 3-hop path.
             g_exc_slots[2] = 1.85 * self._dh44_activity
-            g_exc_slots[3] = 1.65 * self._dh44_activity
             any_exc = True
 
         # Macronutrient homeostasis: Protein (CNMa + PPM1201 -> FB4) & Salt
@@ -3042,34 +3039,39 @@ class VisceraEndocrineCircadianEngine:
             else:
                 spir_a_tgt = _clamp(0.15 + 0.20 * min(1.0, u_fl_spir), 0.15, 0.38)
         else:
-            if self._dgc_burst_flag > 0.5:
-                if self._pco2_thorax_kPa <= 1.8 and self._po2_thorax_kPa >= 17.5:
-                    self._dgc_burst_flag = 0.0
-                spir_t_tgt = 0.78
+            # Adult D. melanogaster continuous / mild cyclic respiration (no ant/beetle 3-phase DGC closed hold!)
+            self._dgc_burst_flag = 0.0
+            cyclic_mod = 0.08 * math.sin(2.0 * math.pi * (self._sim_time_ms * 1e-3) / 4.0)
+            if (
+                self._pco2_thorax_kPa >= 4.2
+                or self._po2_thorax_kPa <= 6.5
+                or self._po2_head_kPa <= 6.5
+            ):
+                spir_t_tgt = 0.85
             else:
-                if (
-                    self._pco2_thorax_kPa >= 4.2
-                    or self._po2_thorax_kPa <= 6.5
-                    or self._po2_head_kPa <= 6.5
-                ):
-                    self._dgc_burst_flag = 1.0
-                    spir_t_tgt = 0.78
-                else:
-                    spir_t_tgt = 0.02 if self._po2_thorax_kPa > 9.0 else 0.10
+                spir_t_tgt = _clamp(
+                    0.32 + cyclic_mod + 0.25 * max(0.0, self._pco2_thorax_kPa - 2.0) / 2.2,
+                    0.22,
+                    0.85,
+                )
             if self._pco2_abdomen_kPa >= 4.2 or self._po2_abdomen_kPa <= 6.5:
-                spir_a_tgt = 0.75
+                spir_a_tgt = 0.78
             else:
-                spir_a_tgt = 0.02 if self._po2_abdomen_kPa > 9.0 else 0.10
+                spir_a_tgt = _clamp(
+                    0.28 + cyclic_mod + 0.20 * max(0.0, self._pco2_abdomen_kPa - 2.0) / 2.2,
+                    0.20,
+                    0.78,
+                )
 
         spir_alpha = min(1.0, dt_s / 0.12)
         self._spiracle_open_thorax = _clamp(
             self._spiracle_open_thorax + (spir_t_tgt - self._spiracle_open_thorax) * spir_alpha,
-            0.01,
+            0.15,
             1.0,
         )
         self._spiracle_open_abdomen = _clamp(
             self._spiracle_open_abdomen + (spir_a_tgt - self._spiracle_open_abdomen) * spir_alpha,
-            0.01,
+            0.15,
             1.0,
         )
         self._spiracle_open = 0.70 * self._spiracle_open_thorax + 0.30 * self._spiracle_open_abdomen
@@ -3233,7 +3235,7 @@ class VisceraEndocrineCircadianEngine:
                     g_inh_slots[1] = 0.55 * self._mating_refractory
                     any_inh = True
 
-        # Piezo ENS stretch mechanoreceptor signal (onset > 450 nL) & Hugin-RG excitation
+        # Piezo ENS stretch mechanoreceptor signal (onset > 200 nL) & Hugin-RG excitation
         crop_stretch = self._compute_crop_stretch()
         hugin_rg_d = self.hugin_rg_drive
         if crop_stretch > 1e-6:
@@ -3310,21 +3312,7 @@ class VisceraEndocrineCircadianEngine:
             g_exc_slots[14] = float(p["snpf_orn_g_exc_nS"]) * snpf_excess
             any_exc = True
 
-        # Hungry dNPF inhibits tonic MP1 (PPL101) brake; satiation restores MP1 brake
-        if self.ppl101_indices.numel() > 0:
-            g_inh_mp1 = float(p["dnpf_mp1_g_inh_nS"]) * self._dnpf_level
-            satiety_brake = _clamp(
-                0.65 * self._insulin_dilp + 0.35 * crop_stretch - 0.50 * self._dnpf_level,
-                0.0,
-                1.0,
-            )
-            g_exc_mp1 = float(p["satiety_mp1_g_exc_nS"]) * satiety_brake
-            if g_exc_mp1 > 1e-6:
-                g_exc_slots[15] = g_exc_mp1
-                any_exc = True
-            if g_inh_mp1 > 1e-6:
-                g_inh_slots[2] = g_inh_mp1
-                any_inh = True
+        # Hungry dNPF / dILP modulation onto PPL101 (MP1) is consolidated exclusively in neuropeptide_matrix.py.
 
         # Satiated state (high insulin_dilp + distended crop + Hugin) inhibits MN9 (MN_PER) feeding
         if self.mn9_indices.numel() > 0:

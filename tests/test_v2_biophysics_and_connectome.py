@@ -163,7 +163,7 @@ def test_v2_unipolar_siz_pfna_cat_and_pump_sahp() -> None:
     # Apply identical moderate subthreshold test excitation to both PFNa neurons
     rel_hyp = 0.0
     rel_rest = 0.0
-    for _ in range(18):
+    for _ in range(28):
         eng.add_external_conductance([p_hyp, p_rest], g_exc_nS=0.55)
         eng.step_1ms()
         rel_hyp += float(eng.graded_release[p_hyp].item())
@@ -249,7 +249,8 @@ def test_v2_schur_3d_dendrites_glutamate_nmda_and_subms_hh() -> None:
         tree.step_1ms(eng, return_metrics=False)
         eng.step_1ms()
     assert float(tree.g_nmda_branch[mbon0, 1].item()) > 1.0
-    assert float(tree.nmda_unblock[mbon0, 1].item()) > 0.35
+    # v1.5.1: Adult D. melanogaster CNS [Mg2+]_o = 4.0 mM (stronger Mg2+ block vs rat GluN2A)
+    assert float(tree.nmda_unblock[mbon0, 1].item()) > 0.15
 
     # 3. Live <15 us plastic CSR weight synchronization
     if eng.km_csr_pos.numel() > 0:

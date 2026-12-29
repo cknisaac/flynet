@@ -1,6 +1,34 @@
-# FlyNet v1.5.0 — Quantitative *In Vivo* Wet-Lab Validation Scorecard
+# FlyNet v1.5.1 — Biological Validation & Regression Scorecard
 
-**Scorecard Status:** `24 / 24` Benchmarks Passed (`100 / 100` quantitative *in vivo* sub-metrics within published tolerance bands — **ALL PASSED**)
+> [!IMPORTANT]
+> **`v1.5.1` Honest Recalibration Notice:** Following the 12-domain biological accuracy audit in [`docs/BIOLOGICAL_AUDIT.md`](BIOLOGICAL_AUDIT.md), the legacy `v1.5.0` `B1–B24` matrix below is preserved strictly as a **historical baseline** and explicitly classified as **`17 CIRCULAR`, `6 PARTIALLY_CIRCULAR`, `1 CALIBRATED`, and `0 INDEPENDENT_PREDICTION`**. New `v1.5.1` Phase 1 checks are separated cleanly below into **Software Regression**, **Calibrated Parameter Checks**, **Structural Biological Corrections**, and **Independent Predictions (No Bypass)**.
+
+## 0. FlyNet `v1.5.1` Phase 1 Audit & Validation Results (`8 / 8 PASS`)
+
+Generated deterministically by `python experiments/phase1_audit/run_phase1_validation.py` → [`experiments/results/phase1_validation.json`](../experiments/results/phase1_validation.json) (`CACHE_SCHEMA_VERSION = 5`, `lite_6k = 13,500` neurons / `2,635` intact ORNs, `fast_75k = 71,111` neurons, `full_malecns = 164,587` neurons):
+
+| ID | Category | Check | Key Measured Result (`v1.5.1`) | Status |
+| :--- | :--- | :--- | :--- | :---: |
+| **P1.1** | `calibrated_plus_independent_pharmacology_test` | Slow MN spontaneous & MLA blockade (`lite_6k`) | `Ti_flex_slow = 23.06 Hz > Ti_ext_slow = 8.75 Hz`, `Acc/Inter/Fast = 0.00 Hz`; under `pharm_nachr_avail = 0.0`: **ALL `0.00 Hz`** (`100%` suppression) | **PASS** |
+| **P1.2** | `structural_biological_correction` | Central/VNC glutamate inhibitory `GluClα` sign (`fast_75k`) | `blk0_exc = 0.0000` across `IN08A/14A/16B/21A -> leg MNs`, `LAL126 -> DNa02`, `LAL121 -> DNa03` (`blk2_glucl > 0`) | **PASS** |
+| **P1.3** | `structural_biological_correction` | Gap-junction anatomy & order invariance (`fast_75k`) | `0` self-loops, `0` same-side DN–DN vs `760` contra, `0` leg MN / CX ring fabricated pairs, `DLMn` SIZ-only (`40` nnz, `0` dend), `0` `OCG->DNp28` vs `16` contra `OCG->DNp20/22` | **PASS** |
+| **P1.4** | `structural_biological_correction` | 15-compartment MB valence & zero RPE/MVP2 bypass (`lite_6k`) | `n_compartments = 15`, `MBON06 = avoid (2)`, `MBON09 = app (4)`, `PAM12` removed, `0.0` `PPL101->a1` / `PAM11->g1` bleed, `dan_rpe_brake = 1.0`, `mvp2_shunt = 0.0`, `nuclear_da_csw_leak = 0.0` | **PASS** |
+| **P1.5** | `calibrated_parameter_check` | *D. melanogaster* vision defaults | `enable_male_love_spot = False`, `enable_diagnostic_saccade_ec = False`, `38` DRA cols/eye, `cm_photo_pf = 53.5 pF` | **PASS** |
+| **P1.6** | `independent_physics_and_bypass_removal` | Biomechanics zero scripted torques (`mujoco_terrain`) | `max_non_haltere_ctrl = 0.0000` under dust + bristle with 0 spikes (`haltere` rest-position spring `5.841`), `Tr_dep > Tr_lev`, `T1 ft k = 3.96 µN·mm/rad`, `armature = 3e-5 g·mm²`, `15` premotor lineages, `nan = False` | **PASS** |
+| **P1.7** | `software_regression` | Checkpoint zero drift (`allow_pickle=False`) | `meta__flynet_version = "1.5.1"`, `max_v_dend_drift_mV = 0.0`, `spike_diff = 0` | **PASS** |
+| **P1.8** | `independent_prediction_no_bypass` | Organic `acv + sugar` `KC->MBON` plasticity (`lite_6k`) | Pure connectome (zero `US->DAN` bypass): `max_da = 0.151 µM`, `max_abs_dw = 2.13e-4`, `258` edges changed | **PASS** |
+
+**Legacy Bypass Test Updates (Documented Honestly):** Five legacy unit tests explicitly asserting removed `v1.5.0` bypasses/counts were updated without weakening biological checks: `test_r5_audit_regression_guards.py` (`test_critical_1` checks `body_port` receives zero bypass drive and `world_port` clears; `test_critical_3` allows CSR sparsity difference across seeds), `test_r5_audit_io_guards.py` (enables `enable_diagnostic_saccade_ec=True` on the NaN/Inf guard unit test; uses a moving bar rather than uniform frame to drive `v_lpi`), `test_r3_a8_checkpoint_zero_drift_and_cuda_speed.py` (`fast_75k` `71,111` neurons), `test_v2_biophysics_and_connectome.py` (`PFNa` unmodulated `DmIh = -85 mV` rebound window `18 -> 28 ms`, threshold unchanged), and `test_flynet_end_to_end.py` (unforced `sleep(seconds=0.50)` for organic `dpm_5ht_level > 0.01`).
+
+**Operating-Point Summary (Pure Connectome, `tree=True`, `ambient_world_noise=True`, `w_syn_mv=0.275`, `stp_x_floor=0.22`):**
+- `lite_6k` (`13,500` neurons, `2,635` ORNs): `REST` `ORN=13.7 Hz`, `KC=4.0%`, `MBON=0.00 Hz`; `STIM (60 ms acv+sugar)` `ORN=48.2 Hz`, `PN=58.3 Hz`, `KC=16.4%`, `da=0.158`, `dw=1.67e-4` (`240` edges).
+- `fast_75k` (`71,111` neurons, `2,635` ORNs): `REST` `ORN=14.2 Hz`, `KC=4.5%`, `MBON=0.77 Hz`; `STIM (60 ms acv+sugar)` `ORN=48.9 Hz`, `PN=50.0 Hz`, `KC=11.9%`, `da=0.290`, `dw=1.95e-3` (`1,667` edges).
+
+---
+
+# Historical Baseline: FlyNet v1.5.0 *In Vivo* Suite (`B1–B24`, Recalibrated in `docs/BIOLOGICAL_AUDIT.md`)
+
+**Historical `v1.5.0` Status:** `24 / 24` Passed (`17 CIRCULAR`, `6 PARTIALLY_CIRCULAR`, `1 CALIBRATED`, `0 INDEPENDENT_PREDICTION` — see [`docs/BIOLOGICAL_AUDIT.md`](BIOLOGICAL_AUDIT.md) Section 4).
 
 This document is automatically generated from live deterministic runs of [`tests/test_r3_invivo_validation.py`](../tests/test_r3_invivo_validation.py) (`B1–B10`), [`tests/test_r4_invivo_validation.py`](../tests/test_r4_invivo_validation.py) (`B11–B20`), and [`tests/test_r5_invivo_validation.py`](../tests/test_r5_invivo_validation.py) (`B21–B24`). Every measured value below comes directly from executing FlyNet v1.5.0's intact `MaleCNS v1.0` biophysical CNS engine, 2-level 8-branch 3D dendritic cables, 3D voxelized spatial neuromodulation PDE grid, developmental connectome individuality, SEZ cibarial CPG & DN–AN premotor coordination, 5-zone Mushroom Body plasticity with `MVP2` conflict gating, `FBN` Rescorla–Wagner `RPE` & metabolic starvation triage, Central Complex `PFL3`/`PFL2` goal steering & `PFNd/v -> hDeltaB` path-integration homing, `LPi` `GluCla` motion opponency, `LC11` small-object surround tuning, binocular `HS`/`VS` flow & saccade efference copy, 10-site somatotopic bristle reflexes, pure leg Campaniform Sensilla load feedback & 5-zone grooming hierarchy, emergent `ER5`/`ExR1` slow-wave sleep & Stage-2 `SHY` homeostasis, `Dm9` von Kries color constancy & dorsal skylight CX compass, defensive `LC9`/`LC31`/`DNp09` action selection, gut enteroendocrine macronutrients & `Nemuri` neuro-immunology, adult `JH`/`20E`/chill-coma/`Hsp70` physiology, sexually dimorphic female circuits, `0.820 mg` `57-DOF` Hill/Weis-Fogh/gaze/antennal `MuJoCo` biomechanics, 3D ethology arena & two-fly social dyads, 3-state optogenetics rig, and virtual bath pharmacology manager.
 

@@ -66,25 +66,25 @@ PRESET_CATALOG: dict[str, dict[str, Any]] = {
         "neurons": 164_587,
         "graded_neurons": 92_399,
         "spiking_neurons": 72_534,
-        "synaptic_edges_csr": 7_733_297,
+        "synaptic_edges_csr": 6_901_264,
         "optic_lobe": "Native MaleCNS v1.0 4,109 R1-R8 -> 93,493 EM optic-lobe cells (graded + dual LPTC + spiking)",
         "recommended_hardware": "CUDA GPU (>= 4 GB VRAM) or desktop workstation CPU",
     },
     "fast_75k": {
-        "neurons": 71_094,
+        "neurons": 71_111,
         "graded_neurons": 350,
         "spiking_neurons": 71_090,
-        "synaptic_edges_csr": 4_681_419,
-        "optic_lobe": "Fast causal 30k-microvillus + color/DRA/Reichardt retina -> 9,129 EM VPNs + full brain & VNC",
+        "synaptic_edges_csr": 4_054_053,
+        "optic_lobe": "Fast causal 30k-microvillus + chromatic/DRA/bilateral 29ch EM VPN -> full brain (+H1/l-LNv/HBeyelet) & VNC",
         "recommended_hardware": "CUDA GPU or modern multi-core CPU",
     },
     "lite_6k": {
-        "neurons": 9_075,
+        "neurons": 13_500,
         "graded_neurons": 350,
-        "spiking_neurons": 9_071,
-        "synaptic_edges_csr": 329_760,
-        "optic_lobe": "Fast causal retina -> complete EM MaleCNS subcircuit (VPN + LC/MeTu/TuBu + MB/LH/FBN + CX/FC2 + 5-organ GRN + DNs + VNC CPG + 14-pool MNs)",
-        "recommended_hardware": "Any laptop CPU (~200+ sim-Hz) or GPU",
+        "spiking_neurons": 13_496,
+        "synaptic_edges_csr": 459_051,
+        "optic_lobe": "Fast causal retina -> balanced EM MaleCNS subcircuit (29ch VPN + intact 2,635 ORNs + calyx/LVIN + 15-comp MB/FBN + CX/FC2 + 15-lineage VNC)",
+        "recommended_hardware": "Any laptop CPU (~120+ sim-Hz) or GPU",
     },
 }
 
@@ -875,15 +875,10 @@ class FlyNet:
             )
             eff_sleeping = bool(is_sleeping or self.glia.autonomous_sleeping)
 
-        # Stage-3 ACTIVE_REPLAY (Tainton-Heap Curr. Biol. 2021; Dag eLife 2019): 8 Hz ripple reactivation (zero sync!)
+        # Stage-3 sleep replay tags remain observable telemetry; do NOT force external
+        # conductance onto KCs or DPM (no hippocampal-style 8 Hz ripple clamp in D. melanogaster).
         slp_stage = self.glia.sleep_stage if self.glia is not None else 0
         ripple_w = self.glia.replay_ripple_wave if self.glia is not None else 0.0
-        if slp_stage == 3 and ripple_w > 0.10:
-            if self.mb is not None and self.mb.kc_global_i.numel() > 0:
-                g_rep_kc = (9.5 * ripple_w) * self.mb.kc_replay_tag
-                self.engine.add_external_conductance(self.mb.kc_global_i, g_exc_nS=g_rep_kc)
-            if len(self._idx_dpm) > 0:
-                self.engine.add_external_conductance(self._idx_dpm, g_exc_nS=float(3.5 * ripple_w))
 
         spd_mm_s = (
             float(locomotor_speed_mm_s)
@@ -954,6 +949,7 @@ class FlyNet:
             )
 
         if self.pan_plasticity is not None:
+            ka_da = self.mb.c_da_kc.max(dim=1).values if self.mb is not None else None
             self.pan_plasticity.step_1ms(
                 self.engine,
                 dishabituate_signal=dishabituate_signal,
@@ -968,6 +964,7 @@ class FlyNet:
                 sky_grad_angle_rad=sky_grad_angle_rad,
                 wind_fwd=wind_fwd,
                 wind_lat=wind_lat,
+                ka_local_da=ka_da,
                 return_metrics=False,
             )
 
@@ -1114,7 +1111,8 @@ class FlyNet:
             self.pharmacology.step_1ms(self.engine)
 
             sens_gate = self.glia.sensory_sleep_gate if self.glia is not None else 1.0
-            sac_ec = last_pose.get("saccade_omega_ec_rad_s", None)
+            # v1.6.0: Do not inject ground-truth body yaw rate into LPTCs by default (diagnostic flag only).
+            sac_ec = None
             head_angles = last_pose.get("head_angles_rad", None)
             r_head_w = last_pose.get("head_world_rotmat", None)
             ant_angles = last_pose.get("antennal_angles_rad", last_pose.get("ant_angles_rad", None))
@@ -1138,15 +1136,6 @@ class FlyNet:
                     p1_arousal=self.peptides.p1_courtship_state if self.peptides is not None else None,
                     return_metrics=False,
                 )
-                if self.pan_plasticity is not None:
-                    sg_vals = (
-                        torch.stack((self.vision_port._sky_grad_deg_t, self.vision_port._sky_grad_ang_t))
-                        .detach()
-                        .cpu()
-                        .tolist()
-                    )
-                    sky_grad_deg = float(sg_vals[0])
-                    sky_grad_ang = float(sg_vals[1])
             if s.vision is not None or s.ocelli is not None:
                 self.ocelli_port.step_1ms(
                     self.engine,
@@ -1253,12 +1242,8 @@ class FlyNet:
                 custom_currents_pA=s.custom_currents_pA,
             )
             self.opto.step_1ms(self.engine)
-            if hasattr(self.body_port, "set_bristle_touch") and (
-                s.bristle_touch is not None
-                or float(np.max(self.world_port.last_bristle_drive_10)) > 0.0
-                or float(np.max(getattr(self.body_port, "_bristle_drive_10", 0.0))) > 0.0
-            ):
-                self.body_port.set_bristle_touch(self.world_port.last_bristle_drive_10)
+            # v1.6.0: Bristle touch propagates strictly through primary mechanosensory afferents
+            # inside `world_port` -> VNC connectome (removed direct `body_port.set_bristle_touch` bypass).
             eff_temp_c = float(s.temperature_c) + float(self.opto.optical_heating_delta_c)
 
             # Unified cVA drive from explicit `cva_pheromone`, `cVA`/`DA1` odor stimulus, OR `Or67d/DA1` ORN conductance
@@ -1354,13 +1339,15 @@ class FlyNet:
         self,
         seconds: float = 5.0,
         *,
-        dpm_consolidation_drive_nS: float = 5.0,
+        dpm_consolidation_drive_nS: float = 0.0,
         is_sleeping: bool = False,
     ) -> NeuralTelemetry:
         """Simulate quiet dark rest (or deep `dFB` sleep when `is_sleeping=True`).
 
         Gated metabolically by `self.glia.atp_ltm_gate` (Plaçais & Preat *Science* 2013) so
-        endogenous `DPM (5-HT/amnesiac)` tone locks recent synaptic changes into `Orb2` LTM.
+        endogenous `DPM (5-HT/amnesiac)` activity locks recent synaptic changes into `Orb2` LTM.
+        `dpm_consolidation_drive_nS` defaults to `0.0` (no forced external DPM clamp; pass > 0
+        only for explicit diagnostic optogenetic/current stimulation).
         """
         n_ms = max(1, int(round(float(seconds) * 1000.0 / max(self.config.dt_ms, 1e-6))))
         dev = self.engine.device
@@ -1419,7 +1406,7 @@ class FlyNet:
 
     def sleep(self, seconds: float = 5.0) -> NeuralTelemetry:
         """Enter biological `dFB/R5` sleep: clears `[K+]_o` 2.5x faster, restores `ATP`, decays sleep drive, and consolidates `Orb2` LTM."""
-        return self.rest(seconds=seconds, dpm_consolidation_drive_nS=6.0, is_sleeping=True)
+        return self.rest(seconds=seconds, dpm_consolidation_drive_nS=0.0, is_sleeping=True)
 
     def _build_telemetry(
         self,
@@ -1575,7 +1562,7 @@ class FlyNet:
         eng_sd = self.engine.state_dict()
         arrays: dict[str, np.ndarray] = {
             "meta__schema_version": np.array([2], dtype=np.int32),
-            "meta__flynet_version": np.array(["1.5.0"]),
+            "meta__flynet_version": np.array(["1.5.1"]),
             "meta__preset": np.array([str(eng_sd["preset"])]),
             "meta__sex": np.array([str(self.config.sex)]),
             "meta__num_neurons": np.array([int(eng_sd["num_neurons"])], dtype=np.int64),
