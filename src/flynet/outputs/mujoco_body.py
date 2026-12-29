@@ -1910,6 +1910,9 @@ class MuJoCoFlyBodyPort:
         self._cs_max_unload_rate_6 = np.full(6, 15.0, dtype=np.float64)
         self._cs_swing_release_6 = np.zeros(6, dtype=np.float64)
         self._cs_tr_fe_ti_3x6 = np.zeros((3, 6), dtype=np.float64)
+        self._cs_strain_dir_vec_6x2 = np.zeros((6, 2), dtype=np.float64)
+        self._hair_plate_6x2 = np.zeros((6, 2), dtype=np.float64)
+        self.php_gain = np.ones((6, 12), dtype=np.float64)
         self._cs_stance_reinforce_6 = np.zeros(6, dtype=np.float64)
         self._bristle_drive_10 = np.zeros(10, dtype=np.float64)
         self._bristle_fifo_25x10 = np.zeros((25, 10), dtype=np.float64)
@@ -2307,8 +2310,17 @@ class MuJoCoFlyBodyPort:
         self.stp_u = self._u0 + (self.stp_u - self._u0) * self._stp_fac_dec
         self.stp_r = 1.0 - (1.0 - self.stp_r) * self._stp_rec_dec
 
+        # Retrograde NMJ Presynaptic Homeostatic Plasticity (PHP; Gbb/BMP slow compensation)
+        # Tracks sustained postsynaptic GluRIIA deficit and scales quantal content [0.85, 1.40] with tau=60 s
+        _iia_mean = self.des_iia.mean(axis=2)
+        _target_php = np.clip(1.0 + 0.80 * (1.0 - _iia_mean), 0.85, 1.40)
+        self.php_gain = np.clip(
+            self.php_gain + (1.0 - math.exp(-1.0 / 60000.0)) * (_target_php - self.php_gain),
+            0.85,
+            1.40,
+        )
         oa_rel = 1.0 + _NMJ_PARAMS["oa_release_gain"] * oa
-        q_rel = self.stp_u * self.stp_r * incoming_6x12x3 * oa_rel
+        q_rel = self.stp_u * self.stp_r * incoming_6x12x3 * oa_rel * self.php_gain[:, :, None]
         # Continuous 20 ms EMA of tibia flexor/extensor S/I/F population firing rates (Hz per neuron)
         _ti_inst = (incoming_6x12x3[:, 2:4, :] / np.maximum(_POOL_NEFF[None, 2:4, :], 1.0)) * 1000.0
         _a_ti = 1.0 - math.exp(-1.0 / 20.0)
@@ -2408,13 +2420,18 @@ class MuJoCoFlyBodyPort:
         self._hill_l_norm[:] = l_norm
         self._hill_f_vel[:] = f_vel
 
+        # Angle-dependent femur-tibia apodeme lever arm r_ft(theta) in [0.50, 1.00]
+        r_ft_scale = np.clip(0.55 + 0.45 * np.cos(np.clip(q_ft, -1.2, 1.2)), 0.50, 1.00)
         act_weighted = (self.activation * self._tier_w[None, None, :] * f_len * f_vel).sum(axis=2) + f_pe
         self.muscle_torque_uNmm[:] = act_weighted * _MUSCLE_MAX_TORQUE_UNMM[None, :]
+        self.muscle_torque_uNmm[:, 2:4] *= r_ft_scale[:, None]
         self.muscle_force_uN[:] = self.muscle_torque_uNmm / _MUSCLE_LEVER_MM[None, :]
 
         # Bi-articular secondary joint torques use internal apodeme tension (torque / r_apo),
         # NOT external tarsal tip force (torque / r_tip)!
-        apodeme_force_uN = self.muscle_torque_uNmm / _APODEME_LEVER_MM[None, :]
+        r_apo_eff = np.broadcast_to(_APODEME_LEVER_MM[None, :], (6, 12)).copy()
+        r_apo_eff[:, 2:4] *= r_ft_scale[:, None]
+        apodeme_force_uN = self.muscle_torque_uNmm / np.maximum(r_apo_eff, 1e-6)
         self._biart_tau_ft[:] = apodeme_force_uN[:, 4] * _BIART_LTM_FTI_MM
         self._biart_tau_cxtr[:] = apodeme_force_uN[:, 2] * _BIART_TI_FLEX_CXTR_MM
 
@@ -2467,11 +2484,14 @@ class MuJoCoFlyBodyPort:
 
         tau_nl_cxtr = self._cxtr_k * ((self.rest_cxtr - self._rest0_cxtr) - _PASSIVE_CUTICLE["cxtr_alpha"] * (d_cxtr ** 3))
         tau_nl_ft = self._ft_k * ((self.rest_ft - self._rest0_ft) - _PASSIVE_CUTICLE["ft_alpha"] * (d_ft ** 3))
+        # Nonlinear cuticular resilin spring engaging beyond |q_ft| > 0.70 rad (elastic end-range recoil)
+        q_ft_ex = np.maximum(0.0, np.abs(q_ft) - 0.70)
+        tau_resilin_ft = -12.0 * np.sign(q_ft) * (q_ft_ex ** 3)
         tau_nl_ta = self._ta_k * ((self.rest_ta - self._rest0_ta) - _PASSIVE_CUTICLE["ta_alpha"] * (d_ta ** 3))
 
         self.data.qfrc_applied[:] = 0.0
         self.data.qfrc_applied[self._cxtr_v] = tau_nl_cxtr
-        self.data.qfrc_applied[self._ft_v] = tau_nl_ft
+        self.data.qfrc_applied[self._ft_v] = tau_nl_ft + tau_resilin_ft
         self.data.qfrc_applied[self._ta_v] = tau_nl_ta
 
         # Outer-12 deg exponential cuticular joint-capsule end-stops across all 42 leg DOFs
@@ -3684,12 +3704,17 @@ class MuJoCoFlyBodyPort:
         club_in = np.abs(qdot_ft) / 6.0 + np.abs(qddot_ft) / 300.0 + 1.35 * self.club_vibration_env
         club_p = club_in ** 1.1
         g[:, 4] = 2.20 * (club_p / (0.45 ** 1.1 + club_p))
-        # Ch 5: hp_cx (coxal hair-plate limit)
+        # Ch 5: hp_cx (coxal hair-plate limit + unidirectional positive pitch boost capped at 1.75 nS)
         thc_deg = np.degrees(q_thc_p) + 0.5 * np.abs(np.degrees(q_thc_y))
-        g[:, 5] = 1.75 / (1.0 + np.exp(-(thc_deg - 22.0) / 4.5))
-        # Ch 6: hp_tr (SNpp52 trochanteral hair-plate limit -> fires during upward swing levation, -cxtr_deg > 20 deg!)
-        cxtr_deg = np.degrees(q_cxtr - self._rest0_cxtr)
-        g[:, 6] = 1.75 / (1.0 + np.exp(-(-cxtr_deg - 20.0) / 5.0))
+        hp_cx_lim = np.clip((q_thc_p - 0.45) / 0.35, 0.0, 1.0)
+        g[:, 5] = np.clip(1.75 / (1.0 + np.exp(-(thc_deg - 22.0) / 4.5)) + 0.25 * hp_cx_lim, 0.0, 1.75)
+        # Ch 6: hp_tr (SNpp52 trochanteral hair-plate limit + upward swing levation boost capped at 1.75 nS)
+        cxtr_dev = q_cxtr - self._rest0_cxtr
+        cxtr_deg = np.degrees(cxtr_dev)
+        hp_tr_lim = np.clip((-cxtr_dev - 0.55) / 0.35, 0.0, 1.0)
+        self._hair_plate_6x2[:, 0] = hp_cx_lim
+        self._hair_plate_6x2[:, 1] = hp_tr_lim
+        g[:, 6] = np.clip(1.75 / (1.0 + np.exp(-(-cxtr_deg - 20.0) / 5.0)) + 0.25 * hp_tr_lim, 0.0, 1.75)
         # Ch 7: cs_load — 3-segment leg Campaniform Sensilla (TrCS, fCS, tiCS) matched to 0.820 mg stance loads
         # + Dallmann et al. (2017) unloading-rate transient u_ul (K_cs = 2.8 uN -> ~55-115 Hz tripod, <3 Hz air)
         self._cs_peak_force_6 = np.maximum(forces_uN, self._cs_peak_force_6 * math.exp(-1.0 / 120.0))
@@ -3719,6 +3744,15 @@ class MuJoCoFlyBodyPort:
         self._cs_tr_fe_ti_3x6[0] = c_tr
         self._cs_tr_fe_ti_3x6[1] = c_fe
         self._cs_tr_fe_ti_3x6[2] = u_ul
+        # Directional leg CS strain vector (axis 0: proximal-distal axial/shear, axis 1: FTi/CxTr net bending torque)
+        self._cs_strain_dir_vec_6x2[:, 0] = np.tanh((self.tarsal_shear_prox_uN + 0.5 * forces_uN) / 5.0)
+        self._cs_strain_dir_vec_6x2[:, 1] = np.tanh(
+            (
+                (self.muscle_torque_uNmm[:, 2] - self.muscle_torque_uNmm[:, 3])
+                + 0.5 * (self.muscle_torque_uNmm[:, 0] - self.muscle_torque_uNmm[:, 1])
+            )
+            / 15.0
+        )
         if self.enable_cs_feedback:
             s_cs_comb = 0.55 * s_tr + 0.30 * s_fe + 2.0 * u_ul
             g[:, 7] = 1.95 * (s_cs_comb / (2.8 + s_cs_comb))
@@ -3920,6 +3954,9 @@ class MuJoCoFlyBodyPort:
         body_pose["cs_tr_strain_6"] = self._cs_tr_fe_ti_3x6[0].astype(np.float32)
         body_pose["cs_fe_strain_6"] = self._cs_tr_fe_ti_3x6[1].astype(np.float32)
         body_pose["cs_ti_unload_6"] = self._cs_tr_fe_ti_3x6[2].astype(np.float32)
+        body_pose["cs_strain_dir_vec_6x2"] = self._cs_strain_dir_vec_6x2.astype(np.float32)
+        body_pose["hair_plate_6x2"] = self._hair_plate_6x2.astype(np.float32)
+        body_pose["nmj_php_gain_6x12"] = self.php_gain.astype(np.float32)
         body_pose["cs_stance_reinforce_6"] = self._cs_stance_reinforce_6.astype(np.float32)
         body_pose["bristle_scratch_leg_6"] = self._bristle_scratch_env_6.astype(np.float32)
         body_pose["labellum_contact_force_uN"] = float(self.labellum_contact_force_uN)
@@ -4352,6 +4389,9 @@ class MuJoCoFlyBodyPort:
             "cs_max_unload_rate_6": self._cs_max_unload_rate_6.copy(),
             "cs_swing_release_6": self._cs_swing_release_6.copy(),
             "cs_tr_fe_ti_3x6": self._cs_tr_fe_ti_3x6.copy(),
+            "cs_strain_dir_vec_6x2": self._cs_strain_dir_vec_6x2.copy(),
+            "hair_plate_6x2": self._hair_plate_6x2.copy(),
+            "php_gain": self.php_gain.copy(),
             "cs_feedback_enabled": np.array(int(self.enable_cs_feedback), dtype=np.int8),
             "bristle_drive_10": self._bristle_drive_10.copy(),
             "bristle_fifo_25x10": self._bristle_fifo_25x10.copy(),
@@ -4667,6 +4707,9 @@ class MuJoCoFlyBodyPort:
             ("_neck_mn_tau", "neck_mn_tau"),
             ("_prob_tgt_rad", "prob_tgt_rad"),
             ("_abd_tau", "abd_tau"),
+            ("php_gain", "php_gain"),
+            ("_cs_strain_dir_vec_6x2", "cs_strain_dir_vec_6x2"),
+            ("_hair_plate_6x2", "hair_plate_6x2"),
         ):
             if key in d:
                 getattr(self, attr)[:] = np.asarray(d[key], dtype=np.float64)

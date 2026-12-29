@@ -799,6 +799,9 @@ class HeadlessVNCMotorPort:
         self._cs_max_unload_rate_6 = np.full(6, 15.0, dtype=np.float64)
         self._cs_swing_release_6 = np.zeros(6, dtype=np.float64)
         self._cs_tr_fe_ti_3x6 = np.zeros((3, 6), dtype=np.float64)
+        self._cs_strain_dir_vec_6x2 = np.zeros((6, 2), dtype=np.float64)
+        self._hair_plate_6x2 = np.zeros((6, 2), dtype=np.float64)
+        self.php_gain = np.ones((6, 12), dtype=np.float64)
         self.g_mech_6x10 = np.zeros((6, 10), dtype=np.float64)
         self._sn_delay = np.zeros((ASCENDING_SN_DELAY_MS, 6, 10), dtype=np.float64)
 
@@ -965,8 +968,16 @@ class HeadlessVNCMotorPort:
         self.stp_u = _U0 + (self.stp_u - _U0) * self._stp_fac_dec
         self.stp_r = 1.0 - (1.0 - self.stp_r) * self._stp_rec_dec
 
+        # Retrograde NMJ Presynaptic Homeostatic Plasticity (PHP; Gbb/BMP slow compensation)
+        _iia_mean = self.des_iia.mean(axis=2)
+        _target_php = np.clip(1.0 + 0.80 * (1.0 - _iia_mean), 0.85, 1.40)
+        self.php_gain = np.clip(
+            self.php_gain + (1.0 - math.exp(-dt / 60000.0)) * (_target_php - self.php_gain),
+            0.85,
+            1.40,
+        )
         oa_rel = 1.0 + 0.28 * oa
-        q_rel = self.stp_u * self.stp_r * incoming_6x6x3 * oa_rel
+        q_rel = self.stp_u * self.stp_r * incoming_6x6x3 * oa_rel * self.php_gain[:, :, None]
         _ti_inst = (incoming_6x6x3[:, 2:4, :] / np.maximum(_POOL_NEFF[None, 2:4, :], 1.0)) * 1000.0
         _a_ti = 1.0 - math.exp(-dt / 20.0)
         self._ti_rate_ema += _a_ti * (_ti_inst - self._ti_rate_ema)
@@ -1003,7 +1014,9 @@ class HeadlessVNCMotorPort:
         f_len, f_vel, f_pe = self.compute_hill_scaling()
         act_iso = (self.activation * _TIER_W[None, None, :]).sum(axis=2)
         act_w = (self.activation * _TIER_W[None, None, :] * f_len[:, :, None] * f_vel).sum(axis=2) + f_pe
+        r_ft_scale = np.clip(0.55 + 0.45 * np.cos(np.clip(self._q_ft, -1.2, 1.2)), 0.50, 1.00)
         self.muscle_force_uN[:] = act_w * _MUSCLE_MAX_FORCE_UN[None, :]
+        self.muscle_force_uN[:, 2:4] *= r_ft_scale[:, None]
 
         # Pure Hill muscle force (no direct Python CS torque/force multipliers;
         # Campaniform Sensilla act strictly as sensory afferent drive on channel 7).
@@ -1023,7 +1036,10 @@ class HeadlessVNCMotorPort:
             v_arr[:] = (q_new - q_arr) / dt_s
             q_arr[:] = q_new
 
-        _upd_joint(self._q_ft, self._v_ft, np.clip((f[:, 2] - f[:, 3]) / 24.0, -0.95, 0.95))
+        # Nonlinear cuticular resilin spring engaging beyond |q_ft| > 0.70 rad
+        q_ft_ex = np.maximum(0.0, np.abs(self._q_ft) - 0.70)
+        f_resilin_ft = (-12.0 * np.sign(self._q_ft) * (q_ft_ex ** 3)) / max(float(_TIP_LEVER_MM[2]), 1e-6)
+        _upd_joint(self._q_ft, self._v_ft, np.clip(((f[:, 2] - f[:, 3]) + f_resilin_ft) / 24.0, -0.95, 0.95))
         _upd_joint(self._q_cxtr, self._v_cxtr, np.clip((f[:, 0] - f[:, 1]) / 36.0, -0.75, 0.75))
         _upd_joint(self._q_ta, self._v_ta, np.clip((f[:, 4] - f[:, 5]) / 26.0, -0.75, 0.75))
         _upd_joint(self._q_thc_y, self._v_thc_y, np.clip((f[:, 7] - f[:, 6]) / 26.0, -0.65, 0.65))
@@ -1072,9 +1088,13 @@ class HeadlessVNCMotorPort:
         club_p = club_in ** 1.1
         g[:, 4] = 2.20 * (club_p / (0.45 ** 1.1 + club_p))
         cx_deg = np.degrees(self._q_cxtr)
-        g[:, 5] = 1.75 / (1.0 + np.exp(-(np.abs(cx_deg) - 22.0) / 4.5))
+        hp_cx_lim = np.clip((self._q_thc_p - 0.45) / 0.35, 0.0, 1.0)
+        hp_tr_lim = np.clip((-self._q_cxtr - 0.55) / 0.35, 0.0, 1.0)
+        self._hair_plate_6x2[:, 0] = hp_cx_lim
+        self._hair_plate_6x2[:, 1] = hp_tr_lim
+        g[:, 5] = np.clip(1.75 / (1.0 + np.exp(-(np.abs(cx_deg) - 22.0) / 4.5)) + 0.25 * hp_cx_lim, 0.0, 1.75)
         # SNpp52 trochanteral hair plate fires on upward swing levation (-cx_deg > 20 deg)
-        g[:, 6] = 1.75 / (1.0 + np.exp(-(-cx_deg - 20.0) / 5.0))
+        g[:, 6] = np.clip(1.75 / (1.0 + np.exp(-(-cx_deg - 20.0) / 5.0)) + 0.25 * hp_tr_lim, 0.0, 1.75)
         # Ch 7: 3-segment leg Campaniform Sensilla (TrCS, fCS, tiCS) + unloading-rate transient (K_cs = 2.8 uN)
         self._cs_peak_force_6 = np.maximum(raw_load, self._cs_peak_force_6 * math.exp(-self.dt_ms / 120.0))
         neg_dfdt = np.maximum(0.0, -self._dfdt_uN_s)
@@ -1103,6 +1123,8 @@ class HeadlessVNCMotorPort:
         self._cs_tr_fe_ti_3x6[0] = c_tr
         self._cs_tr_fe_ti_3x6[1] = c_fe
         self._cs_tr_fe_ti_3x6[2] = u_ul
+        self._cs_strain_dir_vec_6x2[:, 0] = np.tanh((0.5 * raw_load + 0.25 * (f[:, 0] - f[:, 1])) / 5.0)
+        self._cs_strain_dir_vec_6x2[:, 1] = np.tanh((tau_ft_abs * np.sign(f[:, 2] - f[:, 3]) + 0.5 * tau_cxtr_pos) / 15.0)
         if self.enable_cs_feedback:
             s_cs_comb = 0.55 * s_tr + 0.30 * s_fe + 2.0 * u_ul
             g[:, 7] = 1.95 * (s_cs_comb / (2.8 + s_cs_comb))
@@ -1861,6 +1883,9 @@ class HeadlessVNCMotorPort:
             "cs_max_unload_rate_6": self._cs_max_unload_rate_6.copy(),
             "cs_swing_release_6": self._cs_swing_release_6.copy(),
             "cs_tr_fe_ti_3x6": self._cs_tr_fe_ti_3x6.copy(),
+            "cs_strain_dir_vec_6x2": self._cs_strain_dir_vec_6x2.copy(),
+            "hair_plate_6x2": self._hair_plate_6x2.copy(),
+            "php_gain": self.php_gain.copy(),
             "cs_feedback_enabled": np.array(int(self.enable_cs_feedback), dtype=np.int8),
             "g_mech_6x10": self.g_mech_6x10.copy(),
             "sn_delay": self._sn_delay.copy(),
@@ -1973,6 +1998,18 @@ class HeadlessVNCMotorPort:
             self._cs_tr_fe_ti_3x6[:] = np.asarray(d["cs_tr_fe_ti_3x6"], dtype=np.float64).reshape(3, 6)
         else:
             self._cs_tr_fe_ti_3x6.fill(0.0)
+        if "cs_strain_dir_vec_6x2" in d:
+            self._cs_strain_dir_vec_6x2[:] = np.asarray(d["cs_strain_dir_vec_6x2"], dtype=np.float64).reshape(6, 2)
+        else:
+            self._cs_strain_dir_vec_6x2.fill(0.0)
+        if "hair_plate_6x2" in d:
+            self._hair_plate_6x2[:] = np.asarray(d["hair_plate_6x2"], dtype=np.float64).reshape(6, 2)
+        else:
+            self._hair_plate_6x2.fill(0.0)
+        if "php_gain" in d:
+            self.php_gain[:] = np.asarray(d["php_gain"], dtype=np.float64).reshape(6, 12)
+        else:
+            self.php_gain.fill(1.0)
         if "cs_feedback_enabled" in d:
             self.enable_cs_feedback = bool(int(np.asarray(d["cs_feedback_enabled"]).item()) != 0)
         else:
