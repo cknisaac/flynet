@@ -1473,6 +1473,8 @@ def sync_tables_to_engine(
             ("n_fbi_edges", "fbi_csr_pos", "fbi_orig_w", "fbi_row_base_sum", "fbi_edge_post"),
             ("n_fbe_edges", "fbe_csr_pos", "fbe_orig_w", "fbe_row_base_sum", "fbe_edge_post"),
             ("n_ka_edges", "ka_csr_pos", "ka_orig_w", None, None),
+            ("n_op_edges", "op_csr_pos", "op_orig_w", None, None),
+            ("n_lal_edges", "lal_csr_pos", "lal_orig_w", None, None),
         ):
             if getattr(pan_plasticity, n_attr, 0) > 0:
                 new_orig = w_vals.index_select(0, getattr(pan_plasticity, pos_attr)).detach().clone().clamp_min_(0.0)

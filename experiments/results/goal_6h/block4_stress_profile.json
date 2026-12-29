@@ -1,0 +1,70 @@
+{
+  "version": "1.5.1",
+  "profiles": [
+    {
+      "preset": "lite_6k",
+      "body": "vnc_motor",
+      "device": "cuda",
+      "n_steps_5ms": 200,
+      "sim_ms_total": 1000,
+      "wall_s": 96.942,
+      "steps_per_sec": 2.06,
+      "sim_ms_per_sec": 10.32,
+      "peak_vram_mb": 170.1,
+      "nan_found": false
+    },
+    {
+      "preset": "lite_6k",
+      "body": "mujoco_treadmill",
+      "device": "cuda",
+      "n_steps_5ms": 200,
+      "sim_ms_total": 1000,
+      "wall_s": 105.763,
+      "steps_per_sec": 1.89,
+      "sim_ms_per_sec": 9.46,
+      "peak_vram_mb": 211.7,
+      "nan_found": false
+    },
+    {
+      "preset": "fast_75k",
+      "body": "vnc_motor",
+      "device": "cuda",
+      "n_steps_5ms": 100,
+      "sim_ms_total": 500,
+      "wall_s": 50.728,
+      "steps_per_sec": 1.97,
+      "sim_ms_per_sec": 9.86,
+      "peak_vram_mb": 737.7,
+      "nan_found": false
+    },
+    {
+      "preset": "fast_75k",
+      "body": "mujoco_treadmill",
+      "device": "cuda",
+      "n_steps_5ms": 50,
+      "sim_ms_total": 250,
+      "wall_s": 26.591,
+      "steps_per_sec": 1.88,
+      "sim_ms_per_sec": 9.4,
+      "peak_vram_mb": 976.3,
+      "nan_found": false
+    },
+    {
+      "preset": "full_malecns",
+      "body": "vnc_motor",
+      "device": "cuda",
+      "n_steps_5ms": 40,
+      "sim_ms_total": 200,
+      "wall_s": 15.405,
+      "steps_per_sec": 2.6,
+      "sim_ms_per_sec": 12.98,
+      "peak_vram_mb": 1123.4,
+      "nan_found": false
+    }
+  ],
+  "checkpoint_zero_drift": {
+    "cpu_v_dend_drift_mV": 0.0,
+    "cpu_leg_force_drift_uN": 0.0,
+    "passed": true
+  }
+}

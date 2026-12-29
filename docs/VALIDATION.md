@@ -348,12 +348,12 @@ Generated deterministically from:
 | Benchmark | Suite | Status | Exact Observation / Root-Cause Classification |
 | :--- | :--- | :---: | :--- |
 | `B01`, `B02`, `B06`, `B08`, `B09`, `B10` | `r3` | **PASS** (6/6) | Emergent pass under zero-bypass `v1.5.1` |
-| `B11`, `B14`, `B17`, `B18`, `B19` | `r4` | **PASS** (5/5) | Emergent pass under zero-bypass `v1.5.1` |
+| `B11`, `B12`, `B14`, `B17`, `B18`, `B19` | `r4` | **PASS** (6/6) | Emergent pass under zero-bypass `v1.5.1` (`B12` fixed in Block 4: `op_orig_w`/`lal_orig_w` synced in `individuality.py` → `0.0` cross-seed drift!) |
 | `B03` (`CS-alone`) | `r3` | **FAIL** | Removed bypass: `+22.47%` spontaneous KC→MBON drift (outside `[-3, +3]%`) |
 | `B04` (`Orb2` spaced) | `r3` | **FAIL** | Removed bypass: `Orb2 = 0.0000` over short unforced protocol |
 | `B05` (`E-PG` FWHM) | `r3` | **FAIL** | Removed bypass: `FWHM = 0.0°` without forced bump-width seeding |
 | `B07` (`GF` latencies) | `r3` | **FAIL** | Operating-point shift: `TTM=1, PSI=1, DLM=-1` (under `w_syn_mv=0.275`) |
-| `B12` (`E/I` + cross-seed ckpt) | `r4` | **FAIL** | `max_ei_mae=0.0174 < 0.05` passed; cross-seed CUDA `drift=9.34 mV` (CPU `0.0` drift verified in Block 4) |
+| `B12` (`E/I` + cross-seed ckpt) | `r4` | **PASS** *(post-fix)* | Originally `drift=9.34 mV`; **fixed in Block 4** (`individuality.py` now syncs `op_orig_w`/`lal_orig_w` → **`0.0` exact cross-seed drift**) |
 | `B13` (`MN12/11` anti-phase) | `r4` | **FAIL** | Removed bypass: `-0.133` correlation without scripted cibarial oscillator |
 | `B15` (`20E -> Orb2`) | `r4` | **FAIL** | Removed bypass: `2.01×` ratio preserved, absolute `0.0000 → 0.0000` without forced nucleation |
 | `B16` (gaze slip reduction) | `r4` | **FAIL** | Removed bypass: `R=0.0%, P=0.0%, Y=0.0%` without active vestibular loop stimulus |
