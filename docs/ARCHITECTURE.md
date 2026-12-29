@@ -282,6 +282,7 @@ When using `body="mujoco_treadmill"` or `body="mujoco_terrain"` (`mujoco_body.py
 ---
 
 - **All `LegPhysiology` Continuous Per-Leg Readout (`types.py`, `mujoco_body.py`, `vnc_motor.py`)**: Exposes continuous per-leg joint angles/velocities, `Ti_flex`/`Ti_ext` forces & net torque, S/I/F firing rates (`_ti_rate_ema`, saved/restored with `0.0` drift), ground force, `cs_load`, `feco_flex_activity`, and `muscle_fatigue` on `MotorOutput.leg_physiology` with **zero** virtual switches or thresholds inside `src/flynet/` (diagnostic switch fixture lives strictly in `experiments/phase2_motor/switch_fixture.py`).
+- **Circuit 6 VNC `aPKC`/`FoxP` Operant Motor Self-Learning (`pan_cns_plasticity.py`)**: Discovers `13,244` non-occupied excitatory `DN → VNC_IN / MN_6leg` edges and `375` leg MNs (`lite_6k`), updating 3-factor eligibility-gated synaptic multipliers (`op_mult ∈ [0.5, 2.2]`) and bounded intrinsic MN threshold offsets (`op_vth_offset ∈ [-4, +4] mV`) purely from endogenous `PAM`/`PPL1` activity (`foxp_knockout` toggle for double dissociation; additive `0.0`-drift checkpoint keys).
 
 ## 12. Multi-Scale Preset Architecture
 

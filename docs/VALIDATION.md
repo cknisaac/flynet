@@ -41,6 +41,13 @@ Executed strictly from retinal pixel frames (`vision=...`) on both `fast_75k` an
 - **`full_malecns` (`164,587`, native `R1–R8`):** VPN & visual KC repeat `cos=1.000`, L/R lat `+0.062 / -0.223`, direction `cos=0.743/0.725`, cross-stimulus `cos=0.636`, looming VPN-silenced drop **`-99.2%`** (`38.75 → 0.31 Hz`). Honest gaps: looming/receding ratio `1.01×`, distractor alignment `0.144`, transient-only `5 ms` `vis_kc`.
 - **Untrained Arbitrary Mapping Control:** Symmetric `T1_L−T1_R` (`+0.096 vs +0.098 µN` `fast_75k`; `+0.104 vs +0.123 µN` `full_malecns`) confirms learning is genuinely required.
 
+## 0d. FlyNet `v1.5.1` Phase 4 Biologically Grounded Learning Validation (`docs/LEARNING_VALIDATION.md`)
+
+Executed on `lite_6k` (CUDA, `N = 5` `individual_seed` flies) with Site 1 (`15`-comp `KC→MBON`) + Site 2 (`Circuit 6` VNC `aPKC`/`FoxP`, `13,244` `DN→VNC/MN` edges, `375` MNs) ([`learning_validation.json`](../experiments/results/phase4_learning/learning_validation.json)):
+- **Clean Double Dissociation:** `foxp_knockout` preserves MB `Δw = 2.13e-4` while abolishing `Circuit 6` `Δv_th = 0.0000`; `kc_mbon_frozen` preserves `Δv_th = 0.00672 mV` while abolishing MB `Δw = 0.0000`. `3-IY` abolishes both (`Δw = 0.0`, `Δv_th = 0.0`). Exact `0.0` checkpoint persistence.
+- **Passing Tasks:** Task 1 (`d=+4.77` MB, `d=+10.81` `Circuit 6`), Task 6 reversal (`d=+1.99`), Task 7 retention (`d=+8.65`), Task 8 generalization (`d=+6.32`).
+- **Honest Biological Blockers (Handed Directly to Block 2):** Short-horizon global `PAM`/`PPL1` arousal dominates yoked controls on Task 2 (`d=-6.70` vs yoked), Task 4 sustained hold fails (`d=-0.59`), and Sites 1+2 alone cannot solve arbitrary two-stimulus → two-leg discrimination (`Task 5 d=+0.17`, `Task 9 d=-0.13`) without lateralized `MBON/PFL → LAL/SMP → DN` (Site 3) gating & longer spaced horizons.
+
 ---
 
 # Historical Baseline: FlyNet v1.5.0 *In Vivo* Suite (`B1–B24`, Recalibrated in `docs/BIOLOGICAL_AUDIT.md`)

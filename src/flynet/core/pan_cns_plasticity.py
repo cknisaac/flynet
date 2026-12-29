@@ -152,6 +152,15 @@ PAN_CNS_PLASTICITY_DEFAULTS: Final[dict[str, float]] = {
     "ka_w_max": 1.25,
     "ka_k_ltd_s": 2.20,
     "ka_k_rec_s": 0.002,
+    # 6. VNC `aPKC`/`FoxP` Operant Motor Self-Learning (Brembs & Plendl 2008; Mendoza 2014; Ehweiner 2024)
+    "op_w_min": 0.50,
+    "op_w_max": 2.20,
+    "op_tau_elig_ms": 600.0,
+    "op_rate_half_hz": 18.0,
+    "op_k_syn_s": 0.85,
+    "op_k_vth_mv_s": 1.60,
+    "op_vth_max_mv": 4.0,
+    "op_k_decay_s": 0.0005,
     # Synaptic Homeostasis Hypothesis (SHY) slow-wave sleep renormalization
     "k_shy_sleep_s": 0.12,
     # Shared GPCR half-activation constant (aligned to MaleCNSEngine `gpcr_k_half = 0.35`!)
@@ -279,6 +288,17 @@ class PanCNSPlasticity:
         # 5. Mushroom Body `KC -> APL` `Dop2R`-gated associative LTD
         self.ka_r_pre = torch.zeros(self.n_ka_pre, dtype=dtype, device=dev)
         self.ka_mult = torch.ones(self.n_ka_edges, dtype=dtype, device=dev)
+
+        # 6. VNC `aPKC`/`FoxP` operant motor self-learning (`DN -> VNC_IN/MN_6leg` + MN intrinsic `v_th`)
+        self.enable_operant_vnc: bool = True
+        self.foxp_knockout: bool = False
+        self._q_op_elig = q_ms(params["op_tau_elig_ms"])
+        self.op_e_pre = torch.zeros(self.n_op_pre, dtype=dtype, device=dev)
+        self.op_e_post = torch.zeros(self.n_op_post, dtype=dtype, device=dev)
+        self.op_e_mn = torch.zeros(self.op_mn_global_i.numel(), dtype=dtype, device=dev)
+        self.op_mult = torch.ones(self.n_op_edges, dtype=dtype, device=dev)
+        self.op_vth_offset = torch.zeros(self.op_mn_global_i.numel(), dtype=dtype, device=dev)
+        self._last_op_valence: float = 0.0
 
         # Home-vector allocentric path-integration trace across `hDeltaB` / `FC2` columns
         self.home_vec_xy = torch.zeros(2, dtype=dtype, device=dev)
@@ -864,6 +884,20 @@ class PanCNSPlasticity:
         self.ka_pre_kc_loc = torch.tensor(ka_pre_kc_loc, dtype=torch.long, device=dev)
         self.ka_orig_w = w_vals.index_select(0, self.ka_csr_pos).detach().clone().clamp_min_(0.0) if self.n_ka_edges else torch.zeros(0, dtype=torch.float32, device=dev)
 
+        # --- Circuit 6: VNC `aPKC`/`FoxP` Operant Motor Self-Learning (`DN -> VNC_IN/MN_6leg` + MN `v_th`) ---
+        dn_op_mask = np.array([sc == "descending_neuron" for sc in scs], dtype=bool)
+        op_tgt_mask = vnc_in_mask | mn_mask
+        op_pos_np = np.where((~occupied) & (nt_block == 0) & dn_op_mask[pre_idx] & op_tgt_mask[post_idx])[0]
+        occupied[op_pos_np] = True
+        self.op_csr_pos, self.op_pre_global, self.op_post_global, self.op_edge_pre, self.op_edge_post = _build_compact_edge_table(
+            op_pos_np, pre_idx[op_pos_np], post_idx[op_pos_np], dev
+        )
+        self.n_op_edges = int(self.op_csr_pos.numel())
+        self.n_op_pre = int(self.op_pre_global.numel())
+        self.n_op_post = int(self.op_post_global.numel())
+        self.op_orig_w = w_vals.index_select(0, self.op_csr_pos).detach().clone().clamp_min_(0.0) if self.n_op_edges else torch.zeros(0, dtype=torch.float32, device=dev)
+        self.op_mn_global_i = torch.from_numpy(np.sort(np.unique(mn_np)).astype(np.int64)).to(device=dev, dtype=torch.long) if len(mn_np) > 0 else torch.zeros(0, dtype=torch.long, device=dev)
+
     @property
     def frozen(self) -> bool:
         return self._frozen
@@ -1019,16 +1053,24 @@ class PanCNSPlasticity:
             (self.n_fbi_edges, self.fbi_csr_pos, self.fbi_orig_w, self.fbi_mult),
             (self.n_fbe_edges, self.fbe_csr_pos, self.fbe_orig_w, self.fbe_mult),
             (self.n_ka_edges, self.ka_csr_pos, self.ka_orig_w, self.ka_mult),
+            (self.n_op_edges, self.op_csr_pos, self.op_orig_w, self.op_mult),
         )
         if callable(sync_fn):
             for cnt, pos, orig, mult in pairs:
                 if cnt > 0:
                     sync_fn(pos, orig * mult)
-            return
-        vals = eng.w_tri_gpu.values()
-        for cnt, pos, orig, mult in pairs:
-            if cnt > 0:
-                vals.index_copy_(0, pos, orig * mult)
+        else:
+            vals = eng.w_tri_gpu.values()
+            for cnt, pos, orig, mult in pairs:
+                if cnt > 0:
+                    vals.index_copy_(0, pos, orig * mult)
+        if self.op_mn_global_i.numel() > 0 and hasattr(eng, "v_th") and hasattr(eng, "_v_th_base"):
+            eng.v_th.index_copy_(
+                0,
+                self.op_mn_global_i,
+                eng._v_th_base.index_select(0, self.op_mn_global_i) + self.op_vth_offset.unsqueeze(1),
+            )
+        return
 
     @torch.no_grad()
     def reset_state(self, reset_weights: bool = True) -> None:
@@ -1047,6 +1089,9 @@ class PanCNSPlasticity:
         self.fbe_r_pre.zero_()
         self.fbe_r_post.zero_()
         self.ka_r_pre.zero_()
+        self.op_e_pre.zero_()
+        self.op_e_post.zero_()
+        self.op_e_mn.zero_()
         self.home_vec_xy.zero_()
         self.pfl_rates_3.zero_()
         self.pi_food_state.zero_()
@@ -1065,6 +1110,7 @@ class PanCNSPlasticity:
         self._last_cx_gate = float(self.params["cx_gate_base"])
         self._last_cx_gate_t = None
         self._last_fb_valence = 0.0
+        self._last_op_valence = 0.0
 
         if reset_weights:
             self.cx_mult.fill_(1.0)
@@ -1073,6 +1119,8 @@ class PanCNSPlasticity:
             self.fbi_mult.fill_(1.0)
             self.fbe_mult.fill_(1.0)
             self.ka_mult.fill_(1.0)
+            self.op_mult.fill_(1.0)
+            self.op_vth_offset.zero_()
             self._push_weights_to_engine(self._engine)
 
         self._refresh_metrics(updated=False)
@@ -1335,6 +1383,11 @@ class PanCNSPlasticity:
             self.fbe_r_post.mul_(self._q_fb_trace).add_(self._sample_activity(sp_1d, gr_1d, self.fbe_post_global), alpha=(1.0 - self._q_fb_trace) * rs)
         if self.n_ka_edges > 0:
             self.ka_r_pre.mul_(self._q_fb_trace).add_(sp_1d.index_select(0, self.ka_pre_global), alpha=(1.0 - self._q_fb_trace) * rs)
+        if self.n_op_edges > 0:
+            self.op_e_pre.mul_(self._q_op_elig).add_(self._sample_activity(sp_1d, gr_1d, self.op_pre_global), alpha=(1.0 - self._q_op_elig) * rs)
+            self.op_e_post.mul_(self._q_op_elig).add_(self._sample_activity(sp_1d, gr_1d, self.op_post_global), alpha=(1.0 - self._q_op_elig) * rs)
+        if self.op_mn_global_i.numel() > 0:
+            self.op_e_mn.mul_(self._q_op_elig).add_(sp_1d.index_select(0, self.op_mn_global_i), alpha=(1.0 - self._q_op_elig) * rs)
 
         self._step_count += 1
         do_update = (not self._frozen) and (self._step_count % self.update_interval_ms == 0)
@@ -1546,6 +1599,29 @@ class PanCNSPlasticity:
                     self.ka_mult.add_(dm_ka)
             self.ka_mult.add_(p["ka_k_rec_s"] * (1.0 - self.ka_mult) * dt_s).clamp_(kmin, kmax)
 
+        # 6. VNC `aPKC`/`FoxP` Operant Motor Self-Learning (3-factor `DN -> VNC_IN/MN` + MN intrinsic `v_th`).
+        #    Strictly causal: uses ONLY decaying activity eligibility traces and endogenous PAM/PPL1 valence
+        #    (ZERO target action, target limb, desired timing, or explicit RPE signal!).
+        r_op = r_val
+        self._last_op_valence = r_op
+        if self.enable_operant_vnc and (not self.foxp_knockout):
+            op_half = p["op_rate_half_hz"]
+            omin, omax = p["op_w_min"], p["op_w_max"]
+            vlim = p["op_vth_max_mv"]
+            if abs(r_op) > 0.03:
+                if self.n_op_edges > 0:
+                    up = self.op_e_pre / (self.op_e_pre + op_half)
+                    uo = self.op_e_post / (self.op_e_post + op_half)
+                    elig = up.index_select(0, self.op_edge_pre) * uo.index_select(0, self.op_edge_post)
+                    hr_op = (omax - self.op_mult) if r_op > 0.0 else (self.op_mult - omin)
+                    self.op_mult.add_(p["op_k_syn_s"] * r_op * elig * hr_op.clamp_min(0.0) * dt_s).clamp_(omin, omax)
+                if self.op_mn_global_i.numel() > 0:
+                    u_mn = self.op_e_mn / (self.op_e_mn + op_half)
+                    # Reward lowers v_th of recently active MNs; punishment raises v_th (bounded +-4 mV)
+                    self.op_vth_offset.add_(-p["op_k_vth_mv_s"] * r_op * u_mn * dt_s).clamp_(-vlim, vlim)
+            if self.n_op_edges > 0 and p["op_k_decay_s"] > 0.0:
+                self.op_mult.add_(p["op_k_decay_s"] * (1.0 - self.op_mult) * dt_s).clamp_(omin, omax)
+
     @staticmethod
     def _vec_stats(t: torch.Tensor) -> tuple[float, float, float, float]:
         if t.numel() == 0:
@@ -1588,6 +1664,9 @@ class PanCNSPlasticity:
             "fb_valence": float(self._last_fb_valence),
             "kc_apl_mult_mean": ka_mean,
             "kc_apl_mult_min": ka_min,
+            "op_mult_mean": float(self.op_mult.mean().item()) if self.n_op_edges > 0 else 1.0,
+            "op_vth_abs_max_mv": float(self.op_vth_offset.abs().max().item()) if self.op_mn_global_i.numel() > 0 else 0.0,
+            "op_valence": float(self._last_op_valence),
             "frozen": 1.0 if self._frozen else 0.0,
             "updated": 1.0 if updated else 0.0,
         }
@@ -1663,6 +1742,11 @@ class PanCNSPlasticity:
             "fbe_mult": self.fbe_mult.detach().cpu().clone(),
             "ka_r_pre": self.ka_r_pre.detach().cpu().clone(),
             "ka_mult": self.ka_mult.detach().cpu().clone(),
+            "op_e_pre": self.op_e_pre.detach().cpu().clone(),
+            "op_e_post": self.op_e_post.detach().cpu().clone(),
+            "op_e_mn": self.op_e_mn.detach().cpu().clone(),
+            "op_mult": self.op_mult.detach().cpu().clone(),
+            "op_vth_offset": self.op_vth_offset.detach().cpu().clone(),
             "home_vec_xy": self.home_vec_xy.detach().cpu().clone(),
             "pfl_rates_3": self.pfl_rates_3.detach().cpu().clone(),
             "pi_food_state": self.pi_food_state.detach().cpu().clone(),
@@ -1681,6 +1765,11 @@ class PanCNSPlasticity:
                 [self.n_cx_edges, self.n_al_edges, self.n_vnc_edges, self.n_fbi_edges, self.n_fbe_edges, self.n_ka_edges],
                 dtype=torch.int64,
             ),
+            "meta_op_flags": torch.tensor(
+                [self.n_op_edges, 1 if self.enable_operant_vnc else 0, 1 if self.foxp_knockout else 0],
+                dtype=torch.int64,
+            ),
+            "meta_last_op_valence": torch.tensor([self._last_op_valence], dtype=torch.float64),
         }
 
     @torch.no_grad()
@@ -1704,6 +1793,14 @@ class PanCNSPlasticity:
         self.pi_food_state.zero_()
         self._cx_bump_seeded = False
         self._wind_ref_rad = None
+        self.op_e_pre.zero_()
+        self.op_e_post.zero_()
+        self.op_e_mn.zero_()
+        self.op_mult.fill_(1.0)
+        self.op_vth_offset.zero_()
+        self.enable_operant_vnc = True
+        self.foxp_knockout = False
+        self._last_op_valence = 0.0
         self.cx_rng.manual_seed(self._cx_seed)
         self._last_cx_gate_t = None
 
@@ -1714,7 +1811,9 @@ class PanCNSPlasticity:
             "vnc_r_pre", "vnc_ca_mn", "vnc_mult",
             "fbi_r_pre", "fbi_r_post", "fbi_mult",
             "fbe_r_pre", "fbe_r_post", "fbe_mult",
-            "ka_r_pre", "ka_mult", "home_vec_xy", "pfl_rates_3", "pi_food_state",
+            "ka_r_pre", "ka_mult",
+            "op_e_pre", "op_e_post", "op_e_mn", "op_mult", "op_vth_offset",
+            "home_vec_xy", "pfl_rates_3", "pi_food_state",
         )
         for name in tensor_names:
             if name not in state:
@@ -1746,6 +1845,13 @@ class PanCNSPlasticity:
         if "meta_cx_rng_state" in state:
             rng_st = state["meta_cx_rng_state"].detach().to(device="cpu", dtype=torch.uint8).contiguous()
             self.cx_rng.set_state(rng_st)
+        if "meta_op_flags" in state:
+            opf = state["meta_op_flags"].detach().cpu().tolist()
+            if len(opf) >= 3:
+                self.enable_operant_vnc = bool(opf[1] != 0)
+                self.foxp_knockout = bool(opf[2] != 0)
+        if "meta_last_op_valence" in state:
+            self._last_op_valence = float(state["meta_last_op_valence"].detach().cpu().reshape(-1)[0].item())
 
         self._push_weights_to_engine(self._engine)
         self._refresh_metrics(updated=False)

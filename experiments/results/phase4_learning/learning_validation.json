@@ -1,0 +1,331 @@
+{
+  "version": "1.5.1",
+  "phase": "phase4_biologically_grounded_learning",
+  "preset": "lite_6k",
+  "device": "cuda",
+  "seeds": [
+    11,
+    23,
+    37,
+    53,
+    71
+  ],
+  "runtime_s": 2531.88,
+  "task1_and_7_controls": {
+    "task": "Task1_cue_reinforcement_and_7_controls",
+    "mb_mean_abs_dw": {
+      "intact": {
+        "n": 5,
+        "mean": 0.000213,
+        "std": 4.5e-05,
+        "ci95_lo": 0.000174,
+        "ci95_hi": 0.000252,
+        "cohen_d_vs_zero": 4.773
+      },
+      "plasticity_disabled": {
+        "n": 5,
+        "mean": 0.0,
+        "std": 0.0,
+        "ci95_lo": 0.0,
+        "ci95_hi": 0.0,
+        "cohen_d_vs_zero": 0.0
+      },
+      "shuffled_reinforcement": {
+        "n": 5,
+        "mean": 0.000214,
+        "std": 4.4e-05,
+        "ci95_lo": 0.000176,
+        "ci95_hi": 0.000252,
+        "cohen_d_vs_zero": 4.893
+      },
+      "yoked_reinforcement": {
+        "n": 5,
+        "mean": 0.000409,
+        "std": 6.5e-05,
+        "ci95_lo": 0.000352,
+        "ci95_hi": 0.000466,
+        "cohen_d_vs_zero": 6.308
+      },
+      "unpaired": {
+        "n": 5,
+        "mean": 0.000223,
+        "std": 4e-05,
+        "ci95_lo": 0.000187,
+        "ci95_hi": 0.000258,
+        "cohen_d_vs_zero": 5.5
+      },
+      "da_ablation_3iy": {
+        "n": 5,
+        "mean": 0.0,
+        "std": 0.0,
+        "ci95_lo": 0.0,
+        "ci95_hi": 0.0,
+        "cohen_d_vs_zero": 0.0
+      },
+      "foxp_knockout": {
+        "n": 5,
+        "mean": 0.000213,
+        "std": 4.5e-05,
+        "ci95_lo": 0.000174,
+        "ci95_hi": 0.000252,
+        "cohen_d_vs_zero": 4.773
+      },
+      "kc_mbon_frozen": {
+        "n": 5,
+        "mean": 0.0,
+        "std": 0.0,
+        "ci95_lo": 0.0,
+        "ci95_hi": 0.0,
+        "cohen_d_vs_zero": 0.0
+      },
+      "disconnected_sensory": {
+        "n": 5,
+        "mean": 0.000214,
+        "std": 4.1e-05,
+        "ci95_lo": 0.000178,
+        "ci95_hi": 0.00025,
+        "cohen_d_vs_zero": 5.211
+      }
+    },
+    "op_max_abs_dvth_mv": {
+      "intact": {
+        "n": 5,
+        "mean": 0.006723,
+        "std": 0.000622,
+        "ci95_lo": 0.006178,
+        "ci95_hi": 0.007269,
+        "cohen_d_vs_zero": 10.807
+      },
+      "plasticity_disabled": {
+        "n": 5,
+        "mean": 0.0,
+        "std": 0.0,
+        "ci95_lo": 0.0,
+        "ci95_hi": 0.0,
+        "cohen_d_vs_zero": 0.0
+      },
+      "shuffled_reinforcement": {
+        "n": 5,
+        "mean": 0.007028,
+        "std": 0.000664,
+        "ci95_lo": 0.006446,
+        "ci95_hi": 0.00761,
+        "cohen_d_vs_zero": 10.588
+      },
+      "yoked_reinforcement": {
+        "n": 5,
+        "mean": 0.007006,
+        "std": 0.000917,
+        "ci95_lo": 0.006203,
+        "ci95_hi": 0.00781,
+        "cohen_d_vs_zero": 7.641
+      },
+      "unpaired": {
+        "n": 5,
+        "mean": 0.006738,
+        "std": 0.000652,
+        "ci95_lo": 0.006166,
+        "ci95_hi": 0.007309,
+        "cohen_d_vs_zero": 10.331
+      },
+      "da_ablation_3iy": {
+        "n": 5,
+        "mean": 0.0,
+        "std": 0.0,
+        "ci95_lo": 0.0,
+        "ci95_hi": 0.0,
+        "cohen_d_vs_zero": 0.0
+      },
+      "foxp_knockout": {
+        "n": 5,
+        "mean": 0.0,
+        "std": 0.0,
+        "ci95_lo": 0.0,
+        "ci95_hi": 0.0,
+        "cohen_d_vs_zero": 0.0
+      },
+      "kc_mbon_frozen": {
+        "n": 5,
+        "mean": 0.006722,
+        "std": 0.000623,
+        "ci95_lo": 0.006176,
+        "ci95_hi": 0.007268,
+        "cohen_d_vs_zero": 10.792
+      },
+      "disconnected_sensory": {
+        "n": 5,
+        "mean": 0.00686,
+        "std": 0.000694,
+        "ci95_lo": 0.006252,
+        "ci95_hi": 0.007468,
+        "cohen_d_vs_zero": 9.888
+      }
+    },
+    "valence_shift": {
+      "intact": {
+        "n": 5,
+        "mean": 0.022054,
+        "std": 0.008003,
+        "ci95_lo": 0.015039,
+        "ci95_hi": 0.029068,
+        "cohen_d_vs_zero": 2.756
+      },
+      "plasticity_disabled": {
+        "n": 5,
+        "mean": 0.0,
+        "std": 0.0,
+        "ci95_lo": 0.0,
+        "ci95_hi": 0.0,
+        "cohen_d_vs_zero": 0.0
+      },
+      "shuffled_reinforcement": {
+        "n": 5,
+        "mean": 0.015869,
+        "std": 0.011977,
+        "ci95_lo": 0.005371,
+        "ci95_hi": 0.026367,
+        "cohen_d_vs_zero": 1.325
+      },
+      "yoked_reinforcement": {
+        "n": 5,
+        "mean": 0.030854,
+        "std": 0.005456,
+        "ci95_lo": 0.026072,
+        "ci95_hi": 0.035637,
+        "cohen_d_vs_zero": 5.655
+      },
+      "unpaired": {
+        "n": 5,
+        "mean": 0.023072,
+        "std": 0.00795,
+        "ci95_lo": 0.016103,
+        "ci95_hi": 0.030041,
+        "cohen_d_vs_zero": 2.902
+      },
+      "da_ablation_3iy": {
+        "n": 5,
+        "mean": 0.022054,
+        "std": 0.008003,
+        "ci95_lo": 0.015039,
+        "ci95_hi": 0.029068,
+        "cohen_d_vs_zero": 2.756
+      },
+      "foxp_knockout": {
+        "n": 5,
+        "mean": 0.022054,
+        "std": 0.008003,
+        "ci95_lo": 0.015039,
+        "ci95_hi": 0.029068,
+        "cohen_d_vs_zero": 2.756
+      },
+      "kc_mbon_frozen": {
+        "n": 5,
+        "mean": 0.0,
+        "std": 0.0,
+        "ci95_lo": 0.0,
+        "ci95_hi": 0.0,
+        "cohen_d_vs_zero": 0.0
+      },
+      "disconnected_sensory": {
+        "n": 5,
+        "mean": 0.022054,
+        "std": 0.008003,
+        "ci95_lo": 0.015039,
+        "ci95_hi": 0.029068,
+        "cohen_d_vs_zero": 2.756
+      }
+    },
+    "effect_vs_disabled_mb": 6.749,
+    "effect_vs_3iy_mb": 6.749,
+    "effect_vs_foxp_op": 15.283,
+    "double_dissociation": {
+      "foxp_ko_preserves_mb_dw": 0.00021254094899632038,
+      "foxp_ko_abolishes_op_dvth": 0.0,
+      "kc_mbon_frozen_preserves_op_dvth": 0.006722277868539095,
+      "kc_mbon_frozen_abolishes_mb_dw": 0.0
+    }
+  },
+  "tasks2_to_9_and_causality": {
+    "Task2_single_leg_acquisition_uN": {
+      "n": 5,
+      "mean": 0.251688,
+      "std": 0.023747,
+      "ci95_lo": 0.230874,
+      "ci95_hi": 0.272503,
+      "cohen_d_vs_zero": 10.599
+    },
+    "Task2_yoked_control_uN": {
+      "n": 5,
+      "mean": 0.559525,
+      "std": 0.060458,
+      "ci95_lo": 0.506531,
+      "ci95_hi": 0.612519,
+      "cohen_d_vs_zero": 9.255
+    },
+    "Task2_cohen_d_vs_yoked": -6.702,
+    "Task3_cs_minus_discrimination": {
+      "n": 5,
+      "mean": 0.046889,
+      "std": 0.042941,
+      "ci95_lo": 0.00925,
+      "ci95_hi": 0.084529,
+      "cohen_d_vs_zero": 1.092
+    },
+    "Task4_sustained_hold_delta": {
+      "n": 5,
+      "mean": -0.15,
+      "std": 0.252763,
+      "ci95_lo": -0.371556,
+      "ci95_hi": 0.071556,
+      "cohen_d_vs_zero": -0.593
+    },
+    "Task5_two_stim_two_leg_interaction_uN": {
+      "n": 5,
+      "mean": 0.012189,
+      "std": 0.074075,
+      "ci95_lo": -0.05274,
+      "ci95_hi": 0.077119,
+      "cohen_d_vs_zero": 0.165
+    },
+    "Task6_reversal_delta_uN": {
+      "n": 5,
+      "mean": 0.051479,
+      "std": 0.025937,
+      "ci95_lo": 0.028744,
+      "ci95_hi": 0.074214,
+      "cohen_d_vs_zero": 1.985
+    },
+    "Task7_retention_no_us_delta_uN": {
+      "n": 5,
+      "mean": 0.22224,
+      "std": 0.025687,
+      "ci95_lo": 0.199724,
+      "ci95_hi": 0.244756,
+      "cohen_d_vs_zero": 8.652
+    },
+    "Task8_generalization_shifted_delta_uN": {
+      "n": 5,
+      "mean": 0.247478,
+      "std": 0.039166,
+      "ci95_lo": 0.213148,
+      "ci95_hi": 0.281808,
+      "cohen_d_vs_zero": 6.319
+    },
+    "Task9_independent_timing_delta_uN": {
+      "n": 5,
+      "mean": -0.009043,
+      "std": 0.070653,
+      "ci95_lo": -0.070973,
+      "ci95_hi": 0.052887,
+      "cohen_d_vs_zero": -0.128
+    },
+    "causality_proofs": {
+      "t1l_dvth_after_task2_mv": -0.00548,
+      "t1r_dvth_after_task2_mv": -0.00524,
+      "t1l_force_trained_uN": 0.2784,
+      "t1l_force_after_rollback_uN": 0.3371,
+      "t1l_force_after_mn_silencing_uN": 0.226,
+      "checkpoint_op_vth_max_diff": 0.0
+    }
+  }
+}
