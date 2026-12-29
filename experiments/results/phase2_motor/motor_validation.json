@@ -1,0 +1,639 @@
+{
+  "version": "1.5.1",
+  "phase": "phase2_independent_motor_validation",
+  "preset": "fast_75k",
+  "device": "cuda",
+  "body": "mujoco_treadmill",
+  "rest_baseline": {
+    "T1_L": {
+      "ft_deg": 15.44248256669642,
+      "flex_uN": 0.8193870315367481,
+      "ext_uN": 0.03879182597612382
+    },
+    "T2_L": {
+      "ft_deg": 2.4091780578938393,
+      "flex_uN": 0.739229107537021,
+      "ext_uN": 0.08729883204403016
+    },
+    "T1_R": {
+      "ft_deg": 8.146479834450798,
+      "flex_uN": 0.5751829127089436,
+      "ext_uN": 0.026695897474518684
+    },
+    "T2_R": {
+      "ft_deg": 3.5778170898622768,
+      "flex_uN": 0.7595543430288066,
+      "ext_uN": 0.03963804226688411
+    },
+    "T3_L": {
+      "ft_deg": 10.01230397973986,
+      "flex_uN": 1.2099693287695046,
+      "ext_uN": 0.019217486145063068
+    },
+    "T3_R": {
+      "ft_deg": 12.82273985368058,
+      "flex_uN": 1.1522269965198146,
+      "ext_uN": 0.034573946401098364
+    }
+  },
+  "stage_a_single_mn": {
+    "Ti_flex_slow": {
+      "mn_idx": 62275,
+      "peak_ft_disp_deg": 15.873,
+      "peak_force_uN": 2.678,
+      "max_off_target_disp_deg": 138.142
+    },
+    "Ti_flex_intermediate": {
+      "mn_idx": 57272,
+      "peak_ft_disp_deg": 15.873,
+      "peak_force_uN": 3.342,
+      "max_off_target_disp_deg": 138.142
+    },
+    "Ti_flex_fast": {
+      "mn_idx": 54489,
+      "peak_ft_disp_deg": 15.873,
+      "peak_force_uN": 5.446,
+      "max_off_target_disp_deg": 138.142
+    },
+    "Ti_ext_slow": {
+      "mn_idx": 49810,
+      "peak_ft_disp_deg": 15.873,
+      "peak_force_uN": 2.768,
+      "max_off_target_disp_deg": 138.142
+    },
+    "Ti_ext_fast": {
+      "mn_idx": 61531,
+      "peak_ft_disp_deg": 15.873,
+      "peak_force_uN": 3.566,
+      "max_off_target_disp_deg": 138.142
+    },
+    "monotonic_force_order": true,
+    "passed": true
+  },
+  "stage_b_mn_pool_antagonist": {
+    "flex_only": {
+      "peak_flex_disp_deg": 26.024,
+      "signed_peak_deg": 26.024,
+      "half_recovery_ms": 34.0
+    },
+    "flex_then_ext": {
+      "peak_flex_disp_deg": 25.911,
+      "signed_peak_deg": 25.911,
+      "half_recovery_ms": 28.0
+    },
+    "passed": true
+  },
+  "stage_c_premotor_in": {
+    "03A": {
+      "n_cells": 94,
+      "base_flex_hz": 4.44,
+      "stim_flex_hz": 87.78,
+      "delta_flex_hz": 83.33,
+      "base_ext_hz": 0.0,
+      "stim_ext_hz": 91.67,
+      "delta_ext_hz": 91.67
+    },
+    "04B": {
+      "n_cells": 92,
+      "base_flex_hz": 4.44,
+      "stim_flex_hz": 72.22,
+      "delta_flex_hz": 67.78,
+      "base_ext_hz": 0.0,
+      "stim_ext_hz": 141.67,
+      "delta_ext_hz": 141.67
+    },
+    "20A": {
+      "n_cells": 130,
+      "base_flex_hz": 4.44,
+      "stim_flex_hz": 64.44,
+      "delta_flex_hz": 60.0,
+      "base_ext_hz": 0.0,
+      "stim_ext_hz": 133.33,
+      "delta_ext_hz": 133.33
+    },
+    "13A": {
+      "n_cells": 71,
+      "base_flex_hz": 144.44,
+      "stim_flex_hz": 136.67,
+      "delta_flex_hz": -7.78,
+      "base_ext_hz": 141.67,
+      "stim_ext_hz": 116.67,
+      "delta_ext_hz": -25.0
+    },
+    "13B": {
+      "n_cells": 73,
+      "base_flex_hz": 144.44,
+      "stim_flex_hz": 144.44,
+      "delta_flex_hz": 0.0,
+      "base_ext_hz": 141.67,
+      "stim_ext_hz": 141.67,
+      "delta_ext_hz": 0.0
+    },
+    "09A": {
+      "n_cells": 83,
+      "base_flex_hz": 144.44,
+      "stim_flex_hz": 138.89,
+      "delta_flex_hz": -5.56,
+      "base_ext_hz": 141.67,
+      "stim_ext_hz": 141.67,
+      "delta_ext_hz": 0.0
+    },
+    "19A": {
+      "n_cells": 79,
+      "base_flex_hz": 144.44,
+      "stim_flex_hz": 140.0,
+      "delta_flex_hz": -4.44,
+      "base_ext_hz": 141.67,
+      "stim_ext_hz": 116.67,
+      "delta_ext_hz": -25.0
+    },
+    "08A": {
+      "n_cells": 53,
+      "base_flex_hz": 144.44,
+      "stim_flex_hz": 142.22,
+      "delta_flex_hz": -2.22,
+      "base_ext_hz": 141.67,
+      "stim_ext_hz": 116.67,
+      "delta_ext_hz": -25.0
+    },
+    "14A": {
+      "n_cells": 78,
+      "base_flex_hz": 144.44,
+      "stim_flex_hz": 144.44,
+      "delta_flex_hz": 0.0,
+      "base_ext_hz": 141.67,
+      "stim_ext_hz": 141.67,
+      "delta_ext_hz": 0.0
+    },
+    "16B": {
+      "n_cells": 75,
+      "base_flex_hz": 144.44,
+      "stim_flex_hz": 134.44,
+      "delta_flex_hz": -10.0,
+      "base_ext_hz": 141.67,
+      "stim_ext_hz": 108.33,
+      "delta_ext_hz": -33.33
+    },
+    "21A": {
+      "n_cells": 66,
+      "base_flex_hz": 144.44,
+      "stim_flex_hz": 138.89,
+      "delta_flex_hz": -5.56,
+      "base_ext_hz": 141.67,
+      "stim_ext_hz": 150.0,
+      "delta_ext_hz": 8.33
+    }
+  },
+  "stage_d_unilateral_t1l_dns": [
+    {
+      "target_leg": "T1_L",
+      "dn_ids": [
+        607
+      ],
+      "inject_proprio": true,
+      "peak_flex_force_delta_uN": 4.706,
+      "peak_ft_disp_deg": 7.742,
+      "hold_mean_force_delta_uN": 0.276,
+      "hold_std_force_delta_uN": 0.619,
+      "peak_off_target_force_uN": 3.798,
+      "off_target_ratio": 0.807,
+      "off_target_by_leg_uN": {
+        "T2_L": 1.727,
+        "T1_R": 1.544,
+        "T2_R": 3.119,
+        "T3_L": 1.256,
+        "T3_R": 3.798
+      },
+      "fatigue_rest": 0.0847,
+      "fatigue_end_hold": 0.0805,
+      "fatigue_end_recovery": 0.0484,
+      "switch_diag": {
+        "false_activations_pre": 4,
+        "onset_latency_ms": 13.0,
+        "release_latency_ms": 65.0,
+        "hold_fraction": 0.37,
+        "n_on_events": 9
+      },
+      "cell_type": "DNge036",
+      "si_connectome": 0.995
+    },
+    {
+      "target_leg": "T1_L",
+      "dn_ids": [
+        41003
+      ],
+      "inject_proprio": true,
+      "peak_flex_force_delta_uN": 4.651,
+      "peak_ft_disp_deg": 15.773,
+      "hold_mean_force_delta_uN": 0.164,
+      "hold_std_force_delta_uN": 0.761,
+      "peak_off_target_force_uN": 6.844,
+      "off_target_ratio": 1.471,
+      "off_target_by_leg_uN": {
+        "T2_L": 3.453,
+        "T1_R": 1.645,
+        "T2_R": 6.844,
+        "T3_L": 2.097,
+        "T3_R": 3.799
+      },
+      "fatigue_rest": 0.0847,
+      "fatigue_end_hold": 0.0552,
+      "fatigue_end_recovery": 0.041,
+      "switch_diag": {
+        "false_activations_pre": 4,
+        "onset_latency_ms": 14.0,
+        "release_latency_ms": null,
+        "hold_fraction": 0.24333333333333335,
+        "n_on_events": 6
+      },
+      "cell_type": "DNg97",
+      "si_connectome": 0.822
+    },
+    {
+      "target_leg": "T1_L",
+      "dn_ids": [
+        2445
+      ],
+      "inject_proprio": true,
+      "peak_flex_force_delta_uN": 2.898,
+      "peak_ft_disp_deg": 6.566,
+      "hold_mean_force_delta_uN": -0.258,
+      "hold_std_force_delta_uN": 0.13,
+      "peak_off_target_force_uN": 0.272,
+      "off_target_ratio": 0.094,
+      "off_target_by_leg_uN": {
+        "T2_L": 0.113,
+        "T1_R": 0.0,
+        "T2_R": 0.272,
+        "T3_L": 0.0,
+        "T3_R": 0.0
+      },
+      "fatigue_rest": 0.0847,
+      "fatigue_end_hold": 0.0447,
+      "fatigue_end_recovery": 0.0469,
+      "switch_diag": {
+        "false_activations_pre": 5,
+        "onset_latency_ms": 18.0,
+        "release_latency_ms": null,
+        "hold_fraction": 0.09666666666666666,
+        "n_on_events": 6
+      },
+      "cell_type": "DNg54",
+      "si_connectome": 0.984
+    },
+    {
+      "target_leg": "T1_L",
+      "dn_ids": [
+        1332
+      ],
+      "inject_proprio": true,
+      "peak_flex_force_delta_uN": 4.338,
+      "peak_ft_disp_deg": 10.383,
+      "hold_mean_force_delta_uN": -0.314,
+      "hold_std_force_delta_uN": 0.064,
+      "peak_off_target_force_uN": 0.272,
+      "off_target_ratio": 0.063,
+      "off_target_by_leg_uN": {
+        "T2_L": 0.134,
+        "T1_R": 0.0,
+        "T2_R": 0.272,
+        "T3_L": 0.0,
+        "T3_R": 0.0
+      },
+      "fatigue_rest": 0.0847,
+      "fatigue_end_hold": 0.0422,
+      "fatigue_end_recovery": 0.0441,
+      "switch_diag": {
+        "false_activations_pre": 4,
+        "onset_latency_ms": 14.0,
+        "release_latency_ms": null,
+        "hold_fraction": 0.12333333333333334,
+        "n_on_events": 5
+      },
+      "cell_type": "DNg101",
+      "si_connectome": 0.942
+    },
+    {
+      "target_leg": "T1_L",
+      "dn_ids": [
+        1271
+      ],
+      "inject_proprio": true,
+      "peak_flex_force_delta_uN": 1.389,
+      "peak_ft_disp_deg": 3.645,
+      "hold_mean_force_delta_uN": -0.328,
+      "hold_std_force_delta_uN": 0.038,
+      "peak_off_target_force_uN": 0.272,
+      "off_target_ratio": 0.196,
+      "off_target_by_leg_uN": {
+        "T2_L": 0.272,
+        "T1_R": 0.0,
+        "T2_R": 0.272,
+        "T3_L": 0.0,
+        "T3_R": 0.0
+      },
+      "fatigue_rest": 0.0847,
+      "fatigue_end_hold": 0.0436,
+      "fatigue_end_recovery": 0.0456,
+      "switch_diag": {
+        "false_activations_pre": 5,
+        "onset_latency_ms": 18.0,
+        "release_latency_ms": null,
+        "hold_fraction": 0.04,
+        "n_on_events": 6
+      },
+      "cell_type": "DNge043",
+      "si_connectome": 0.937
+    },
+    {
+      "target_leg": "T1_L",
+      "dn_ids": [
+        40728
+      ],
+      "inject_proprio": true,
+      "peak_flex_force_delta_uN": 1.416,
+      "peak_ft_disp_deg": 3.261,
+      "hold_mean_force_delta_uN": -0.329,
+      "hold_std_force_delta_uN": 0.035,
+      "peak_off_target_force_uN": 0.718,
+      "off_target_ratio": 0.507,
+      "off_target_by_leg_uN": {
+        "T2_L": 0.718,
+        "T1_R": 0.0,
+        "T2_R": 0.272,
+        "T3_L": 0.0,
+        "T3_R": 0.0
+      },
+      "fatigue_rest": 0.0847,
+      "fatigue_end_hold": 0.0437,
+      "fatigue_end_recovery": 0.044,
+      "switch_diag": {
+        "false_activations_pre": 5,
+        "onset_latency_ms": 24.0,
+        "release_latency_ms": null,
+        "hold_fraction": 0.03666666666666667,
+        "n_on_events": 6
+      },
+      "cell_type": "DNge061",
+      "si_connectome": 0.998
+    },
+    {
+      "target_leg": "T1_L",
+      "dn_ids": [
+        3240
+      ],
+      "inject_proprio": true,
+      "peak_flex_force_delta_uN": 3.023,
+      "peak_ft_disp_deg": 7.501,
+      "hold_mean_force_delta_uN": 0.173,
+      "hold_std_force_delta_uN": 0.757,
+      "peak_off_target_force_uN": 7.643,
+      "off_target_ratio": 2.528,
+      "off_target_by_leg_uN": {
+        "T2_L": 5.86,
+        "T1_R": 1.63,
+        "T2_R": 7.643,
+        "T3_L": 5.11,
+        "T3_R": 3.302
+      },
+      "fatigue_rest": 0.0847,
+      "fatigue_end_hold": 0.0592,
+      "fatigue_end_recovery": 0.0415,
+      "switch_diag": {
+        "false_activations_pre": 5,
+        "onset_latency_ms": 22.0,
+        "release_latency_ms": null,
+        "hold_fraction": 0.27,
+        "n_on_events": 8
+      },
+      "cell_type": "DNge100",
+      "si_connectome": 0.996
+    },
+    {
+      "target_leg": "T1_L",
+      "dn_ids": [
+        2083
+      ],
+      "inject_proprio": true,
+      "peak_flex_force_delta_uN": 1.602,
+      "peak_ft_disp_deg": 8.587,
+      "hold_mean_force_delta_uN": 0.052,
+      "hold_std_force_delta_uN": 0.401,
+      "peak_off_target_force_uN": 12.398,
+      "off_target_ratio": 7.74,
+      "off_target_by_leg_uN": {
+        "T2_L": 1.42,
+        "T1_R": 0.0,
+        "T2_R": 12.398,
+        "T3_L": 3.456,
+        "T3_R": 0.022
+      },
+      "fatigue_rest": 0.0847,
+      "fatigue_end_hold": 0.077,
+      "fatigue_end_recovery": 0.0427,
+      "switch_diag": {
+        "false_activations_pre": 5,
+        "onset_latency_ms": 241.0,
+        "release_latency_ms": null,
+        "hold_fraction": 0.07,
+        "n_on_events": 6
+      },
+      "cell_type": "DNge148",
+      "si_connectome": 0.768
+    }
+  ],
+  "stage_d_best_dn": {
+    "target_leg": "T1_L",
+    "dn_ids": [
+      1332
+    ],
+    "inject_proprio": true,
+    "peak_flex_force_delta_uN": 4.338,
+    "peak_ft_disp_deg": 10.383,
+    "hold_mean_force_delta_uN": -0.314,
+    "hold_std_force_delta_uN": 0.064,
+    "peak_off_target_force_uN": 0.272,
+    "off_target_ratio": 0.063,
+    "off_target_by_leg_uN": {
+      "T2_L": 0.134,
+      "T1_R": 0.0,
+      "T2_R": 0.272,
+      "T3_L": 0.0,
+      "T3_R": 0.0
+    },
+    "fatigue_rest": 0.0847,
+    "fatigue_end_hold": 0.0422,
+    "fatigue_end_recovery": 0.0441,
+    "switch_diag": {
+      "false_activations_pre": 4,
+      "onset_latency_ms": 14.0,
+      "release_latency_ms": null,
+      "hold_fraction": 0.12333333333333334,
+      "n_on_events": 5
+    },
+    "cell_type": "DNg101",
+    "si_connectome": 0.942
+  },
+  "stage_d_repetition_sweep": {
+    "f_max_hz": 0,
+    "by_freq": {
+      "1Hz": {
+        "n_expected": 5,
+        "n_detected_on": 11,
+        "peak_force_delta_uN": 4.777,
+        "faithful_1to1": false
+      },
+      "2Hz": {
+        "n_expected": 5,
+        "n_detected_on": 8,
+        "peak_force_delta_uN": 3.517,
+        "faithful_1to1": false
+      },
+      "4Hz": {
+        "n_expected": 5,
+        "n_detected_on": 10,
+        "peak_force_delta_uN": 3.535,
+        "faithful_1to1": false
+      },
+      "6Hz": {
+        "n_expected": 5,
+        "n_detected_on": 9,
+        "peak_force_delta_uN": 3.41,
+        "faithful_1to1": false
+      },
+      "8Hz": {
+        "n_expected": 5,
+        "n_detected_on": 8,
+        "peak_force_delta_uN": 3.41,
+        "faithful_1to1": false
+      },
+      "10Hz": {
+        "n_expected": 5,
+        "n_detected_on": 8,
+        "peak_force_delta_uN": 3.41,
+        "faithful_1to1": false
+      },
+      "12Hz": {
+        "n_expected": 5,
+        "n_detected_on": 7,
+        "peak_force_delta_uN": 3.41,
+        "faithful_1to1": false
+      }
+    }
+  },
+  "stage_d_no_proprioception": {
+    "target_leg": "T1_L",
+    "dn_ids": [
+      1332
+    ],
+    "inject_proprio": false,
+    "peak_flex_force_delta_uN": 3.031,
+    "peak_ft_disp_deg": 14.618,
+    "hold_mean_force_delta_uN": -0.308,
+    "hold_std_force_delta_uN": 0.074,
+    "peak_off_target_force_uN": 0.226,
+    "off_target_ratio": 0.075,
+    "off_target_by_leg_uN": {
+      "T2_L": 0.15,
+      "T1_R": 0.0,
+      "T2_R": 0.226,
+      "T3_L": 0.0,
+      "T3_R": 0.0
+    },
+    "fatigue_rest": 0.0545,
+    "fatigue_end_hold": 0.0394,
+    "fatigue_end_recovery": 0.0404,
+    "switch_diag": {
+      "false_activations_pre": 0,
+      "onset_latency_ms": 13.0,
+      "release_latency_ms": null,
+      "hold_fraction": 0.12666666666666668,
+      "n_on_events": 1
+    }
+  },
+  "stage_e_causal_ablations": {
+    "intact": 4.338,
+    "ablate_target_dn": 1.411,
+    "ablate_premotor_03A_04B_20A": 3.867,
+    "ablate_t1l_flex_mn_pool": -0.624,
+    "ablate_feco_cs_feedback": 3.031
+  },
+  "stage_f_crosstalk_6x6": {
+    "T1_L": {
+      "cell_type": "DNge036",
+      "dn_idx": 607,
+      "peak_force_uN_by_leg": {
+        "T1_L": 4.706,
+        "T2_L": 1.727,
+        "T1_R": 1.544,
+        "T2_R": 3.119,
+        "T3_L": 1.256,
+        "T3_R": 3.798
+      },
+      "off_target_ratio": 0.807
+    },
+    "T1_R": {
+      "cell_type": "DNg97",
+      "dn_idx": 3247,
+      "peak_force_uN_by_leg": {
+        "T1_L": 0.438,
+        "T2_L": 2.401,
+        "T1_R": 2.835,
+        "T2_R": 7.477,
+        "T3_L": 1.166,
+        "T3_R": 0.382
+      },
+      "off_target_ratio": 2.638
+    },
+    "T2_L": {
+      "cell_type": "DNge073",
+      "dn_idx": 1517,
+      "peak_force_uN_by_leg": {
+        "T1_L": 0.0,
+        "T2_L": 3.88,
+        "T1_R": 0.0,
+        "T2_R": 0.272,
+        "T3_L": 0.0,
+        "T3_R": 0.0
+      },
+      "off_target_ratio": 0.07
+    },
+    "T3_L": {
+      "cell_type": "DNg14",
+      "dn_idx": 1939,
+      "peak_force_uN_by_leg": {
+        "T1_L": 0.0,
+        "T2_L": 0.134,
+        "T1_R": 0.0,
+        "T2_R": 0.272,
+        "T3_L": 10.02,
+        "T3_R": 0.0
+      },
+      "off_target_ratio": 0.027
+    }
+  },
+  "stage_f_bilateral_t1": {
+    "simultaneous": {
+      "peak_T1_L_uN": 4.685,
+      "peak_T1_R_uN": 2.639
+    },
+    "staggered": {
+      "T1_L_diag": {
+        "false_activations_pre": 2,
+        "onset_latency_ms": 12.0,
+        "release_latency_ms": 4.0,
+        "hold_fraction": 0.5933333333333334,
+        "n_on_events": 5
+      },
+      "T1_R_diag": {
+        "false_activations_pre": 1,
+        "onset_latency_ms": 15.0,
+        "release_latency_ms": null,
+        "hold_fraction": 0.22,
+        "n_on_events": 2
+      },
+      "peak_T1_L_uN": 4.716,
+      "peak_T1_R_uN": 2.493
+    }
+  }
+}

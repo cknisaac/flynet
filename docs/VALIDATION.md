@@ -24,6 +24,16 @@ Generated deterministically by `python experiments/phase1_audit/run_phase1_valid
 - `lite_6k` (`13,500` neurons, `2,635` ORNs): `REST` `ORN=13.7 Hz`, `KC=4.0%`, `MBON=0.00 Hz`; `STIM (60 ms acv+sugar)` `ORN=48.2 Hz`, `PN=58.3 Hz`, `KC=16.4%`, `da=0.158`, `dw=1.67e-4` (`240` edges).
 - `fast_75k` (`71,111` neurons, `2,635` ORNs): `REST` `ORN=14.2 Hz`, `KC=4.5%`, `MBON=0.77 Hz`; `STIM (60 ms acv+sugar)` `ORN=48.9 Hz`, `PN=50.0 Hz`, `KC=11.9%`, `da=0.290`, `dw=1.95e-3` (`1,667` edges).
 
+## 0b. FlyNet `v1.5.1` Phase 2 Independent Motor Validation (`docs/MOTOR_CIRCUITS.md`)
+
+Executed on `fast_75k` (CUDA) + `mujoco_treadmill` with zero scripted torques and zero direct MN stimulation in Stages D–F ([`motor_validation.json`](../experiments/results/phase2_motor/motor_validation.json)):
+- **Stage A (Single MN):** `PASS` (`Ti_flex` force `S=2.68 < I=3.34 < F=5.45 µN`).
+- **Stage B (MN Pool + Antagonist Release):** `PASS` (`25.91°` flexion, **`28.0 ms`** active half-recovery).
+- **Stage C (Premotor Hemilineages):** `100%` correct signs (`03A/04B/20A` exc `+60..+142 Hz`; `08A/16B` `GluClα` inh `-2..-33 Hz`; `09A/13A/19A` GABA inh `-4..-25 Hz`).
+- **Stage D (Unilateral `T1_L` DNs):** **`DNg101`** (`10.38°`, `+4.34 µN`, **`6.3%`** off-target crosstalk, `14.0 ms` onset), **`DNg54`** (`6.57°`, **`9.4%`** crosstalk, `18.0 ms` onset). Honestly documents phasic hold adaptation (`hold_mean = -0.31 µN` over `300 ms`) and resting `FeCO/CS` noise (`4` false trips at naive `0.25×peak`, **`0`** with `inject_proprioception=False`).
+- **Stage E (Causal Ablations on `DNg101`):** intact `+4.34 µN` → ablate `DNg101` `+1.41 µN` (`-67.5%`), ablate `03A/04B/20A` `+3.87 µN` (`-10.9%`), ablate `T1_L Ti_flex` MNs `-0.62 µN` (`-114.4%`), ablate FeCO/CS `+3.03 µN` (`-30.1%`).
+- **Stage F (Multi-Leg Crosstalk):** `T2_L` (`DNge073`, **`7.0%`** crosstalk), `T3_L` (`DNg14`, **`10.02 µN`, `2.7%`** crosstalk), simultaneous & staggered `T1_L`/`T1_R` separation confirmed.
+
 ---
 
 # Historical Baseline: FlyNet v1.5.0 *In Vivo* Suite (`B1–B24`, Recalibrated in `docs/BIOLOGICAL_AUDIT.md`)

@@ -66,7 +66,7 @@ from flynet.outputs.vnc_motor import (
     hill_force_velocity,
     hill_passive_pe,
 )
-from flynet.types import MotorOutput
+from flynet.types import LegPhysiology, MotorOutput
 
 # ---------------------------------------------------------------------------
 # Canonical Constants (MaleCNS v1.0 Adult Male 0.820 mg Biomechanical Standard)
@@ -1884,6 +1884,7 @@ class MuJoCoFlyBodyPort:
         self.des_iib = np.ones(shape, dtype=np.float64)
         self.calcium = np.zeros(shape, dtype=np.float64)
         self.activation = np.zeros(shape, dtype=np.float64)
+        self._ti_rate_ema = np.zeros((6, 2, 3), dtype=np.float64)
         self.ltm_activation = np.zeros(6, dtype=np.float64)
         self._ttm_act = np.zeros(6, dtype=np.float64)
         self.jump_force_uN = 0.0
@@ -2308,6 +2309,10 @@ class MuJoCoFlyBodyPort:
 
         oa_rel = 1.0 + _NMJ_PARAMS["oa_release_gain"] * oa
         q_rel = self.stp_u * self.stp_r * incoming_6x12x3 * oa_rel
+        # Continuous 20 ms EMA of tibia flexor/extensor S/I/F population firing rates (Hz per neuron)
+        _ti_inst = (incoming_6x12x3[:, 2:4, :] / np.maximum(_POOL_NEFF[None, 2:4, :], 1.0)) * 1000.0
+        _a_ti = 1.0 - math.exp(-1.0 / 20.0)
+        self._ti_rate_ema += _a_ti * (_ti_inst - self._ti_rate_ema)
 
         has_sp = incoming_6x12x3 > 0.0
         if np.any(has_sp):
@@ -3948,6 +3953,29 @@ class MuJoCoFlyBodyPort:
             r = self._aux_rates_hz.get(key, 0.0)
             return float(np.clip(1.0 - math.exp(-r / scale_hz), 0.0, 1.0)) if r > 0.0 else 0.0
 
+        leg_phys: dict[str, LegPhysiology] = {}
+        for li, lname in enumerate(LEG_NAMES_6):
+            leg_phys[lname] = LegPhysiology(
+                leg_name=lname,
+                ft_angle_rad=float(self.data.qpos[self._ft_q[li]]),
+                ft_vel_rad_s=float(self.data.qvel[self._ft_v[li]]),
+                coxa_pitch_rad=float(self.data.qpos[self._thc_pitch_q[li]]),
+                trochanter_angle_rad=float(self.data.qpos[self._cxtr_q[li]]),
+                tarsus_angle_rad=float(self.data.qpos[self._ta_q[li]]),
+                ti_flex_force_uN=float(self.muscle_force_uN[li, 2]),
+                ti_ext_force_uN=float(self.muscle_force_uN[li, 3]),
+                net_ft_torque_uNmm=float(self.muscle_torque_uNmm[li, 2] - self.muscle_torque_uNmm[li, 3]),
+                ti_flex_rate_slow_hz=float(self._ti_rate_ema[li, 0, 0]),
+                ti_flex_rate_inter_hz=float(self._ti_rate_ema[li, 0, 1]),
+                ti_flex_rate_fast_hz=float(self._ti_rate_ema[li, 0, 2]),
+                ti_ext_rate_slow_hz=float(self._ti_rate_ema[li, 1, 0]),
+                ti_ext_rate_fast_hz=float(self._ti_rate_ema[li, 1, 2]),
+                ground_force_uN=float(self.ground_forces_uN[li]),
+                cs_load=float(self.g_mech_6x10[li, 5]),
+                feco_flex_activity=float(self.g_mech_6x10[li, 0] + self.g_mech_6x10[li, 1]),
+                muscle_fatigue=float(1.0 - np.mean(self.stp_r[li, 2:4, :])),
+            )
+
         return MotorOutput(
             forward=forward,
             turn=turn,
@@ -3963,6 +3991,7 @@ class MuJoCoFlyBodyPort:
             joint_angles_rad=self.data.qpos[self._all_42_q].astype(np.float32),
             body_pose=body_pose,
             custom_channels=custom_out,
+            leg_physiology=leg_phys,
         )
 
     # -----------------------------------------------------------------------
@@ -4293,6 +4322,7 @@ class MuJoCoFlyBodyPort:
             "ttm_delay": self._ttm_delay.copy(),
             "stp_u": self.stp_u.copy(),
             "stp_r": self.stp_r.copy(),
+            "ti_rate_ema": self._ti_rate_ema.copy(),
             "g_iia": self.g_iia.copy(),
             "g_iib": self.g_iib.copy(),
             "des_iia": self.des_iia.copy(),
@@ -4554,6 +4584,7 @@ class MuJoCoFlyBodyPort:
             ("_ttm_delay", "ttm_delay"),
             ("stp_u", "stp_u"),
             ("stp_r", "stp_r"),
+            ("_ti_rate_ema", "ti_rate_ema"),
             ("g_iia", "g_iia"),
             ("g_iib", "g_iib"),
             ("des_iia", "des_iia"),

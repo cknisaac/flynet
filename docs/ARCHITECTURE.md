@@ -281,6 +281,8 @@ When using `body="mujoco_treadmill"` or `body="mujoco_terrain"` (`mujoco_body.py
 
 ---
 
+- **All `LegPhysiology` Continuous Per-Leg Readout (`types.py`, `mujoco_body.py`, `vnc_motor.py`)**: Exposes continuous per-leg joint angles/velocities, `Ti_flex`/`Ti_ext` forces & net torque, S/I/F firing rates (`_ti_rate_ema`, saved/restored with `0.0` drift), ground force, `cs_load`, `feco_flex_activity`, and `muscle_fatigue` on `MotorOutput.leg_physiology` with **zero** virtual switches or thresholds inside `src/flynet/` (diagnostic switch fixture lives strictly in `experiments/phase2_motor/switch_fixture.py`).
+
 ## 12. Multi-Scale Preset Architecture
 
 All three presets expose the **exact same `FlyNet` Python API, sensory ports, sexual dimorphism, individuality, 3D spatial neuromodulation, pharmacology/optogenetics rigs, motor schema, checkpoint contract, and telemetry fields**:

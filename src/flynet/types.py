@@ -108,6 +108,30 @@ class SensoryInput:
 
 
 @dataclass
+class LegPhysiology:
+    """Continuous per-leg physiological readout (zero switches, thresholds, or game logic)."""
+
+    leg_name: str
+    ft_angle_rad: float = 0.0
+    ft_vel_rad_s: float = 0.0
+    coxa_pitch_rad: float = 0.0
+    trochanter_angle_rad: float = 0.0
+    tarsus_angle_rad: float = 0.0
+    ti_flex_force_uN: float = 0.0
+    ti_ext_force_uN: float = 0.0
+    net_ft_torque_uNmm: float = 0.0
+    ti_flex_rate_slow_hz: float = 0.0
+    ti_flex_rate_inter_hz: float = 0.0
+    ti_flex_rate_fast_hz: float = 0.0
+    ti_ext_rate_slow_hz: float = 0.0
+    ti_ext_rate_fast_hz: float = 0.0
+    ground_force_uN: float = 0.0
+    cs_load: float = 0.0
+    feco_flex_activity: float = 0.0
+    muscle_fatigue: float = 0.0
+
+
+@dataclass
 class MotorOutput:
     """Task-agnostic behavioral & actuator outputs across all `BodyMode` adapters.
 
@@ -141,6 +165,7 @@ class MotorOutput:
     joint_angles_rad: np.ndarray | None = None
     body_pose: dict[str, Any] = field(default_factory=dict)
     custom_channels: dict[str, float] = field(default_factory=dict)
+    leg_physiology: dict[str, LegPhysiology] = field(default_factory=dict)
 
 
 @dataclass

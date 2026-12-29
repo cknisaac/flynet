@@ -17,7 +17,7 @@ from typing import Any, Sequence
 
 import numpy as np
 
-from flynet.types import MotorOutput
+from flynet.types import LegPhysiology, MotorOutput
 
 LEG_NAMES_6: tuple[str, ...] = ("T1_L", "T2_L", "T1_R", "T2_R", "T3_L", "T3_R")
 MN_POOL_NAMES: tuple[str, ...] = (
@@ -760,6 +760,7 @@ class HeadlessVNCMotorPort:
         self.des_iib = np.ones(shape, dtype=np.float64)
         self.calcium = np.zeros(shape, dtype=np.float64)
         self.activation = np.zeros(shape, dtype=np.float64)
+        self._ti_rate_ema = np.zeros((6, 2, 3), dtype=np.float64)
         self.muscle_force_uN = np.zeros((6, 12), dtype=np.float64)
         self._ttm_act = np.zeros(6, dtype=np.float64)
         self.jump_force_uN = np.zeros(6, dtype=np.float64)
@@ -966,6 +967,9 @@ class HeadlessVNCMotorPort:
 
         oa_rel = 1.0 + 0.28 * oa
         q_rel = self.stp_u * self.stp_r * incoming_6x6x3 * oa_rel
+        _ti_inst = (incoming_6x6x3[:, 2:4, :] / np.maximum(_POOL_NEFF[None, 2:4, :], 1.0)) * 1000.0
+        _a_ti = 1.0 - math.exp(-dt / 20.0)
+        self._ti_rate_ema += _a_ti * (_ti_inst - self._ti_rate_ema)
 
         has_sp = incoming_6x6x3 > 0.0
         if np.any(has_sp):
@@ -1200,6 +1204,29 @@ class HeadlessVNCMotorPort:
         ttm_jump_norm = float(np.clip(self.jump_force_uN.sum() / 480.0, 0.0, 1.0))
         leg_mech_uW = float(np.sum(np.abs(f[:, 2] - f[:, 3]) * np.abs(self._v_ft) * _TIP_LEVER_MM[2]) * 1e-3)
         leg_metab_uW = leg_mech_uW / 0.12
+        leg_phys: dict[str, LegPhysiology] = {}
+        for li, lname in enumerate(LEG_NAMES_6):
+            leg_phys[lname] = LegPhysiology(
+                leg_name=lname,
+                ft_angle_rad=float(self._q_ft[li]),
+                ft_vel_rad_s=float(self._v_ft[li]),
+                coxa_pitch_rad=float(self._q_thc_p[li]),
+                trochanter_angle_rad=float(self._q_cxtr[li]),
+                tarsus_angle_rad=float(self._q_ta[li]),
+                ti_flex_force_uN=float(f[li, 2]),
+                ti_ext_force_uN=float(f[li, 3]),
+                net_ft_torque_uNmm=float((f[li, 2] - f[li, 3]) * _TIP_LEVER_MM[2]),
+                ti_flex_rate_slow_hz=float(self._ti_rate_ema[li, 0, 0]),
+                ti_flex_rate_inter_hz=float(self._ti_rate_ema[li, 0, 1]),
+                ti_flex_rate_fast_hz=float(self._ti_rate_ema[li, 0, 2]),
+                ti_ext_rate_slow_hz=float(self._ti_rate_ema[li, 1, 0]),
+                ti_ext_rate_fast_hz=float(self._ti_rate_ema[li, 1, 2]),
+                ground_force_uN=float(leg_power[li]),
+                cs_load=float(self.g_mech_6x10[li, 5]),
+                feco_flex_activity=float(self.g_mech_6x10[li, 0] + self.g_mech_6x10[li, 1]),
+                muscle_fatigue=float(1.0 - np.mean(self.stp_r[li, 2:4, :])),
+            )
+
         return MotorOutput(
             forward=float(self._forward_filt),
             turn=float(self._turn_filt),
@@ -1224,6 +1251,7 @@ class HeadlessVNCMotorPort:
                 "vnc_premotor_rates_hz": {k: float(self._premotor_rates_hz[k]) for k in PREMOTOR_IN_NAMES},
             },
             custom_channels=custom_out,
+            leg_physiology=leg_phys,
         )
 
     def step_1ms(
@@ -1791,6 +1819,7 @@ class HeadlessVNCMotorPort:
             "ttm_delay": self._ttm_delay.copy(),
             "stp_u": self.stp_u.copy(),
             "stp_r": self.stp_r.copy(),
+            "ti_rate_ema": self._ti_rate_ema.copy(),
             "g_iia": self.g_iia.copy(),
             "g_iib": self.g_iib.copy(),
             "des_iia": self.des_iia.copy(),
@@ -1867,6 +1896,7 @@ class HeadlessVNCMotorPort:
             ("_ttm_delay", "ttm_delay"),
             ("stp_u", "stp_u"),
             ("stp_r", "stp_r"),
+            ("_ti_rate_ema", "ti_rate_ema"),
             ("g_iia", "g_iia"),
             ("g_iib", "g_iib"),
             ("des_iia", "des_iia"),

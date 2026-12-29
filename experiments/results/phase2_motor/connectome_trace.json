@@ -1,0 +1,4833 @@
+{
+  "preset": "fast_75k",
+  "num_neurons": 71111,
+  "n_dns": 1314,
+  "premotor_hemilineages_sdk": [
+    "IN03A",
+    "IN04B",
+    "IN06B",
+    "IN07B",
+    "IN08A",
+    "IN09A",
+    "IN12B",
+    "IN13A",
+    "IN13B",
+    "IN14A",
+    "IN16B",
+    "IN19A",
+    "IN19B",
+    "IN20A.22A",
+    "IN21A"
+  ],
+  "mn_pools": {
+    "T1_L": {
+      "Ti_flex": {
+        "slow": [
+          62275,
+          62809,
+          63865,
+          64844,
+          65407,
+          67962,
+          70661
+        ],
+        "intermediate": [
+          57272,
+          61466,
+          62153,
+          63276,
+          64043
+        ],
+        "fast": [
+          54489,
+          54963,
+          65827
+        ]
+      },
+      "Ti_ext": {
+        "slow": [
+          49810
+        ],
+        "intermediate": [],
+        "fast": [
+          61531
+        ]
+      },
+      "Ti_flex_types": {
+        "slow": [
+          "Acc. ti flexor MN",
+          "Acc. ti flexor MN",
+          "Ti flexor MN",
+          "Acc. ti flexor MN",
+          "Acc. ti flexor MN",
+          "Ti flexor MN",
+          "Acc. ti flexor MN"
+        ],
+        "intermediate": [
+          "Ti flexor MN",
+          "Acc. ti flexor MN",
+          "Acc. ti flexor MN",
+          "Ti flexor MN",
+          "Acc. ti flexor MN"
+        ],
+        "fast": [
+          "Acc. ti flexor MN",
+          "Ti flexor MN",
+          "Acc. ti flexor MN"
+        ]
+      },
+      "Ti_ext_types": {
+        "slow": [
+          "Ti extensor MN"
+        ],
+        "intermediate": [],
+        "fast": [
+          "Ti extensor MN"
+        ]
+      }
+    },
+    "T2_L": {
+      "Ti_flex": {
+        "slow": [
+          63387,
+          64704,
+          64726,
+          64842,
+          65094,
+          70814
+        ],
+        "intermediate": [
+          67316,
+          69101
+        ],
+        "fast": [
+          51045,
+          51956,
+          57067,
+          63988
+        ]
+      },
+      "Ti_ext": {
+        "slow": [
+          50015
+        ],
+        "intermediate": [],
+        "fast": [
+          50251
+        ]
+      },
+      "Ti_flex_types": {
+        "slow": [
+          "Ti flexor MN",
+          "Ti flexor MN",
+          "Ti flexor MN",
+          "Acc. ti flexor MN",
+          "Acc. ti flexor MN",
+          "Acc. ti flexor MN"
+        ],
+        "intermediate": [
+          "Acc. ti flexor MN",
+          "Ti flexor MN"
+        ],
+        "fast": [
+          "Ti flexor MN",
+          "MNml82",
+          "Acc. ti flexor MN",
+          "Acc. ti flexor MN"
+        ]
+      },
+      "Ti_ext_types": {
+        "slow": [
+          "Ti extensor MN"
+        ],
+        "intermediate": [],
+        "fast": [
+          "Ti extensor MN"
+        ]
+      }
+    },
+    "T1_R": {
+      "Ti_flex": {
+        "slow": [
+          67918,
+          70634,
+          70642,
+          70664,
+          70674,
+          70686
+        ],
+        "intermediate": [
+          64457,
+          64943,
+          65166,
+          65218,
+          70708
+        ],
+        "fast": [
+          57424,
+          62957,
+          70654
+        ]
+      },
+      "Ti_ext": {
+        "slow": [
+          52574
+        ],
+        "intermediate": [],
+        "fast": [
+          61764
+        ]
+      },
+      "Ti_flex_types": {
+        "slow": [
+          "Acc. ti flexor MN",
+          "Acc. ti flexor MN",
+          "Ti flexor MN",
+          "Acc. ti flexor MN",
+          "Acc. ti flexor MN",
+          "Ti flexor MN"
+        ],
+        "intermediate": [
+          "Ti flexor MN",
+          "Ti flexor MN",
+          "Acc. ti flexor MN",
+          "Acc. ti flexor MN",
+          "Acc. ti flexor MN"
+        ],
+        "fast": [
+          "Ti flexor MN",
+          "Acc. ti flexor MN",
+          "Acc. ti flexor MN"
+        ]
+      },
+      "Ti_ext_types": {
+        "slow": [
+          "Ti extensor MN"
+        ],
+        "intermediate": [],
+        "fast": [
+          "Ti extensor MN"
+        ]
+      }
+    },
+    "T2_R": {
+      "Ti_flex": {
+        "slow": [
+          53638,
+          62159,
+          64506,
+          65848,
+          67764,
+          70870
+        ],
+        "intermediate": [
+          52688,
+          59367
+        ],
+        "fast": [
+          49507,
+          53178,
+          66506,
+          67228
+        ]
+      },
+      "Ti_ext": {
+        "slow": [
+          69120
+        ],
+        "intermediate": [],
+        "fast": [
+          65097
+        ]
+      },
+      "Ti_flex_types": {
+        "slow": [
+          "Acc. ti flexor MN",
+          "Ti flexor MN",
+          "Ti flexor MN",
+          "Ti flexor MN",
+          "Acc. ti flexor MN",
+          "Acc. ti flexor MN"
+        ],
+        "intermediate": [
+          "Ti flexor MN",
+          "Acc. ti flexor MN"
+        ],
+        "fast": [
+          "MNml82",
+          "Ti flexor MN",
+          "Acc. ti flexor MN",
+          "Acc. ti flexor MN"
+        ]
+      },
+      "Ti_ext_types": {
+        "slow": [
+          "Ti extensor MN"
+        ],
+        "intermediate": [],
+        "fast": [
+          "Ti extensor MN"
+        ]
+      }
+    },
+    "T3_L": {
+      "Ti_flex": {
+        "slow": [
+          65069,
+          67557,
+          69137,
+          69258,
+          70656,
+          70663,
+          70679,
+          70701
+        ],
+        "intermediate": [
+          63760,
+          64626,
+          70633,
+          70652,
+          70707
+        ],
+        "fast": [
+          51693,
+          53107,
+          62874,
+          65275
+        ]
+      },
+      "Ti_ext": {
+        "slow": [
+          59704
+        ],
+        "intermediate": [],
+        "fast": [
+          49803
+        ]
+      },
+      "Ti_flex_types": {
+        "slow": [
+          "Acc. ti flexor MN",
+          "Ti flexor MN",
+          "Ti flexor MN",
+          "Acc. ti flexor MN",
+          "Ti flexor MN",
+          "Acc. ti flexor MN",
+          "Ti flexor MN",
+          "Acc. ti flexor MN"
+        ],
+        "intermediate": [
+          "Ti flexor MN",
+          "Ti flexor MN",
+          "Acc. ti flexor MN",
+          "Ti flexor MN",
+          "Acc. ti flexor MN"
+        ],
+        "fast": [
+          "Ti flexor MN",
+          "Ti flexor MN",
+          "Acc. ti flexor MN",
+          "Acc. ti flexor MN"
+        ]
+      },
+      "Ti_ext_types": {
+        "slow": [
+          "Ti extensor MN"
+        ],
+        "intermediate": [],
+        "fast": [
+          "Ti extensor MN"
+        ]
+      }
+    },
+    "T3_R": {
+      "Ti_flex": {
+        "slow": [
+          64699,
+          64978,
+          65247,
+          70636,
+          70643,
+          70676,
+          70693,
+          70976
+        ],
+        "intermediate": [
+          68044,
+          68068,
+          70714,
+          70740
+        ],
+        "fast": [
+          50565,
+          51634,
+          56242,
+          60233
+        ]
+      },
+      "Ti_ext": {
+        "slow": [
+          57289
+        ],
+        "intermediate": [],
+        "fast": [
+          49462
+        ]
+      },
+      "Ti_flex_types": {
+        "slow": [
+          "Ti flexor MN",
+          "Ti flexor MN",
+          "Ti flexor MN",
+          "Ti flexor MN",
+          "Acc. ti flexor MN",
+          "Acc. ti flexor MN",
+          "Acc. ti flexor MN",
+          "Acc. ti flexor MN"
+        ],
+        "intermediate": [
+          "Ti flexor MN",
+          "Acc. ti flexor MN",
+          "Ti flexor MN",
+          "Acc. ti flexor MN"
+        ],
+        "fast": [
+          "Acc. ti flexor MN",
+          "Ti flexor MN",
+          "Ti flexor MN",
+          "Acc. ti flexor MN"
+        ]
+      },
+      "Ti_ext_types": {
+        "slow": [
+          "Ti extensor MN"
+        ],
+        "intermediate": [],
+        "fast": [
+          "Ti extensor MN"
+        ]
+      }
+    }
+  },
+  "t1l_premotor": {
+    "Ti_flex": {
+      "by_lineage": {
+        "03A": {
+          "n_cells": 42,
+          "exc": 216.846,
+          "gaba": 0.0,
+          "glucl": 0.0,
+          "total": 216.846
+        },
+        "20A": {
+          "n_cells": 56,
+          "exc": 173.3,
+          "gaba": 0.0,
+          "glucl": 0.0,
+          "total": 173.3
+        },
+        "04B": {
+          "n_cells": 57,
+          "exc": 161.826,
+          "gaba": 0.0,
+          "glucl": 0.0,
+          "total": 161.826
+        },
+        "21A": {
+          "n_cells": 28,
+          "exc": 66.93,
+          "gaba": 0.0,
+          "glucl": 23.739,
+          "total": 90.669
+        },
+        "01A": {
+          "n_cells": 20,
+          "exc": 72.938,
+          "gaba": 0.0,
+          "glucl": 0.0,
+          "total": 72.938
+        },
+        "09A": {
+          "n_cells": 23,
+          "exc": 0.0,
+          "gaba": 39.156,
+          "glucl": 0.0,
+          "total": 39.156
+        },
+        "13A": {
+          "n_cells": 23,
+          "exc": 0.0,
+          "gaba": 35.31,
+          "glucl": 0.0,
+          "total": 35.31
+        },
+        "13B": {
+          "n_cells": 11,
+          "exc": 0.0,
+          "gaba": 30.875,
+          "glucl": 0.0,
+          "total": 30.875
+        },
+        "19A": {
+          "n_cells": 11,
+          "exc": 3.597,
+          "gaba": 27.15,
+          "glucl": 0.0,
+          "total": 30.747
+        },
+        "16B": {
+          "n_cells": 35,
+          "exc": 0.0,
+          "gaba": 0.0,
+          "glucl": 28.751,
+          "total": 28.751
+        },
+        "17A": {
+          "n_cells": 9,
+          "exc": 25.904,
+          "gaba": 0.0,
+          "glucl": 0.0,
+          "total": 25.904
+        },
+        "02A": {
+          "n_cells": 3,
+          "exc": 10.43,
+          "gaba": 0.0,
+          "glucl": 0.559,
+          "total": 10.989
+        },
+        "11A": {
+          "n_cells": 6,
+          "exc": 10.445,
+          "gaba": 0.0,
+          "glucl": 0.0,
+          "total": 10.445
+        },
+        "14A": {
+          "n_cells": 12,
+          "exc": 0.0,
+          "gaba": 0.0,
+          "glucl": 8.241,
+          "total": 8.241
+        },
+        "12A": {
+          "n_cells": 4,
+          "exc": 3.109,
+          "gaba": 0.0,
+          "glucl": 0.0,
+          "total": 3.109
+        },
+        "08A": {
+          "n_cells": 7,
+          "exc": 0.0,
+          "gaba": 0.166,
+          "glucl": 2.023,
+          "total": 2.189
+        },
+        "07B": {
+          "n_cells": 4,
+          "exc": 1.192,
+          "gaba": 0.0,
+          "glucl": 0.133,
+          "total": 1.325
+        },
+        "10B": {
+          "n_cells": 3,
+          "exc": 1.002,
+          "gaba": 0.0,
+          "glucl": 0.0,
+          "total": 1.002
+        }
+      },
+      "top_types": [
+        {
+          "cell_type": "",
+          "lineage": "",
+          "n_cells": 12,
+          "sides": [
+            "L",
+            "R"
+          ],
+          "exc": 95.294,
+          "gaba": 0.2,
+          "glucl": 0.0,
+          "total": 95.494
+        },
+        {
+          "cell_type": "DNge036",
+          "lineage": "",
+          "n_cells": 1,
+          "sides": [
+            "R"
+          ],
+          "exc": 35.887,
+          "gaba": 0.0,
+          "glucl": 0.0,
+          "total": 35.887
+        },
+        {
+          "cell_type": "IN20A.22A009",
+          "lineage": "20A",
+          "n_cells": 4,
+          "sides": [
+            "L"
+          ],
+          "exc": 33.206,
+          "gaba": 0.0,
+          "glucl": 0.0,
+          "total": 33.206
+        },
+        {
+          "cell_type": "IN03A004",
+          "lineage": "03A",
+          "n_cells": 1,
+          "sides": [
+            "L"
+          ],
+          "exc": 32.172,
+          "gaba": 0.0,
+          "glucl": 0.0,
+          "total": 32.172
+        },
+        {
+          "cell_type": "IN04B010",
+          "lineage": "04B",
+          "n_cells": 4,
+          "sides": [
+            "L"
+          ],
+          "exc": 30.596,
+          "gaba": 0.0,
+          "glucl": 0.0,
+          "total": 30.596
+        },
+        {
+          "cell_type": "DNg97",
+          "lineage": "",
+          "n_cells": 1,
+          "sides": [
+            "R"
+          ],
+          "exc": 30.062,
+          "gaba": 0.0,
+          "glucl": 0.0,
+          "total": 30.062
+        },
+        {
+          "cell_type": "IN21A022",
+          "lineage": "21A",
+          "n_cells": 1,
+          "sides": [
+            "L"
+          ],
+          "exc": 26.848,
+          "gaba": 0.0,
+          "glucl": 0.0,
+          "total": 26.848
+        },
+        {
+          "cell_type": "IN18B008",
+          "lineage": "",
+          "n_cells": 1,
+          "sides": [
+            "R"
+          ],
+          "exc": 25.206,
+          "gaba": 0.0,
+          "glucl": 0.0,
+          "total": 25.206
+        },
+        {
+          "cell_type": "IN04B009",
+          "lineage": "04B",
+          "n_cells": 3,
+          "sides": [
+            "L"
+          ],
+          "exc": 24.781,
+          "gaba": 0.0,
+          "glucl": 0.0,
+          "total": 24.781
+        },
+        {
+          "cell_type": "IN01A030",
+          "lineage": "01A",
+          "n_cells": 1,
+          "sides": [
+            "R"
+          ],
+          "exc": 23.656,
+          "gaba": 0.0,
+          "glucl": 0.0,
+          "total": 23.656
+        },
+        {
+          "cell_type": "IN04B091",
+          "lineage": "04B",
+          "n_cells": 3,
+          "sides": [
+            "L"
+          ],
+          "exc": 23.221,
+          "gaba": 0.0,
+          "glucl": 0.0,
+          "total": 23.221
+        },
+        {
+          "cell_type": "DNge048",
+          "lineage": "",
+          "n_cells": 1,
+          "sides": [
+            "R"
+          ],
+          "exc": 22.155,
+          "gaba": 0.0,
+          "glucl": 0.0,
+          "total": 22.155
+        },
+        {
+          "cell_type": "DNg69",
+          "lineage": "",
+          "n_cells": 1,
+          "sides": [
+            "L"
+          ],
+          "exc": 20.569,
+          "gaba": 0.0,
+          "glucl": 0.0,
+          "total": 20.569
+        },
+        {
+          "cell_type": "IN03A028",
+          "lineage": "03A",
+          "n_cells": 2,
+          "sides": [
+            "L"
+          ],
+          "exc": 19.97,
+          "gaba": 0.0,
+          "glucl": 0.0,
+          "total": 19.97
+        },
+        {
+          "cell_type": "IN01A040",
+          "lineage": "01A",
+          "n_cells": 4,
+          "sides": [
+            "R"
+          ],
+          "exc": 19.241,
+          "gaba": 0.0,
+          "glucl": 0.0,
+          "total": 19.241
+        },
+        {
+          "cell_type": "IN03A073",
+          "lineage": "03A",
+          "n_cells": 4,
+          "sides": [
+            "L"
+          ],
+          "exc": 18.642,
+          "gaba": 0.0,
+          "glucl": 0.0,
+          "total": 18.642
+        },
+        {
+          "cell_type": "IN20A.22A023",
+          "lineage": "20A",
+          "n_cells": 2,
+          "sides": [
+            "L"
+          ],
+          "exc": 18.422,
+          "gaba": 0.0,
+          "glucl": 0.0,
+          "total": 18.422
+        },
+        {
+          "cell_type": "IN13B012",
+          "lineage": "13B",
+          "n_cells": 1,
+          "sides": [
+            "R"
+          ],
+          "exc": 0.0,
+          "gaba": 18.376,
+          "glucl": 0.0,
+          "total": 18.376
+        },
+        {
+          "cell_type": "IN20A.22A008",
+          "lineage": "20A",
+          "n_cells": 2,
+          "sides": [
+            "L"
+          ],
+          "exc": 18.17,
+          "gaba": 0.0,
+          "glucl": 0.0,
+          "total": 18.17
+        },
+        {
+          "cell_type": "IN03A039",
+          "lineage": "03A",
+          "n_cells": 2,
+          "sides": [
+            "L"
+          ],
+          "exc": 16.565,
+          "gaba": 0.0,
+          "glucl": 0.0,
+          "total": 16.565
+        },
+        {
+          "cell_type": "IN19A030",
+          "lineage": "19A",
+          "n_cells": 1,
+          "sides": [
+            "L"
+          ],
+          "exc": 0.0,
+          "gaba": 16.284,
+          "glucl": 0.0,
+          "total": 16.284
+        },
+        {
+          "cell_type": "IN18B005",
+          "lineage": "",
+          "n_cells": 2,
+          "sides": [
+            "R"
+          ],
+          "exc": 15.461,
+          "gaba": 0.0,
+          "glucl": 0.0,
+          "total": 15.461
+        },
+        {
+          "cell_type": "IN03A023",
+          "lineage": "03A",
+          "n_cells": 1,
+          "sides": [
+            "L"
+          ],
+          "exc": 15.263,
+          "gaba": 0.0,
+          "glucl": 0.0,
+          "total": 15.263
+        },
+        {
+          "cell_type": "DNg54",
+          "lineage": "",
+          "n_cells": 1,
+          "sides": [
+            "R"
+          ],
+          "exc": 15.222,
+          "gaba": 0.0,
+          "glucl": 0.0,
+          "total": 15.222
+        },
+        {
+          "cell_type": "IN20A.22A012",
+          "lineage": "20A",
+          "n_cells": 6,
+          "sides": [
+            "L"
+          ],
+          "exc": 15.161,
+          "gaba": 0.0,
+          "glucl": 0.0,
+          "total": 15.161
+        },
+        {
+          "cell_type": "IN04B013",
+          "lineage": "04B",
+          "n_cells": 4,
+          "sides": [
+            "L"
+          ],
+          "exc": 15.12,
+          "gaba": 0.0,
+          "glucl": 0.0,
+          "total": 15.12
+        },
+        {
+          "cell_type": "IN03A051",
+          "lineage": "03A",
+          "n_cells": 4,
+          "sides": [
+            "L"
+          ],
+          "exc": 14.449,
+          "gaba": 0.0,
+          "glucl": 0.0,
+          "total": 14.449
+        },
+        {
+          "cell_type": "IN20A.22A029",
+          "lineage": "20A",
+          "n_cells": 1,
+          "sides": [
+            "L"
+          ],
+          "exc": 13.698,
+          "gaba": 0.0,
+          "glucl": 0.0,
+          "total": 13.698
+        },
+        {
+          "cell_type": "DNge061",
+          "lineage": "",
+          "n_cells": 2,
+          "sides": [
+            "L"
+          ],
+          "exc": 13.024,
+          "gaba": 0.0,
+          "glucl": 0.0,
+          "total": 13.024
+        },
+        {
+          "cell_type": "IN09A071",
+          "lineage": "09A",
+          "n_cells": 5,
+          "sides": [
+            "L"
+          ],
+          "exc": 0.0,
+          "gaba": 12.979,
+          "glucl": 0.0,
+          "total": 12.979
+        },
+        {
+          "cell_type": "DNge003",
+          "lineage": "",
+          "n_cells": 2,
+          "sides": [
+            "L",
+            "R"
+          ],
+          "exc": 12.966,
+          "gaba": 0.0,
+          "glucl": 0.0,
+          "total": 12.966
+        },
+        {
+          "cell_type": "DNg101",
+          "lineage": "",
+          "n_cells": 1,
+          "sides": [
+            "L"
+          ],
+          "exc": 12.536,
+          "gaba": 0.0,
+          "glucl": 0.0,
+          "total": 12.536
+        },
+        {
+          "cell_type": "SNpp51",
+          "lineage": "",
+          "n_cells": 3,
+          "sides": [
+            "L"
+          ],
+          "exc": 12.214,
+          "gaba": 0.0,
+          "glucl": 0.0,
+          "total": 12.214
+        },
+        {
+          "cell_type": "DNg93",
+          "lineage": "",
+          "n_cells": 2,
+          "sides": [
+            "L",
+            "R"
+          ],
+          "exc": 0.0,
+          "gaba": 12.066,
+          "glucl": 0.0,
+          "total": 12.066
+        },
+        {
+          "cell_type": "IN03A006",
+          "lineage": "03A",
+          "n_cells": 1,
+          "sides": [
+            "L"
+          ],
+          "exc": 11.999,
+          "gaba": 0.0,
+          "glucl": 0.0,
+          "total": 11.999
+        },
+        {
+          "cell_type": "INXXX032",
+          "lineage": "",
+          "n_cells": 3,
+          "sides": [
+            "R"
+          ],
+          "exc": 11.791,
+          "gaba": 0.0,
+          "glucl": 0.0,
+          "total": 11.791
+        },
+        {
+          "cell_type": "IN12B018",
+          "lineage": "",
+          "n_cells": 2,
+          "sides": [
+            "L",
+            "R"
+          ],
+          "exc": 0.0,
+          "gaba": 11.554,
+          "glucl": 0.0,
+          "total": 11.554
+        },
+        {
+          "cell_type": "IN21A005",
+          "lineage": "21A",
+          "n_cells": 1,
+          "sides": [
+            "L"
+          ],
+          "exc": 11.292,
+          "gaba": 0.0,
+          "glucl": 0.0,
+          "total": 11.292
+        },
+        {
+          "cell_type": "DNg105",
+          "lineage": "",
+          "n_cells": 1,
+          "sides": [
+            "R"
+          ],
+          "exc": 0.0,
+          "gaba": 11.221,
+          "glucl": 0.0,
+          "total": 11.221
+        },
+        {
+          "cell_type": "INXXX464",
+          "lineage": "",
+          "n_cells": 1,
+          "sides": [
+            "L"
+          ],
+          "exc": 11.18,
+          "gaba": 0.0,
+          "glucl": 0.0,
+          "total": 11.18
+        }
+      ]
+    },
+    "Ti_ext": {
+      "by_lineage": {
+        "04B": {
+          "n_cells": 32,
+          "exc": 104.844,
+          "gaba": 0.0,
+          "glucl": 0.0,
+          "total": 104.844
+        },
+        "20A": {
+          "n_cells": 35,
+          "exc": 59.735,
+          "gaba": 0.0,
+          "glucl": 0.0,
+          "total": 59.735
+        },
+        "03A": {
+          "n_cells": 33,
+          "exc": 37.224,
+          "gaba": 0.0,
+          "glucl": 0.0,
+          "total": 37.224
+        },
+        "01A": {
+          "n_cells": 22,
+          "exc": 30.535,
+          "gaba": 0.0,
+          "glucl": 0.0,
+          "total": 30.535
+        },
+        "13A": {
+          "n_cells": 16,
+          "exc": 0.0,
+          "gaba": 23.979,
+          "glucl": 0.0,
+          "total": 23.979
+        },
+        "19A": {
+          "n_cells": 11,
+          "exc": 1.115,
+          "gaba": 16.974,
+          "glucl": 0.0,
+          "total": 18.089
+        },
+        "17A": {
+          "n_cells": 10,
+          "exc": 12.765,
+          "gaba": 0.0,
+          "glucl": 0.0,
+          "total": 12.765
+        },
+        "21A": {
+          "n_cells": 12,
+          "exc": 11.507,
+          "gaba": 0.0,
+          "glucl": 0.755,
+          "total": 12.262
+        },
+        "16B": {
+          "n_cells": 29,
+          "exc": 0.0,
+          "gaba": 0.0,
+          "glucl": 10.718,
+          "total": 10.718
+        },
+        "08A": {
+          "n_cells": 6,
+          "exc": 0.0,
+          "gaba": 0.0,
+          "glucl": 5.699,
+          "total": 5.699
+        },
+        "11A": {
+          "n_cells": 6,
+          "exc": 5.299,
+          "gaba": 0.0,
+          "glucl": 0.0,
+          "total": 5.299
+        },
+        "13B": {
+          "n_cells": 14,
+          "exc": 0.0,
+          "gaba": 5.254,
+          "glucl": 0.0,
+          "total": 5.254
+        },
+        "12A": {
+          "n_cells": 5,
+          "exc": 3.116,
+          "gaba": 0.0,
+          "glucl": 0.0,
+          "total": 3.116
+        },
+        "07B": {
+          "n_cells": 3,
+          "exc": 2.134,
+          "gaba": 0.0,
+          "glucl": 0.0,
+          "total": 2.134
+        },
+        "02A": {
+          "n_cells": 1,
+          "exc": 1.989,
+          "gaba": 0.0,
+          "glucl": 0.0,
+          "total": 1.989
+        },
+        "10B": {
+          "n_cells": 3,
+          "exc": 1.939,
+          "gaba": 0.0,
+          "glucl": 0.0,
+          "total": 1.939
+        },
+        "23B": {
+          "n_cells": 3,
+          "exc": 0.824,
+          "gaba": 0.0,
+          "glucl": 0.0,
+          "total": 0.824
+        },
+        "14A": {
+          "n_cells": 10,
+          "exc": 0.0,
+          "gaba": 0.089,
+          "glucl": 0.435,
+          "total": 0.525
+        },
+        "09A": {
+          "n_cells": 2,
+          "exc": 0.0,
+          "gaba": 0.244,
+          "glucl": 0.0,
+          "total": 0.244
+        }
+      },
+      "top_types": [
+        {
+          "cell_type": "IN04B031",
+          "lineage": "04B",
+          "n_cells": 3,
+          "sides": [
+            "L"
+          ],
+          "exc": 28.001,
+          "gaba": 0.0,
+          "glucl": 0.0,
+          "total": 28.001
+        },
+        {
+          "cell_type": "DNg12_e",
+          "lineage": "",
+          "n_cells": 3,
+          "sides": [
+            "L"
+          ],
+          "exc": 19.371,
+          "gaba": 0.0,
+          "glucl": 0.0,
+          "total": 19.371
+        },
+        {
+          "cell_type": "DNg15",
+          "lineage": "",
+          "n_cells": 1,
+          "sides": [
+            "R"
+          ],
+          "exc": 15.534,
+          "gaba": 0.0,
+          "glucl": 0.0,
+          "total": 15.534
+        },
+        {
+          "cell_type": "IN19A005",
+          "lineage": "19A",
+          "n_cells": 1,
+          "sides": [
+            "L"
+          ],
+          "exc": 0.0,
+          "gaba": 11.976,
+          "glucl": 0.0,
+          "total": 11.976
+        },
+        {
+          "cell_type": "IN20A.22A007",
+          "lineage": "20A",
+          "n_cells": 2,
+          "sides": [
+            "L"
+          ],
+          "exc": 11.225,
+          "gaba": 0.0,
+          "glucl": 0.0,
+          "total": 11.225
+        },
+        {
+          "cell_type": "DNge035",
+          "lineage": "",
+          "n_cells": 1,
+          "sides": [
+            "R"
+          ],
+          "exc": 10.398,
+          "gaba": 0.0,
+          "glucl": 0.0,
+          "total": 10.398
+        },
+        {
+          "cell_type": "IN04B037",
+          "lineage": "04B",
+          "n_cells": 1,
+          "sides": [
+            "L"
+          ],
+          "exc": 9.151,
+          "gaba": 0.0,
+          "glucl": 0.0,
+          "total": 9.151
+        },
+        {
+          "cell_type": "IN19B003",
+          "lineage": "",
+          "n_cells": 1,
+          "sides": [
+            "R"
+          ],
+          "exc": 8.657,
+          "gaba": 0.0,
+          "glucl": 0.0,
+          "total": 8.657
+        },
+        {
+          "cell_type": "DNge050",
+          "lineage": "",
+          "n_cells": 1,
+          "sides": [
+            "R"
+          ],
+          "exc": 8.539,
+          "gaba": 0.0,
+          "glucl": 0.0,
+          "total": 8.539
+        },
+        {
+          "cell_type": "IN20A.22A036",
+          "lineage": "20A",
+          "n_cells": 3,
+          "sides": [
+            "L"
+          ],
+          "exc": 8.491,
+          "gaba": 0.0,
+          "glucl": 0.0,
+          "total": 8.491
+        },
+        {
+          "cell_type": "IN21A004",
+          "lineage": "21A",
+          "n_cells": 1,
+          "sides": [
+            "L"
+          ],
+          "exc": 8.486,
+          "gaba": 0.0,
+          "glucl": 0.0,
+          "total": 8.486
+        },
+        {
+          "cell_type": "IN20A.22A015",
+          "lineage": "20A",
+          "n_cells": 6,
+          "sides": [
+            "L"
+          ],
+          "exc": 8.19,
+          "gaba": 0.0,
+          "glucl": 0.0,
+          "total": 8.19
+        },
+        {
+          "cell_type": "IN03A069",
+          "lineage": "03A",
+          "n_cells": 4,
+          "sides": [
+            "L"
+          ],
+          "exc": 8.157,
+          "gaba": 0.0,
+          "glucl": 0.0,
+          "total": 8.157
+        },
+        {
+          "cell_type": "IN04B014",
+          "lineage": "04B",
+          "n_cells": 1,
+          "sides": [
+            "L"
+          ],
+          "exc": 7.901,
+          "gaba": 0.0,
+          "glucl": 0.0,
+          "total": 7.901
+        },
+        {
+          "cell_type": "IN01A063_b",
+          "lineage": "01A",
+          "n_cells": 2,
+          "sides": [
+            "R"
+          ],
+          "exc": 7.891,
+          "gaba": 0.0,
+          "glucl": 0.0,
+          "total": 7.891
+        },
+        {
+          "cell_type": "",
+          "lineage": "",
+          "n_cells": 5,
+          "sides": [
+            "L",
+            "M"
+          ],
+          "exc": 7.806,
+          "gaba": 0.025,
+          "glucl": 0.0,
+          "total": 7.831
+        },
+        {
+          "cell_type": "IN20A.22A004",
+          "lineage": "20A",
+          "n_cells": 1,
+          "sides": [
+            "L"
+          ],
+          "exc": 7.451,
+          "gaba": 0.0,
+          "glucl": 0.0,
+          "total": 7.451
+        },
+        {
+          "cell_type": "IN20A.22A035",
+          "lineage": "20A",
+          "n_cells": 3,
+          "sides": [
+            "L"
+          ],
+          "exc": 7.342,
+          "gaba": 0.0,
+          "glucl": 0.0,
+          "total": 7.342
+        },
+        {
+          "cell_type": "DNge024",
+          "lineage": "",
+          "n_cells": 2,
+          "sides": [
+            "L"
+          ],
+          "exc": 6.892,
+          "gaba": 0.0,
+          "glucl": 0.0,
+          "total": 6.892
+        },
+        {
+          "cell_type": "IN04B053",
+          "lineage": "04B",
+          "n_cells": 2,
+          "sides": [
+            "L"
+          ],
+          "exc": 6.694,
+          "gaba": 0.0,
+          "glucl": 0.0,
+          "total": 6.694
+        },
+        {
+          "cell_type": "INXXX464",
+          "lineage": "",
+          "n_cells": 1,
+          "sides": [
+            "L"
+          ],
+          "exc": 6.676,
+          "gaba": 0.0,
+          "glucl": 0.0,
+          "total": 6.676
+        },
+        {
+          "cell_type": "AN19B004",
+          "lineage": "",
+          "n_cells": 2,
+          "sides": [
+            "L",
+            "R"
+          ],
+          "exc": 6.437,
+          "gaba": 0.0,
+          "glucl": 0.0,
+          "total": 6.437
+        },
+        {
+          "cell_type": "IN20A.22A018",
+          "lineage": "20A",
+          "n_cells": 4,
+          "sides": [
+            "L"
+          ],
+          "exc": 6.189,
+          "gaba": 0.0,
+          "glucl": 0.0,
+          "total": 6.189
+        },
+        {
+          "cell_type": "IN04B069",
+          "lineage": "04B",
+          "n_cells": 1,
+          "sides": [
+            "L"
+          ],
+          "exc": 6.108,
+          "gaba": 0.0,
+          "glucl": 0.0,
+          "total": 6.108
+        },
+        {
+          "cell_type": "IN04B072",
+          "lineage": "04B",
+          "n_cells": 1,
+          "sides": [
+            "L"
+          ],
+          "exc": 5.995,
+          "gaba": 0.0,
+          "glucl": 0.0,
+          "total": 5.995
+        },
+        {
+          "cell_type": "INXXX466",
+          "lineage": "",
+          "n_cells": 1,
+          "sides": [
+            "L"
+          ],
+          "exc": 5.842,
+          "gaba": 0.0,
+          "glucl": 0.0,
+          "total": 5.842
+        },
+        {
+          "cell_type": "DNge011",
+          "lineage": "",
+          "n_cells": 1,
+          "sides": [
+            "L"
+          ],
+          "exc": 5.667,
+          "gaba": 0.0,
+          "glucl": 0.0,
+          "total": 5.667
+        },
+        {
+          "cell_type": "IN13A006",
+          "lineage": "13A",
+          "n_cells": 1,
+          "sides": [
+            "L"
+          ],
+          "exc": 0.0,
+          "gaba": 5.651,
+          "glucl": 0.0,
+          "total": 5.651
+        },
+        {
+          "cell_type": "IN04B034",
+          "lineage": "04B",
+          "n_cells": 2,
+          "sides": [
+            "L"
+          ],
+          "exc": 5.614,
+          "gaba": 0.0,
+          "glucl": 0.0,
+          "total": 5.614
+        },
+        {
+          "cell_type": "DNge039",
+          "lineage": "",
+          "n_cells": 1,
+          "sides": [
+            "L"
+          ],
+          "exc": 5.447,
+          "gaba": 0.0,
+          "glucl": 0.0,
+          "total": 5.447
+        },
+        {
+          "cell_type": "IN04B078",
+          "lineage": "04B",
+          "n_cells": 3,
+          "sides": [
+            "L"
+          ],
+          "exc": 5.36,
+          "gaba": 0.0,
+          "glucl": 0.0,
+          "total": 5.36
+        },
+        {
+          "cell_type": "IN03A045",
+          "lineage": "03A",
+          "n_cells": 3,
+          "sides": [
+            "L"
+          ],
+          "exc": 5.324,
+          "gaba": 0.0,
+          "glucl": 0.0,
+          "total": 5.324
+        },
+        {
+          "cell_type": "IN04B039",
+          "lineage": "04B",
+          "n_cells": 1,
+          "sides": [
+            "L"
+          ],
+          "exc": 4.947,
+          "gaba": 0.0,
+          "glucl": 0.0,
+          "total": 4.947
+        },
+        {
+          "cell_type": "IN04B038",
+          "lineage": "04B",
+          "n_cells": 1,
+          "sides": [
+            "L"
+          ],
+          "exc": 4.775,
+          "gaba": 0.0,
+          "glucl": 0.0,
+          "total": 4.775
+        },
+        {
+          "cell_type": "IN01A075",
+          "lineage": "01A",
+          "n_cells": 2,
+          "sides": [
+            "R"
+          ],
+          "exc": 4.656,
+          "gaba": 0.0,
+          "glucl": 0.0,
+          "total": 4.656
+        },
+        {
+          "cell_type": "IN04B094",
+          "lineage": "04B",
+          "n_cells": 2,
+          "sides": [
+            "L"
+          ],
+          "exc": 4.547,
+          "gaba": 0.0,
+          "glucl": 0.0,
+          "total": 4.547
+        },
+        {
+          "cell_type": "IN13A014",
+          "lineage": "13A",
+          "n_cells": 1,
+          "sides": [
+            "L"
+          ],
+          "exc": 0.0,
+          "gaba": 4.425,
+          "glucl": 0.0,
+          "total": 4.425
+        },
+        {
+          "cell_type": "IN04B020",
+          "lineage": "04B",
+          "n_cells": 1,
+          "sides": [
+            "L"
+          ],
+          "exc": 4.38,
+          "gaba": 0.0,
+          "glucl": 0.0,
+          "total": 4.38
+        },
+        {
+          "cell_type": "DNg54",
+          "lineage": "",
+          "n_cells": 1,
+          "sides": [
+            "R"
+          ],
+          "exc": 4.37,
+          "gaba": 0.0,
+          "glucl": 0.0,
+          "total": 4.37
+        },
+        {
+          "cell_type": "IN01A063_a",
+          "lineage": "01A",
+          "n_cells": 1,
+          "sides": [
+            "R"
+          ],
+          "exc": 4.357,
+          "gaba": 0.0,
+          "glucl": 0.0,
+          "total": 4.357
+        }
+      ]
+    }
+  },
+  "unilateral_leg_dns": {
+    "T1_L": [
+      {
+        "idx": 607,
+        "cell_type": "DNge036",
+        "side": "R",
+        "nt_code": 1,
+        "flex_1hop_signed": 35.887,
+        "ext_1hop_signed": 0.0,
+        "flex_2hop_signed": 6.154,
+        "ext_2hop_signed": 8.141,
+        "flex_eff_signed": 36.194,
+        "ext_eff_signed": 0.407,
+        "si_flex": 0.997,
+        "si_all": 0.995,
+        "leg_abs_profile": {
+          "T1_L": 36.818,
+          "T2_L": 0.046,
+          "T1_R": 0.074,
+          "T2_R": 0.018,
+          "T3_L": 0.026,
+          "T3_R": 0.023
+        }
+      },
+      {
+        "idx": 41003,
+        "cell_type": "DNg97",
+        "side": "R",
+        "nt_code": 1,
+        "flex_1hop_signed": 30.062,
+        "ext_1hop_signed": 0.552,
+        "flex_2hop_signed": 34.549,
+        "ext_2hop_signed": 10.16,
+        "flex_eff_signed": 31.789,
+        "ext_eff_signed": 1.06,
+        "si_flex": 0.838,
+        "si_all": 0.822,
+        "leg_abs_profile": {
+          "T1_L": 35.489,
+          "T2_L": 6.179,
+          "T1_R": 0.111,
+          "T2_R": 0.373,
+          "T3_L": 0.472,
+          "T3_R": 0.528
+        }
+      },
+      {
+        "idx": 2445,
+        "cell_type": "DNg54",
+        "side": "R",
+        "nt_code": 1,
+        "flex_1hop_signed": 15.222,
+        "ext_1hop_signed": 4.37,
+        "flex_2hop_signed": 15.948,
+        "ext_2hop_signed": 7.755,
+        "flex_eff_signed": 16.019,
+        "ext_eff_signed": 4.758,
+        "si_flex": 0.986,
+        "si_all": 0.984,
+        "leg_abs_profile": {
+          "T1_L": 21.518,
+          "T2_L": 0.291,
+          "T1_R": 0.009,
+          "T2_R": 0.015,
+          "T3_L": 0.012,
+          "T3_R": 0.017
+        }
+      },
+      {
+        "idx": 1332,
+        "cell_type": "DNg101",
+        "side": "L",
+        "nt_code": 1,
+        "flex_1hop_signed": 12.536,
+        "ext_1hop_signed": 0.0,
+        "flex_2hop_signed": 63.251,
+        "ext_2hop_signed": 27.648,
+        "flex_eff_signed": 15.698,
+        "ext_eff_signed": 1.382,
+        "si_flex": 0.951,
+        "si_all": 0.942,
+        "leg_abs_profile": {
+          "T1_L": 17.94,
+          "T2_L": 0.706,
+          "T1_R": 0.069,
+          "T2_R": 0.179,
+          "T3_L": 0.062,
+          "T3_R": 0.096
+        }
+      },
+      {
+        "idx": 1271,
+        "cell_type": "DNge043",
+        "side": "L",
+        "nt_code": 1,
+        "flex_1hop_signed": 9.74,
+        "ext_1hop_signed": 0.0,
+        "flex_2hop_signed": 1.689,
+        "ext_2hop_signed": 0.655,
+        "flex_eff_signed": 9.824,
+        "ext_eff_signed": 0.033,
+        "si_flex": 0.959,
+        "si_all": 0.937,
+        "leg_abs_profile": {
+          "T1_L": 10.013,
+          "T2_L": 0.299,
+          "T1_R": 0.156,
+          "T2_R": 0.083,
+          "T3_L": 0.01,
+          "T3_R": 0.126
+        }
+      },
+      {
+        "idx": 40728,
+        "cell_type": "DNge061",
+        "side": "L",
+        "nt_code": 1,
+        "flex_1hop_signed": 6.739,
+        "ext_1hop_signed": 0.0,
+        "flex_2hop_signed": 4.818,
+        "ext_2hop_signed": 0.593,
+        "flex_eff_signed": 6.98,
+        "ext_eff_signed": 0.03,
+        "si_flex": 0.998,
+        "si_all": 0.998,
+        "leg_abs_profile": {
+          "T1_L": 7.095,
+          "T2_L": 0.0,
+          "T1_R": 0.0,
+          "T2_R": 0.009,
+          "T3_L": 0.0,
+          "T3_R": 0.007
+        }
+      },
+      {
+        "idx": 3240,
+        "cell_type": "DNge100",
+        "side": "R",
+        "nt_code": 1,
+        "flex_1hop_signed": 6.939,
+        "ext_1hop_signed": 0.0,
+        "flex_2hop_signed": 0.447,
+        "ext_2hop_signed": -2.364,
+        "flex_eff_signed": 6.961,
+        "ext_eff_signed": -0.118,
+        "si_flex": 0.999,
+        "si_all": 0.996,
+        "leg_abs_profile": {
+          "T1_L": 7.119,
+          "T2_L": 0.001,
+          "T1_R": 0.005,
+          "T2_R": 0.013,
+          "T3_L": 0.0,
+          "T3_R": 0.011
+        }
+      },
+      {
+        "idx": 2083,
+        "cell_type": "DNge148",
+        "side": "R",
+        "nt_code": 1,
+        "flex_1hop_signed": 9.595,
+        "ext_1hop_signed": 0.0,
+        "flex_2hop_signed": 29.898,
+        "ext_2hop_signed": -1.006,
+        "flex_eff_signed": 11.09,
+        "ext_eff_signed": -0.05,
+        "si_flex": 0.814,
+        "si_all": 0.768,
+        "leg_abs_profile": {
+          "T1_L": 11.516,
+          "T2_L": 3.356,
+          "T1_R": 0.021,
+          "T2_R": 0.054,
+          "T3_L": 0.011,
+          "T3_R": 0.042
+        }
+      },
+      {
+        "idx": 67873,
+        "cell_type": "DNge061",
+        "side": "L",
+        "nt_code": 1,
+        "flex_1hop_signed": 6.286,
+        "ext_1hop_signed": 0.0,
+        "flex_2hop_signed": 8.327,
+        "ext_2hop_signed": 0.56,
+        "flex_eff_signed": 6.702,
+        "ext_eff_signed": 0.028,
+        "si_flex": 1.0,
+        "si_all": 1.0,
+        "leg_abs_profile": {
+          "T1_L": 6.888,
+          "T2_L": 0.0,
+          "T1_R": 0.0,
+          "T2_R": 0.0,
+          "T3_L": 0.0,
+          "T3_R": 0.0
+        }
+      },
+      {
+        "idx": 7559,
+        "cell_type": "DNge178",
+        "side": "L",
+        "nt_code": 1,
+        "flex_1hop_signed": 5.303,
+        "ext_1hop_signed": 2.167,
+        "flex_2hop_signed": 3.592,
+        "ext_2hop_signed": 6.855,
+        "flex_eff_signed": 5.483,
+        "ext_eff_signed": 2.51,
+        "si_flex": 0.982,
+        "si_all": 0.987,
+        "leg_abs_profile": {
+          "T1_L": 8.304,
+          "T2_L": 0.0,
+          "T1_R": 0.108,
+          "T2_R": 0.0,
+          "T3_L": 0.0,
+          "T3_R": 0.0
+        }
+      },
+      {
+        "idx": 1929,
+        "cell_type": "DNg109",
+        "side": "R",
+        "nt_code": 1,
+        "flex_1hop_signed": 4.796,
+        "ext_1hop_signed": 0.0,
+        "flex_2hop_signed": 44.916,
+        "ext_2hop_signed": 8.326,
+        "flex_eff_signed": 7.042,
+        "ext_eff_signed": 0.416,
+        "si_flex": 0.812,
+        "si_all": 0.787,
+        "leg_abs_profile": {
+          "T1_L": 7.895,
+          "T2_L": 1.447,
+          "T1_R": 0.062,
+          "T2_R": 0.195,
+          "T3_L": 0.13,
+          "T3_R": 0.307
+        }
+      },
+      {
+        "idx": 965,
+        "cell_type": "DNge059",
+        "side": "L",
+        "nt_code": 1,
+        "flex_1hop_signed": 7.801,
+        "ext_1hop_signed": 0.0,
+        "flex_2hop_signed": 3.202,
+        "ext_2hop_signed": 0.43,
+        "flex_eff_signed": 7.961,
+        "ext_eff_signed": 0.022,
+        "si_flex": 0.764,
+        "si_all": 0.721,
+        "leg_abs_profile": {
+          "T1_L": 9.355,
+          "T2_L": 2.174,
+          "T1_R": 0.154,
+          "T2_R": 0.207,
+          "T3_L": 0.776,
+          "T3_R": 0.303
+        }
+      },
+      {
+        "idx": 43477,
+        "cell_type": "DNge003",
+        "side": "R",
+        "nt_code": 1,
+        "flex_1hop_signed": 7.78,
+        "ext_1hop_signed": 0.561,
+        "flex_2hop_signed": 4.246,
+        "ext_2hop_signed": 2.783,
+        "flex_eff_signed": 7.992,
+        "ext_eff_signed": 0.7,
+        "si_flex": 0.67,
+        "si_all": 0.681,
+        "leg_abs_profile": {
+          "T1_L": 9.355,
+          "T2_L": 0.408,
+          "T1_R": 2.471,
+          "T2_R": 0.678,
+          "T3_L": 0.504,
+          "T3_R": 0.317
+        }
+      },
+      {
+        "idx": 149,
+        "cell_type": "DNg16",
+        "side": "L",
+        "nt_code": 1,
+        "flex_1hop_signed": 9.438,
+        "ext_1hop_signed": 0.0,
+        "flex_2hop_signed": 103.662,
+        "ext_2hop_signed": -5.501,
+        "flex_eff_signed": 14.622,
+        "ext_eff_signed": -0.275,
+        "si_flex": 0.505,
+        "si_all": 0.476,
+        "leg_abs_profile": {
+          "T1_L": 15.37,
+          "T2_L": 4.312,
+          "T1_R": 0.038,
+          "T2_R": 0.463,
+          "T3_L": 11.135,
+          "T3_R": 0.98
+        }
+      },
+      {
+        "idx": 916,
+        "cell_type": "DNb06",
+        "side": "R",
+        "nt_code": 1,
+        "flex_1hop_signed": 4.149,
+        "ext_1hop_signed": 0.0,
+        "flex_2hop_signed": -3.186,
+        "ext_2hop_signed": 1.356,
+        "flex_eff_signed": 3.99,
+        "ext_eff_signed": 0.068,
+        "si_flex": 0.925,
+        "si_all": 0.843,
+        "leg_abs_profile": {
+          "T1_L": 4.505,
+          "T2_L": 0.485,
+          "T1_R": 0.27,
+          "T2_R": 0.011,
+          "T3_L": 0.013,
+          "T3_R": 0.058
+        }
+      },
+      {
+        "idx": 48667,
+        "cell_type": "DNge077",
+        "side": "R",
+        "nt_code": 1,
+        "flex_1hop_signed": 2.708,
+        "ext_1hop_signed": 0.0,
+        "flex_2hop_signed": 3.043,
+        "ext_2hop_signed": 0.217,
+        "flex_eff_signed": 2.86,
+        "ext_eff_signed": 0.011,
+        "si_flex": 0.982,
+        "si_all": 0.982,
+        "leg_abs_profile": {
+          "T1_L": 3.753,
+          "T2_L": 0.046,
+          "T1_R": 0.017,
+          "T2_R": 0.002,
+          "T3_L": 0.004,
+          "T3_R": 0.0
+        }
+      },
+      {
+        "idx": 2755,
+        "cell_type": "DNge028",
+        "side": "L",
+        "nt_code": 1,
+        "flex_1hop_signed": 0.824,
+        "ext_1hop_signed": 0.0,
+        "flex_2hop_signed": 39.278,
+        "ext_2hop_signed": 7.223,
+        "flex_eff_signed": 2.788,
+        "ext_eff_signed": 0.361,
+        "si_flex": 0.996,
+        "si_all": 0.995,
+        "leg_abs_profile": {
+          "T1_L": 3.693,
+          "T2_L": 0.004,
+          "T1_R": 0.013,
+          "T2_R": 0.0,
+          "T3_L": 0.003,
+          "T3_R": 0.0
+        }
+      },
+      {
+        "idx": 2137,
+        "cell_type": "DNg50",
+        "side": "R",
+        "nt_code": 1,
+        "flex_1hop_signed": 4.722,
+        "ext_1hop_signed": 0.0,
+        "flex_2hop_signed": 4.197,
+        "ext_2hop_signed": -0.018,
+        "flex_eff_signed": 4.931,
+        "ext_eff_signed": -0.001,
+        "si_flex": 0.73,
+        "si_all": 0.729,
+        "leg_abs_profile": {
+          "T1_L": 4.945,
+          "T2_L": 1.761,
+          "T1_R": 0.0,
+          "T2_R": 0.005,
+          "T3_L": 0.071,
+          "T3_R": 0.0
+        }
+      },
+      {
+        "idx": 3245,
+        "cell_type": "DNg61",
+        "side": "L",
+        "nt_code": 1,
+        "flex_1hop_signed": 2.508,
+        "ext_1hop_signed": 0.0,
+        "flex_2hop_signed": 0.237,
+        "ext_2hop_signed": 0.026,
+        "flex_eff_signed": 2.519,
+        "ext_eff_signed": 0.001,
+        "si_flex": 0.998,
+        "si_all": 0.995,
+        "leg_abs_profile": {
+          "T1_L": 2.544,
+          "T2_L": 0.002,
+          "T1_R": 0.0,
+          "T2_R": 0.006,
+          "T3_L": 0.003,
+          "T3_R": 0.0
+        }
+      },
+      {
+        "idx": 568,
+        "cell_type": "DNge003",
+        "side": "L",
+        "nt_code": 1,
+        "flex_1hop_signed": 5.186,
+        "ext_1hop_signed": 0.374,
+        "flex_2hop_signed": 2.213,
+        "ext_2hop_signed": 2.823,
+        "flex_eff_signed": 5.296,
+        "ext_eff_signed": 0.515,
+        "si_flex": 0.607,
+        "si_all": 0.62,
+        "leg_abs_profile": {
+          "T1_L": 6.482,
+          "T2_L": 0.301,
+          "T1_R": 2.646,
+          "T2_R": 0.423,
+          "T3_L": 0.248,
+          "T3_R": 0.346
+        }
+      },
+      {
+        "idx": 430,
+        "cell_type": "DNg37",
+        "side": "R",
+        "nt_code": 1,
+        "flex_1hop_signed": 2.845,
+        "ext_1hop_signed": 0.0,
+        "flex_2hop_signed": 37.496,
+        "ext_2hop_signed": 0.804,
+        "flex_eff_signed": 4.72,
+        "ext_eff_signed": 0.04,
+        "si_flex": 0.628,
+        "si_all": 0.627,
+        "leg_abs_profile": {
+          "T1_L": 5.79,
+          "T2_L": 2.892,
+          "T1_R": 0.193,
+          "T2_R": 0.135,
+          "T3_L": 0.14,
+          "T3_R": 0.079
+        }
+      },
+      {
+        "idx": 2747,
+        "cell_type": "DNge039",
+        "side": "L",
+        "nt_code": 1,
+        "flex_1hop_signed": 1.278,
+        "ext_1hop_signed": 5.447,
+        "flex_2hop_signed": 9.993,
+        "ext_2hop_signed": 9.373,
+        "flex_eff_signed": 1.777,
+        "ext_eff_signed": 5.916,
+        "si_flex": 0.958,
+        "si_all": 0.987,
+        "leg_abs_profile": {
+          "T1_L": 8.272,
+          "T2_L": 0.009,
+          "T1_R": 0.096,
+          "T2_R": 0.0,
+          "T3_L": 0.008,
+          "T3_R": 0.0
+        }
+      },
+      {
+        "idx": 15598,
+        "cell_type": "DNge078",
+        "side": "R",
+        "nt_code": 1,
+        "flex_1hop_signed": 1.607,
+        "ext_1hop_signed": 0.0,
+        "flex_2hop_signed": 3.906,
+        "ext_2hop_signed": 5.035,
+        "flex_eff_signed": 1.803,
+        "ext_eff_signed": 0.252,
+        "si_flex": 0.971,
+        "si_all": 0.975,
+        "leg_abs_profile": {
+          "T1_L": 2.623,
+          "T2_L": 0.002,
+          "T1_R": 0.038,
+          "T2_R": 0.007,
+          "T3_L": 0.002,
+          "T3_R": 0.019
+        }
+      },
+      {
+        "idx": 2082,
+        "cell_type": "DNge001",
+        "side": "L",
+        "nt_code": 1,
+        "flex_1hop_signed": 1.063,
+        "ext_1hop_signed": 0.0,
+        "flex_2hop_signed": 24.444,
+        "ext_2hop_signed": -0.046,
+        "flex_eff_signed": 2.285,
+        "ext_eff_signed": -0.002,
+        "si_flex": 0.855,
+        "si_all": 0.847,
+        "leg_abs_profile": {
+          "T1_L": 2.782,
+          "T2_L": 0.0,
+          "T1_R": 0.503,
+          "T2_R": 0.0,
+          "T3_L": 0.0,
+          "T3_R": 0.0
+        }
+      },
+      {
+        "idx": 506,
+        "cell_type": "DNge011",
+        "side": "L",
+        "nt_code": 1,
+        "flex_1hop_signed": 0.0,
+        "ext_1hop_signed": 5.667,
+        "flex_2hop_signed": 30.412,
+        "ext_2hop_signed": 7.879,
+        "flex_eff_signed": 1.521,
+        "ext_eff_signed": 6.061,
+        "si_flex": 0.88,
+        "si_all": 0.961,
+        "leg_abs_profile": {
+          "T1_L": 9.277,
+          "T2_L": 0.08,
+          "T1_R": 0.295,
+          "T2_R": 0.001,
+          "T3_L": 0.0,
+          "T3_R": 0.0
+        }
+      }
+    ],
+    "T2_L": [
+      {
+        "idx": 1517,
+        "cell_type": "DNge073",
+        "side": "R",
+        "nt_code": 1,
+        "flex_1hop_signed": 19.009,
+        "ext_1hop_signed": 0.501,
+        "flex_2hop_signed": 18.184,
+        "ext_2hop_signed": 6.789,
+        "flex_eff_signed": 19.918,
+        "ext_eff_signed": 0.841,
+        "si_flex": 0.797,
+        "si_all": 0.775,
+        "leg_abs_profile": {
+          "T1_L": 2.597,
+          "T2_L": 22.124,
+          "T1_R": 0.32,
+          "T2_R": 0.503,
+          "T3_L": 2.409,
+          "T3_R": 0.596
+        }
+      },
+      {
+        "idx": 1373,
+        "cell_type": "DNge049",
+        "side": "R",
+        "nt_code": 1,
+        "flex_1hop_signed": 17.644,
+        "ext_1hop_signed": 6.855,
+        "flex_2hop_signed": 40.964,
+        "ext_2hop_signed": 18.448,
+        "flex_eff_signed": 19.692,
+        "ext_eff_signed": 7.777,
+        "si_flex": 0.561,
+        "si_all": 0.55,
+        "leg_abs_profile": {
+          "T1_L": 12.323,
+          "T2_L": 30.191,
+          "T1_R": 0.321,
+          "T2_R": 0.511,
+          "T3_L": 11.252,
+          "T3_R": 0.337
+        }
+      },
+      {
+        "idx": 84,
+        "cell_type": "DNp11",
+        "side": "R",
+        "nt_code": 1,
+        "flex_1hop_signed": 10.688,
+        "ext_1hop_signed": 0.0,
+        "flex_2hop_signed": 21.869,
+        "ext_2hop_signed": 0.163,
+        "flex_eff_signed": 11.781,
+        "ext_eff_signed": 0.008,
+        "si_flex": 0.694,
+        "si_all": 0.686,
+        "leg_abs_profile": {
+          "T1_L": 0.646,
+          "T2_L": 12.33,
+          "T1_R": 1.533,
+          "T2_R": 0.822,
+          "T3_L": 2.037,
+          "T3_R": 0.612
+        }
+      },
+      {
+        "idx": 1319,
+        "cell_type": "DNp07",
+        "side": "R",
+        "nt_code": 1,
+        "flex_1hop_signed": 10.646,
+        "ext_1hop_signed": 0.698,
+        "flex_2hop_signed": 1.464,
+        "ext_2hop_signed": 20.857,
+        "flex_eff_signed": 10.719,
+        "ext_eff_signed": 1.741,
+        "si_flex": 0.746,
+        "si_all": 0.623,
+        "leg_abs_profile": {
+          "T1_L": 2.744,
+          "T2_L": 13.826,
+          "T1_R": 1.344,
+          "T2_R": 1.532,
+          "T3_L": 2.279,
+          "T3_R": 0.459
+        }
+      },
+      {
+        "idx": 375,
+        "cell_type": "DNa01",
+        "side": "L",
+        "nt_code": 1,
+        "flex_1hop_signed": 7.607,
+        "ext_1hop_signed": 0.0,
+        "flex_2hop_signed": 30.367,
+        "ext_2hop_signed": -0.418,
+        "flex_eff_signed": 9.126,
+        "ext_eff_signed": -0.021,
+        "si_flex": 0.596,
+        "si_all": 0.569,
+        "leg_abs_profile": {
+          "T1_L": 0.803,
+          "T2_L": 10.955,
+          "T1_R": 0.016,
+          "T2_R": 0.913,
+          "T3_L": 5.916,
+          "T3_R": 0.647
+        }
+      },
+      {
+        "idx": 767,
+        "cell_type": "DNg88",
+        "side": "L",
+        "nt_code": 1,
+        "flex_1hop_signed": 10.977,
+        "ext_1hop_signed": 0.0,
+        "flex_2hop_signed": 20.195,
+        "ext_2hop_signed": -3.768,
+        "flex_eff_signed": 11.986,
+        "ext_eff_signed": -0.188,
+        "si_flex": 0.484,
+        "si_all": 0.483,
+        "leg_abs_profile": {
+          "T1_L": 0.513,
+          "T2_L": 12.856,
+          "T1_R": 0.099,
+          "T2_R": 0.506,
+          "T3_L": 10.591,
+          "T3_R": 2.028
+        }
+      },
+      {
+        "idx": 3210,
+        "cell_type": "DNge010",
+        "side": "L",
+        "nt_code": 1,
+        "flex_1hop_signed": 1.096,
+        "ext_1hop_signed": 0.0,
+        "flex_2hop_signed": 30.646,
+        "ext_2hop_signed": 16.419,
+        "flex_eff_signed": 2.628,
+        "ext_eff_signed": 0.821,
+        "si_flex": 0.949,
+        "si_all": 0.963,
+        "leg_abs_profile": {
+          "T1_L": 0.029,
+          "T2_L": 4.226,
+          "T1_R": 0.0,
+          "T2_R": 0.058,
+          "T3_L": 0.057,
+          "T3_R": 0.017
+        }
+      },
+      {
+        "idx": 3366,
+        "cell_type": "",
+        "side": "R",
+        "nt_code": 1,
+        "flex_1hop_signed": 5.406,
+        "ext_1hop_signed": 0.0,
+        "flex_2hop_signed": 23.847,
+        "ext_2hop_signed": 0.286,
+        "flex_eff_signed": 6.598,
+        "ext_eff_signed": 0.014,
+        "si_flex": 0.573,
+        "si_all": 0.557,
+        "leg_abs_profile": {
+          "T1_L": 1.673,
+          "T2_L": 7.369,
+          "T1_R": 0.009,
+          "T2_R": 0.004,
+          "T3_L": 4.108,
+          "T3_R": 0.064
+        }
+      },
+      {
+        "idx": 46051,
+        "cell_type": "DNa02",
+        "side": "L",
+        "nt_code": 1,
+        "flex_1hop_signed": 3.742,
+        "ext_1hop_signed": 0.0,
+        "flex_2hop_signed": 1.546,
+        "ext_2hop_signed": -0.202,
+        "flex_eff_signed": 3.82,
+        "ext_eff_signed": -0.01,
+        "si_flex": 0.836,
+        "si_all": 0.636,
+        "leg_abs_profile": {
+          "T1_L": 1.874,
+          "T2_L": 4.43,
+          "T1_R": 0.017,
+          "T2_R": 0.109,
+          "T3_L": 0.322,
+          "T3_R": 0.211
+        }
+      },
+      {
+        "idx": 51490,
+        "cell_type": "DNpe016",
+        "side": "L",
+        "nt_code": 1,
+        "flex_1hop_signed": 0.835,
+        "ext_1hop_signed": 0.0,
+        "flex_2hop_signed": 22.991,
+        "ext_2hop_signed": 2.004,
+        "flex_eff_signed": 1.984,
+        "ext_eff_signed": 0.1,
+        "si_flex": 0.802,
+        "si_all": 0.8,
+        "leg_abs_profile": {
+          "T1_L": 0.252,
+          "T2_L": 2.461,
+          "T1_R": 0.018,
+          "T2_R": 0.078,
+          "T3_L": 0.212,
+          "T3_R": 0.056
+        }
+      },
+      {
+        "idx": 881,
+        "cell_type": "DNp05",
+        "side": "R",
+        "nt_code": 1,
+        "flex_1hop_signed": 2.616,
+        "ext_1hop_signed": 0.0,
+        "flex_2hop_signed": 7.587,
+        "ext_2hop_signed": -0.775,
+        "flex_eff_signed": 2.995,
+        "ext_eff_signed": -0.039,
+        "si_flex": 0.586,
+        "si_all": 0.557,
+        "leg_abs_profile": {
+          "T1_L": 0.262,
+          "T2_L": 3.599,
+          "T1_R": 0.255,
+          "T2_R": 0.278,
+          "T3_L": 1.606,
+          "T3_R": 0.462
+        }
+      },
+      {
+        "idx": 508,
+        "cell_type": "DNp43",
+        "side": "L",
+        "nt_code": 1,
+        "flex_1hop_signed": 0.0,
+        "ext_1hop_signed": 0.0,
+        "flex_2hop_signed": 36.398,
+        "ext_2hop_signed": 15.822,
+        "flex_eff_signed": 1.82,
+        "ext_eff_signed": 0.791,
+        "si_flex": 0.655,
+        "si_all": 0.644,
+        "leg_abs_profile": {
+          "T1_L": 0.821,
+          "T2_L": 2.64,
+          "T1_R": 0.027,
+          "T2_R": 0.16,
+          "T3_L": 0.349,
+          "T3_R": 0.103
+        }
+      },
+      {
+        "idx": 4720,
+        "cell_type": "DNg45",
+        "side": "R",
+        "nt_code": 1,
+        "flex_1hop_signed": 1.046,
+        "ext_1hop_signed": 0.0,
+        "flex_2hop_signed": 11.825,
+        "ext_2hop_signed": 0.509,
+        "flex_eff_signed": 1.637,
+        "ext_eff_signed": 0.025,
+        "si_flex": 0.648,
+        "si_all": 0.628,
+        "leg_abs_profile": {
+          "T1_L": 0.209,
+          "T2_L": 1.708,
+          "T1_R": 0.091,
+          "T2_R": 0.086,
+          "T3_L": 0.573,
+          "T3_R": 0.053
+        }
+      },
+      {
+        "idx": 449,
+        "cell_type": "DNpe017",
+        "side": "L",
+        "nt_code": 1,
+        "flex_1hop_signed": 2.21,
+        "ext_1hop_signed": 0.41,
+        "flex_2hop_signed": 2.211,
+        "ext_2hop_signed": 3.297,
+        "flex_eff_signed": 2.321,
+        "ext_eff_signed": 0.575,
+        "si_flex": 0.573,
+        "si_all": 0.511,
+        "leg_abs_profile": {
+          "T1_L": 1.076,
+          "T2_L": 3.774,
+          "T1_R": 0.638,
+          "T2_R": 0.629,
+          "T3_L": 0.647,
+          "T3_R": 0.625
+        }
+      },
+      {
+        "idx": 166,
+        "cell_type": "DNp02",
+        "side": "L",
+        "nt_code": 1,
+        "flex_1hop_signed": 0.65,
+        "ext_1hop_signed": 0.944,
+        "flex_2hop_signed": 19.906,
+        "ext_2hop_signed": -0.203,
+        "flex_eff_signed": 1.645,
+        "ext_eff_signed": 0.933,
+        "si_flex": 0.363,
+        "si_all": 0.451,
+        "leg_abs_profile": {
+          "T1_L": 0.544,
+          "T2_L": 2.761,
+          "T1_R": 0.419,
+          "T2_R": 1.005,
+          "T3_L": 0.754,
+          "T3_R": 0.644
+        }
+      },
+      {
+        "idx": 1127,
+        "cell_type": "DNge042",
+        "side": "L",
+        "nt_code": 1,
+        "flex_1hop_signed": 0.422,
+        "ext_1hop_signed": 0.0,
+        "flex_2hop_signed": 5.872,
+        "ext_2hop_signed": -1.565,
+        "flex_eff_signed": 0.715,
+        "ext_eff_signed": -0.078,
+        "si_flex": 0.747,
+        "si_all": 0.692,
+        "leg_abs_profile": {
+          "T1_L": 0.102,
+          "T2_L": 0.855,
+          "T1_R": 0.015,
+          "T2_R": 0.188,
+          "T3_L": 0.031,
+          "T3_R": 0.044
+        }
+      },
+      {
+        "idx": 864,
+        "cell_type": "DNae002",
+        "side": "L",
+        "nt_code": 1,
+        "flex_1hop_signed": 0.638,
+        "ext_1hop_signed": 0.0,
+        "flex_2hop_signed": 0.025,
+        "ext_2hop_signed": 0.0,
+        "flex_eff_signed": 0.639,
+        "ext_eff_signed": 0.0,
+        "si_flex": 0.733,
+        "si_all": 0.709,
+        "leg_abs_profile": {
+          "T1_L": 0.031,
+          "T2_L": 0.658,
+          "T1_R": 0.005,
+          "T2_R": 0.111,
+          "T3_L": 0.015,
+          "T3_R": 0.108
+        }
+      },
+      {
+        "idx": 11546,
+        "cell_type": "DNg01_c",
+        "side": "R",
+        "nt_code": 1,
+        "flex_1hop_signed": 0.0,
+        "ext_1hop_signed": 0.0,
+        "flex_2hop_signed": 10.749,
+        "ext_2hop_signed": 0.005,
+        "flex_eff_signed": 0.537,
+        "ext_eff_signed": 0.0,
+        "si_flex": 0.515,
+        "si_all": 0.498,
+        "leg_abs_profile": {
+          "T1_L": 0.142,
+          "T2_L": 0.538,
+          "T1_R": 0.056,
+          "T2_R": 0.182,
+          "T3_L": 0.118,
+          "T3_R": 0.044
+        }
+      },
+      {
+        "idx": 1026,
+        "cell_type": "DNg19",
+        "side": "R",
+        "nt_code": 1,
+        "flex_1hop_signed": 0.0,
+        "ext_1hop_signed": 0.0,
+        "flex_2hop_signed": 5.928,
+        "ext_2hop_signed": 5.463,
+        "flex_eff_signed": 0.296,
+        "ext_eff_signed": 0.273,
+        "si_flex": 0.506,
+        "si_all": 0.55,
+        "leg_abs_profile": {
+          "T1_L": 0.485,
+          "T2_L": 0.785,
+          "T1_R": 0.022,
+          "T2_R": 0.049,
+          "T3_L": 0.044,
+          "T3_R": 0.041
+        }
+      },
+      {
+        "idx": 1782,
+        "cell_type": "DNg38",
+        "side": "L",
+        "nt_code": 2,
+        "flex_1hop_signed": 0.0,
+        "ext_1hop_signed": -1.353,
+        "flex_2hop_signed": 2.952,
+        "ext_2hop_signed": -5.344,
+        "flex_eff_signed": 0.148,
+        "ext_eff_signed": -1.62,
+        "si_flex": 0.466,
+        "si_all": 0.679,
+        "leg_abs_profile": {
+          "T1_L": 0.507,
+          "T2_L": 1.994,
+          "T1_R": 0.078,
+          "T2_R": 0.061,
+          "T3_L": 0.175,
+          "T3_R": 0.123
+        }
+      },
+      {
+        "idx": 192,
+        "cell_type": "DNpe056",
+        "side": "L",
+        "nt_code": 1,
+        "flex_1hop_signed": 0.0,
+        "ext_1hop_signed": 0.408,
+        "flex_2hop_signed": 2.155,
+        "ext_2hop_signed": 17.34,
+        "flex_eff_signed": 0.108,
+        "ext_eff_signed": 1.275,
+        "si_flex": 0.383,
+        "si_all": 0.76,
+        "leg_abs_profile": {
+          "T1_L": 0.2,
+          "T2_L": 1.384,
+          "T1_R": 0.043,
+          "T2_R": 0.069,
+          "T3_L": 0.079,
+          "T3_R": 0.047
+        }
+      },
+      {
+        "idx": 185,
+        "cell_type": "DNge037",
+        "side": "R",
+        "nt_code": 1,
+        "flex_1hop_signed": 0.0,
+        "ext_1hop_signed": 5.086,
+        "flex_2hop_signed": -12.599,
+        "ext_2hop_signed": 1.655,
+        "flex_eff_signed": -0.63,
+        "ext_eff_signed": 5.168,
+        "si_flex": 0.475,
+        "si_all": 0.637,
+        "leg_abs_profile": {
+          "T1_L": 1.084,
+          "T2_L": 6.28,
+          "T1_R": 0.128,
+          "T2_R": 0.056,
+          "T3_L": 2.182,
+          "T3_R": 0.129
+        }
+      },
+      {
+        "idx": 3711,
+        "cell_type": "DNge131",
+        "side": "R",
+        "nt_code": 2,
+        "flex_1hop_signed": 0.0,
+        "ext_1hop_signed": 0.0,
+        "flex_2hop_signed": -6.606,
+        "ext_2hop_signed": -3.696,
+        "flex_eff_signed": -0.33,
+        "ext_eff_signed": -0.185,
+        "si_flex": 0.71,
+        "si_all": 0.655,
+        "leg_abs_profile": {
+          "T1_L": 0.157,
+          "T2_L": 0.516,
+          "T1_R": 0.0,
+          "T2_R": 0.029,
+          "T3_L": 0.079,
+          "T3_R": 0.007
+        }
+      },
+      {
+        "idx": 628,
+        "cell_type": "DNpe002",
+        "side": "L",
+        "nt_code": 1,
+        "flex_1hop_signed": 0.0,
+        "ext_1hop_signed": 0.0,
+        "flex_2hop_signed": 0.789,
+        "ext_2hop_signed": 4.417,
+        "flex_eff_signed": 0.039,
+        "ext_eff_signed": 0.221,
+        "si_flex": 0.525,
+        "si_all": 0.474,
+        "leg_abs_profile": {
+          "T1_L": 0.488,
+          "T2_L": 0.733,
+          "T1_R": 0.032,
+          "T2_R": 0.108,
+          "T3_L": 0.07,
+          "T3_R": 0.115
+        }
+      },
+      {
+        "idx": 4645,
+        "cell_type": "DNge081",
+        "side": "L",
+        "nt_code": 1,
+        "flex_1hop_signed": 0.0,
+        "ext_1hop_signed": 0.612,
+        "flex_2hop_signed": -3.135,
+        "ext_2hop_signed": 0.762,
+        "flex_eff_signed": -0.157,
+        "ext_eff_signed": 0.65,
+        "si_flex": 0.628,
+        "si_all": 0.596,
+        "leg_abs_profile": {
+          "T1_L": 0.195,
+          "T2_L": 1.034,
+          "T1_R": 0.061,
+          "T2_R": 0.199,
+          "T3_L": 0.002,
+          "T3_R": 0.245
+        }
+      }
+    ],
+    "T1_R": [
+      {
+        "idx": 3247,
+        "cell_type": "DNg97",
+        "side": "L",
+        "nt_code": 1,
+        "flex_1hop_signed": 17.544,
+        "ext_1hop_signed": 0.0,
+        "flex_2hop_signed": 12.7,
+        "ext_2hop_signed": 8.474,
+        "flex_eff_signed": 18.179,
+        "ext_eff_signed": 0.424,
+        "si_flex": 0.65,
+        "si_all": 0.641,
+        "leg_abs_profile": {
+          "T1_L": 0.36,
+          "T2_L": 0.354,
+          "T1_R": 19.815,
+          "T2_R": 7.632,
+          "T3_L": 0.421,
+          "T3_R": 2.309
+        }
+      },
+      {
+        "idx": 136,
+        "cell_type": "DNge036",
+        "side": "L",
+        "nt_code": 1,
+        "flex_1hop_signed": 6.321,
+        "ext_1hop_signed": 0.0,
+        "flex_2hop_signed": 4.527,
+        "ext_2hop_signed": 1.576,
+        "flex_eff_signed": 6.548,
+        "ext_eff_signed": 0.079,
+        "si_flex": 0.946,
+        "si_all": 0.931,
+        "leg_abs_profile": {
+          "T1_L": 0.253,
+          "T2_L": 0.018,
+          "T1_R": 6.695,
+          "T2_R": 0.023,
+          "T3_L": 0.173,
+          "T3_R": 0.028
+        }
+      },
+      {
+        "idx": 43097,
+        "cell_type": "DNge105",
+        "side": "R",
+        "nt_code": 1,
+        "flex_1hop_signed": 4.886,
+        "ext_1hop_signed": 0.0,
+        "flex_2hop_signed": -0.185,
+        "ext_2hop_signed": 0.0,
+        "flex_eff_signed": 4.877,
+        "ext_eff_signed": 0.0,
+        "si_flex": 0.983,
+        "si_all": 0.977,
+        "leg_abs_profile": {
+          "T1_L": 0.004,
+          "T2_L": 0.021,
+          "T1_R": 4.895,
+          "T2_R": 0.002,
+          "T3_L": 0.078,
+          "T3_R": 0.008
+        }
+      },
+      {
+        "idx": 2498,
+        "cell_type": "DNg54",
+        "side": "L",
+        "nt_code": 1,
+        "flex_1hop_signed": 4.275,
+        "ext_1hop_signed": 0.0,
+        "flex_2hop_signed": 1.992,
+        "ext_2hop_signed": 2.856,
+        "flex_eff_signed": 4.375,
+        "ext_eff_signed": 0.143,
+        "si_flex": 0.951,
+        "si_all": 0.937,
+        "leg_abs_profile": {
+          "T1_L": 0.065,
+          "T2_L": 0.032,
+          "T1_R": 5.103,
+          "T2_R": 0.188,
+          "T3_L": 0.039,
+          "T3_R": 0.018
+        }
+      },
+      {
+        "idx": 725,
+        "cell_type": "DNpe013",
+        "side": "L",
+        "nt_code": 1,
+        "flex_1hop_signed": 3.878,
+        "ext_1hop_signed": 0.0,
+        "flex_2hop_signed": 1.057,
+        "ext_2hop_signed": 0.309,
+        "flex_eff_signed": 3.931,
+        "ext_eff_signed": 0.015,
+        "si_flex": 0.972,
+        "si_all": 0.972,
+        "leg_abs_profile": {
+          "T1_L": 0.008,
+          "T2_L": 0.009,
+          "T1_R": 3.953,
+          "T2_R": 0.022,
+          "T3_L": 0.002,
+          "T3_R": 0.074
+        }
+      },
+      {
+        "idx": 3485,
+        "cell_type": "DNg69",
+        "side": "R",
+        "nt_code": 1,
+        "flex_1hop_signed": 15.263,
+        "ext_1hop_signed": 0.0,
+        "flex_2hop_signed": -0.51,
+        "ext_2hop_signed": -0.013,
+        "flex_eff_signed": 15.237,
+        "ext_eff_signed": -0.001,
+        "si_flex": 0.459,
+        "si_all": 0.459,
+        "leg_abs_profile": {
+          "T1_L": 0.005,
+          "T2_L": 0.0,
+          "T1_R": 15.289,
+          "T2_R": 7.55,
+          "T3_L": 0.039,
+          "T3_R": 10.457
+        }
+      },
+      {
+        "idx": 40962,
+        "cell_type": "DNge061",
+        "side": "R",
+        "nt_code": 1,
+        "flex_1hop_signed": 2.288,
+        "ext_1hop_signed": 0.0,
+        "flex_2hop_signed": 0.774,
+        "ext_2hop_signed": 0.429,
+        "flex_eff_signed": 2.326,
+        "ext_eff_signed": 0.021,
+        "si_flex": 0.998,
+        "si_all": 0.998,
+        "leg_abs_profile": {
+          "T1_L": 0.0,
+          "T2_L": 0.0,
+          "T1_R": 2.35,
+          "T2_R": 0.005,
+          "T3_L": 0.0,
+          "T3_R": 0.0
+        }
+      },
+      {
+        "idx": 42843,
+        "cell_type": "DNge061",
+        "side": "R",
+        "nt_code": 1,
+        "flex_1hop_signed": 2.272,
+        "ext_1hop_signed": 0.0,
+        "flex_2hop_signed": 0.921,
+        "ext_2hop_signed": 0.309,
+        "flex_eff_signed": 2.318,
+        "ext_eff_signed": 0.015,
+        "si_flex": 0.995,
+        "si_all": 0.995,
+        "leg_abs_profile": {
+          "T1_L": 0.0,
+          "T2_L": 0.002,
+          "T1_R": 2.336,
+          "T2_R": 0.005,
+          "T3_L": 0.005,
+          "T3_R": 0.0
+        }
+      },
+      {
+        "idx": 1495,
+        "cell_type": "DNg101",
+        "side": "R",
+        "nt_code": 1,
+        "flex_1hop_signed": 2.127,
+        "ext_1hop_signed": 0.0,
+        "flex_2hop_signed": 13.746,
+        "ext_2hop_signed": 9.871,
+        "flex_eff_signed": 2.815,
+        "ext_eff_signed": 0.494,
+        "si_flex": 0.871,
+        "si_all": 0.829,
+        "leg_abs_profile": {
+          "T1_L": 0.248,
+          "T2_L": 0.094,
+          "T1_R": 4.5,
+          "T2_R": 0.429,
+          "T3_L": 0.074,
+          "T3_R": 0.085
+        }
+      },
+      {
+        "idx": 5055,
+        "cell_type": "DNge001",
+        "side": "R",
+        "nt_code": 1,
+        "flex_1hop_signed": 2.058,
+        "ext_1hop_signed": 0.0,
+        "flex_2hop_signed": 8.903,
+        "ext_2hop_signed": -0.641,
+        "flex_eff_signed": 2.503,
+        "ext_eff_signed": -0.032,
+        "si_flex": 0.873,
+        "si_all": 0.846,
+        "leg_abs_profile": {
+          "T1_L": 0.489,
+          "T2_L": 0.0,
+          "T1_R": 2.685,
+          "T2_R": 0.0,
+          "T3_L": 0.0,
+          "T3_R": 0.0
+        }
+      },
+      {
+        "idx": 770,
+        "cell_type": "DNb06",
+        "side": "L",
+        "nt_code": 1,
+        "flex_1hop_signed": 2.294,
+        "ext_1hop_signed": 0.0,
+        "flex_2hop_signed": -2.892,
+        "ext_2hop_signed": 0.177,
+        "flex_eff_signed": 2.149,
+        "ext_eff_signed": 0.009,
+        "si_flex": 0.805,
+        "si_all": 0.725,
+        "leg_abs_profile": {
+          "T1_L": 0.372,
+          "T2_L": 0.027,
+          "T1_R": 2.478,
+          "T2_R": 0.311,
+          "T3_L": 0.174,
+          "T3_R": 0.055
+        }
+      },
+      {
+        "idx": 45159,
+        "cell_type": "DNge148",
+        "side": "L",
+        "nt_code": 1,
+        "flex_1hop_signed": 3.623,
+        "ext_1hop_signed": 0.0,
+        "flex_2hop_signed": 1.379,
+        "ext_2hop_signed": -0.491,
+        "flex_eff_signed": 3.692,
+        "ext_eff_signed": -0.025,
+        "si_flex": 0.532,
+        "si_all": 0.529,
+        "leg_abs_profile": {
+          "T1_L": 0.059,
+          "T2_L": 0.085,
+          "T1_R": 3.921,
+          "T2_R": 3.297,
+          "T3_L": 0.035,
+          "T3_R": 0.012
+        }
+      },
+      {
+        "idx": 4375,
+        "cell_type": "DNg109",
+        "side": "L",
+        "nt_code": 1,
+        "flex_1hop_signed": 2.221,
+        "ext_1hop_signed": 0.0,
+        "flex_2hop_signed": 25.172,
+        "ext_2hop_signed": 12.74,
+        "flex_eff_signed": 3.48,
+        "ext_eff_signed": 0.637,
+        "si_flex": 0.513,
+        "si_all": 0.545,
+        "leg_abs_profile": {
+          "T1_L": 0.078,
+          "T2_L": 0.294,
+          "T1_R": 4.521,
+          "T2_R": 3.138,
+          "T3_L": 0.126,
+          "T3_R": 0.131
+        }
+      },
+      {
+        "idx": 117,
+        "cell_type": "DNg15",
+        "side": "L",
+        "nt_code": 1,
+        "flex_1hop_signed": 2.94,
+        "ext_1hop_signed": 2.034,
+        "flex_2hop_signed": -7.064,
+        "ext_2hop_signed": 2.217,
+        "flex_eff_signed": 2.586,
+        "ext_eff_signed": 2.145,
+        "si_flex": 0.518,
+        "si_all": 0.599,
+        "leg_abs_profile": {
+          "T1_L": 0.201,
+          "T2_L": 0.751,
+          "T1_R": 6.338,
+          "T2_R": 1.577,
+          "T3_L": 1.181,
+          "T3_R": 0.531
+        }
+      },
+      {
+        "idx": 2382,
+        "cell_type": "DNge080",
+        "side": "L",
+        "nt_code": 1,
+        "flex_1hop_signed": 1.894,
+        "ext_1hop_signed": 0.0,
+        "flex_2hop_signed": 5.663,
+        "ext_2hop_signed": -2.625,
+        "flex_eff_signed": 2.177,
+        "ext_eff_signed": -0.131,
+        "si_flex": 0.551,
+        "si_all": 0.536,
+        "leg_abs_profile": {
+          "T1_L": 0.013,
+          "T2_L": 0.025,
+          "T1_R": 2.472,
+          "T2_R": 1.942,
+          "T3_L": 0.065,
+          "T3_R": 0.092
+        }
+      },
+      {
+        "idx": 456,
+        "cell_type": "DNg37",
+        "side": "L",
+        "nt_code": 1,
+        "flex_1hop_signed": 2.172,
+        "ext_1hop_signed": 0.0,
+        "flex_2hop_signed": 4.041,
+        "ext_2hop_signed": 0.99,
+        "flex_eff_signed": 2.374,
+        "ext_eff_signed": 0.05,
+        "si_flex": 0.482,
+        "si_all": 0.481,
+        "leg_abs_profile": {
+          "T1_L": 0.481,
+          "T2_L": 0.061,
+          "T1_R": 3.148,
+          "T2_R": 2.362,
+          "T3_L": 0.3,
+          "T3_R": 0.188
+        }
+      },
+      {
+        "idx": 2192,
+        "cell_type": "DNge028",
+        "side": "R",
+        "nt_code": 1,
+        "flex_1hop_signed": 0.0,
+        "ext_1hop_signed": 0.0,
+        "flex_2hop_signed": 16.189,
+        "ext_2hop_signed": 0.712,
+        "flex_eff_signed": 0.809,
+        "ext_eff_signed": 0.036,
+        "si_flex": 0.825,
+        "si_all": 0.841,
+        "leg_abs_profile": {
+          "T1_L": 0.188,
+          "T2_L": 0.0,
+          "T1_R": 1.001,
+          "T2_R": 0.0,
+          "T3_L": 0.0,
+          "T3_R": 0.001
+        }
+      },
+      {
+        "idx": 920,
+        "cell_type": "DNg13",
+        "side": "L",
+        "nt_code": 1,
+        "flex_1hop_signed": 1.082,
+        "ext_1hop_signed": 0.0,
+        "flex_2hop_signed": 6.456,
+        "ext_2hop_signed": 5.019,
+        "flex_eff_signed": 1.405,
+        "ext_eff_signed": 0.251,
+        "si_flex": 0.636,
+        "si_all": 0.612,
+        "leg_abs_profile": {
+          "T1_L": 0.044,
+          "T2_L": 0.16,
+          "T1_R": 1.804,
+          "T2_R": 0.628,
+          "T3_L": 0.11,
+          "T3_R": 0.2
+        }
+      },
+      {
+        "idx": 7965,
+        "cell_type": "DNge019",
+        "side": "R",
+        "nt_code": 1,
+        "flex_1hop_signed": 0.0,
+        "ext_1hop_signed": 0.0,
+        "flex_2hop_signed": 7.598,
+        "ext_2hop_signed": 0.816,
+        "flex_eff_signed": 0.38,
+        "ext_eff_signed": 0.041,
+        "si_flex": 0.978,
+        "si_all": 0.96,
+        "leg_abs_profile": {
+          "T1_L": 0.027,
+          "T2_L": 0.0,
+          "T1_R": 0.636,
+          "T2_R": 0.0,
+          "T3_L": 0.0,
+          "T3_R": 0.0
+        }
+      },
+      {
+        "idx": 2504,
+        "cell_type": "DNge011",
+        "side": "R",
+        "nt_code": 1,
+        "flex_1hop_signed": 0.0,
+        "ext_1hop_signed": 1.467,
+        "flex_2hop_signed": 6.414,
+        "ext_2hop_signed": 4.537,
+        "flex_eff_signed": 0.321,
+        "ext_eff_signed": 1.694,
+        "si_flex": 0.853,
+        "si_all": 0.933,
+        "leg_abs_profile": {
+          "T1_L": 0.202,
+          "T2_L": 0.001,
+          "T1_R": 3.279,
+          "T2_R": 0.033,
+          "T3_L": 0.0,
+          "T3_R": 0.0
+        }
+      },
+      {
+        "idx": 8962,
+        "cell_type": "DNg12_e",
+        "side": "R",
+        "nt_code": 1,
+        "flex_1hop_signed": 0.0,
+        "ext_1hop_signed": 3.979,
+        "flex_2hop_signed": 5.39,
+        "ext_2hop_signed": 5.074,
+        "flex_eff_signed": 0.27,
+        "ext_eff_signed": 4.232,
+        "si_flex": 0.881,
+        "si_all": 0.986,
+        "leg_abs_profile": {
+          "T1_L": 0.067,
+          "T2_L": 0.0,
+          "T1_R": 4.702,
+          "T2_R": 0.0,
+          "T3_L": 0.0,
+          "T3_R": 0.002
+        }
+      },
+      {
+        "idx": 46052,
+        "cell_type": "DNge001",
+        "side": "R",
+        "nt_code": 1,
+        "flex_1hop_signed": 0.0,
+        "ext_1hop_signed": 2.127,
+        "flex_2hop_signed": 6.263,
+        "ext_2hop_signed": -0.955,
+        "flex_eff_signed": 0.313,
+        "ext_eff_signed": 2.08,
+        "si_flex": 0.518,
+        "si_all": 0.855,
+        "leg_abs_profile": {
+          "T1_L": 0.439,
+          "T2_L": 0.001,
+          "T1_R": 2.588,
+          "T2_R": 0.001,
+          "T3_L": 0.0,
+          "T3_R": 0.0
+        }
+      },
+      {
+        "idx": 7573,
+        "cell_type": "DNg12_e",
+        "side": "R",
+        "nt_code": 1,
+        "flex_1hop_signed": 0.0,
+        "ext_1hop_signed": 6.294,
+        "flex_2hop_signed": 4.308,
+        "ext_2hop_signed": 4.784,
+        "flex_eff_signed": 0.215,
+        "ext_eff_signed": 6.533,
+        "si_flex": 0.761,
+        "si_all": 0.98,
+        "leg_abs_profile": {
+          "T1_L": 0.146,
+          "T2_L": 0.0,
+          "T1_R": 7.004,
+          "T2_R": 0.0,
+          "T3_L": 0.0,
+          "T3_R": 0.0
+        }
+      },
+      {
+        "idx": 1891,
+        "cell_type": "DNge044",
+        "side": "R",
+        "nt_code": 1,
+        "flex_1hop_signed": 0.0,
+        "ext_1hop_signed": 0.0,
+        "flex_2hop_signed": 5.214,
+        "ext_2hop_signed": 2.818,
+        "flex_eff_signed": 0.261,
+        "ext_eff_signed": 0.141,
+        "si_flex": 0.907,
+        "si_all": 0.876,
+        "leg_abs_profile": {
+          "T1_L": 0.047,
+          "T2_L": 0.008,
+          "T1_R": 0.698,
+          "T2_R": 0.024,
+          "T3_L": 0.02,
+          "T3_R": 0.0
+        }
+      },
+      {
+        "idx": 6351,
+        "cell_type": "DNge021",
+        "side": "R",
+        "nt_code": 1,
+        "flex_1hop_signed": 0.0,
+        "ext_1hop_signed": 0.0,
+        "flex_2hop_signed": 9.186,
+        "ext_2hop_signed": 1.198,
+        "flex_eff_signed": 0.459,
+        "ext_eff_signed": 0.06,
+        "si_flex": 0.592,
+        "si_all": 0.601,
+        "leg_abs_profile": {
+          "T1_L": 0.451,
+          "T2_L": 0.0,
+          "T1_R": 0.68,
+          "T2_R": 0.0,
+          "T3_L": 0.0,
+          "T3_R": 0.0
+        }
+      }
+    ],
+    "T2_R": [
+      {
+        "idx": 225,
+        "cell_type": "DNp11",
+        "side": "L",
+        "nt_code": 1,
+        "flex_1hop_signed": 13.154,
+        "ext_1hop_signed": 0.0,
+        "flex_2hop_signed": 14.119,
+        "ext_2hop_signed": -0.157,
+        "flex_eff_signed": 13.86,
+        "ext_eff_signed": -0.008,
+        "si_flex": 0.788,
+        "si_all": 0.78,
+        "leg_abs_profile": {
+          "T1_L": 0.455,
+          "T2_L": 0.856,
+          "T1_R": 1.621,
+          "T2_R": 14.644,
+          "T3_L": 0.663,
+          "T3_R": 0.548
+        }
+      },
+      {
+        "idx": 657,
+        "cell_type": "DNa01",
+        "side": "R",
+        "nt_code": 1,
+        "flex_1hop_signed": 14.672,
+        "ext_1hop_signed": 0.0,
+        "flex_2hop_signed": 29.066,
+        "ext_2hop_signed": 0.715,
+        "flex_eff_signed": 16.125,
+        "ext_eff_signed": 0.036,
+        "si_flex": 0.726,
+        "si_all": 0.705,
+        "leg_abs_profile": {
+          "T1_L": 0.081,
+          "T2_L": 0.787,
+          "T1_R": 0.326,
+          "T2_R": 19.637,
+          "T3_L": 0.345,
+          "T3_R": 6.682
+        }
+      },
+      {
+        "idx": 551,
+        "cell_type": "DNge059",
+        "side": "R",
+        "nt_code": 1,
+        "flex_1hop_signed": 9.163,
+        "ext_1hop_signed": 0.0,
+        "flex_2hop_signed": 12.105,
+        "ext_2hop_signed": 0.309,
+        "flex_eff_signed": 9.768,
+        "ext_eff_signed": 0.015,
+        "si_flex": 0.885,
+        "si_all": 0.874,
+        "leg_abs_profile": {
+          "T1_L": 0.072,
+          "T2_L": 0.111,
+          "T1_R": 0.656,
+          "T2_R": 10.935,
+          "T3_L": 0.181,
+          "T3_R": 0.553
+        }
+      },
+      {
+        "idx": 4177,
+        "cell_type": "DNg50",
+        "side": "L",
+        "nt_code": 1,
+        "flex_1hop_signed": 10.81,
+        "ext_1hop_signed": 0.0,
+        "flex_2hop_signed": 4.919,
+        "ext_2hop_signed": 0.19,
+        "flex_eff_signed": 11.056,
+        "ext_eff_signed": 0.01,
+        "si_flex": 0.735,
+        "si_all": 0.732,
+        "leg_abs_profile": {
+          "T1_L": 0.0,
+          "T2_L": 0.0,
+          "T1_R": 0.001,
+          "T2_R": 11.077,
+          "T3_L": 0.002,
+          "T3_R": 4.044
+        }
+      },
+      {
+        "idx": 1726,
+        "cell_type": "DNge042",
+        "side": "R",
+        "nt_code": 1,
+        "flex_1hop_signed": 5.126,
+        "ext_1hop_signed": 0.0,
+        "flex_2hop_signed": 4.579,
+        "ext_2hop_signed": -1.178,
+        "flex_eff_signed": 5.354,
+        "ext_eff_signed": -0.059,
+        "si_flex": 0.98,
+        "si_all": 0.965,
+        "leg_abs_profile": {
+          "T1_L": 0.002,
+          "T2_L": 0.131,
+          "T1_R": 0.047,
+          "T2_R": 5.551,
+          "T3_L": 0.003,
+          "T3_R": 0.016
+        }
+      },
+      {
+        "idx": 47161,
+        "cell_type": "DNge073",
+        "side": "L",
+        "nt_code": 1,
+        "flex_1hop_signed": 10.173,
+        "ext_1hop_signed": 0.0,
+        "flex_2hop_signed": 31.722,
+        "ext_2hop_signed": 6.824,
+        "flex_eff_signed": 11.759,
+        "ext_eff_signed": 0.341,
+        "si_flex": 0.538,
+        "si_all": 0.514,
+        "leg_abs_profile": {
+          "T1_L": 0.62,
+          "T2_L": 0.452,
+          "T1_R": 1.056,
+          "T2_R": 13.011,
+          "T3_L": 0.646,
+          "T3_R": 9.541
+        }
+      },
+      {
+        "idx": 5598,
+        "cell_type": "DNg45",
+        "side": "L",
+        "nt_code": 1,
+        "flex_1hop_signed": 2.439,
+        "ext_1hop_signed": 0.0,
+        "flex_2hop_signed": 18.625,
+        "ext_2hop_signed": 0.572,
+        "flex_eff_signed": 3.37,
+        "ext_eff_signed": 0.029,
+        "si_flex": 0.785,
+        "si_all": 0.763,
+        "leg_abs_profile": {
+          "T1_L": 0.089,
+          "T2_L": 0.075,
+          "T1_R": 0.17,
+          "T2_R": 3.513,
+          "T3_L": 0.079,
+          "T3_R": 0.681
+        }
+      },
+      {
+        "idx": 374,
+        "cell_type": "DNg16",
+        "side": "R",
+        "nt_code": 1,
+        "flex_1hop_signed": 3.71,
+        "ext_1hop_signed": 0.161,
+        "flex_2hop_signed": 69.545,
+        "ext_2hop_signed": 0.194,
+        "flex_eff_signed": 7.187,
+        "ext_eff_signed": 0.17,
+        "si_flex": 0.554,
+        "si_all": 0.5,
+        "leg_abs_profile": {
+          "T1_L": 0.04,
+          "T2_L": 0.528,
+          "T1_R": 4.482,
+          "T2_R": 8.37,
+          "T3_L": 0.581,
+          "T3_R": 2.738
+        }
+      },
+      {
+        "idx": 7126,
+        "cell_type": "DNge144",
+        "side": "R",
+        "nt_code": 1,
+        "flex_1hop_signed": 1.835,
+        "ext_1hop_signed": 0.0,
+        "flex_2hop_signed": 51.083,
+        "ext_2hop_signed": 1.001,
+        "flex_eff_signed": 4.39,
+        "ext_eff_signed": 0.05,
+        "si_flex": 0.523,
+        "si_all": 0.51,
+        "leg_abs_profile": {
+          "T1_L": 0.024,
+          "T2_L": 0.206,
+          "T1_R": 0.464,
+          "T2_R": 4.501,
+          "T3_L": 0.14,
+          "T3_R": 3.495
+        }
+      },
+      {
+        "idx": 2290,
+        "cell_type": "DNg19",
+        "side": "L",
+        "nt_code": 1,
+        "flex_1hop_signed": 0.857,
+        "ext_1hop_signed": 0.0,
+        "flex_2hop_signed": 9.057,
+        "ext_2hop_signed": 6.625,
+        "flex_eff_signed": 1.31,
+        "ext_eff_signed": 0.331,
+        "si_flex": 0.904,
+        "si_all": 0.863,
+        "leg_abs_profile": {
+          "T1_L": 0.017,
+          "T2_L": 0.036,
+          "T1_R": 0.267,
+          "T2_R": 2.357,
+          "T3_L": 0.024,
+          "T3_R": 0.029
+        }
+      },
+      {
+        "idx": 45260,
+        "cell_type": "DNpe016",
+        "side": "R",
+        "nt_code": 1,
+        "flex_1hop_signed": 0.549,
+        "ext_1hop_signed": 0.0,
+        "flex_2hop_signed": 21.913,
+        "ext_2hop_signed": -0.273,
+        "flex_eff_signed": 1.644,
+        "ext_eff_signed": -0.014,
+        "si_flex": 0.775,
+        "si_all": 0.761,
+        "leg_abs_profile": {
+          "T1_L": 0.05,
+          "T2_L": 0.145,
+          "T1_R": 0.152,
+          "T2_R": 1.992,
+          "T3_L": 0.122,
+          "T3_R": 0.157
+        }
+      },
+      {
+        "idx": 3039,
+        "cell_type": "",
+        "side": "L",
+        "nt_code": 1,
+        "flex_1hop_signed": 0.968,
+        "ext_1hop_signed": 0.0,
+        "flex_2hop_signed": 0.0,
+        "ext_2hop_signed": 0.011,
+        "flex_eff_signed": 0.968,
+        "ext_eff_signed": 0.001,
+        "si_flex": 0.964,
+        "si_all": 0.881,
+        "leg_abs_profile": {
+          "T1_L": 0.0,
+          "T2_L": 0.052,
+          "T1_R": 0.0,
+          "T2_R": 0.97,
+          "T3_L": 0.072,
+          "T3_R": 0.006
+        }
+      },
+      {
+        "idx": 915,
+        "cell_type": "DNa13",
+        "side": "R",
+        "nt_code": 1,
+        "flex_1hop_signed": 2.278,
+        "ext_1hop_signed": 0.0,
+        "flex_2hop_signed": 1.726,
+        "ext_2hop_signed": 1.585,
+        "flex_eff_signed": 2.364,
+        "ext_eff_signed": 0.079,
+        "si_flex": 0.492,
+        "si_all": 0.458,
+        "leg_abs_profile": {
+          "T1_L": 0.173,
+          "T2_L": 0.262,
+          "T1_R": 0.15,
+          "T2_R": 3.367,
+          "T3_L": 0.771,
+          "T3_R": 2.625
+        }
+      },
+      {
+        "idx": 48669,
+        "cell_type": "DNpe017",
+        "side": "R",
+        "nt_code": 1,
+        "flex_1hop_signed": 1.935,
+        "ext_1hop_signed": 0.0,
+        "flex_2hop_signed": -2.338,
+        "ext_2hop_signed": 2.662,
+        "flex_eff_signed": 1.818,
+        "ext_eff_signed": 0.133,
+        "si_flex": 0.556,
+        "si_all": 0.494,
+        "leg_abs_profile": {
+          "T1_L": 0.635,
+          "T2_L": 0.655,
+          "T1_R": 0.468,
+          "T2_R": 2.829,
+          "T3_L": 0.808,
+          "T3_R": 0.331
+        }
+      },
+      {
+        "idx": 494,
+        "cell_type": "DNde002",
+        "side": "R",
+        "nt_code": 1,
+        "flex_1hop_signed": 1.328,
+        "ext_1hop_signed": 0.235,
+        "flex_2hop_signed": 12.025,
+        "ext_2hop_signed": 0.493,
+        "flex_eff_signed": 1.929,
+        "ext_eff_signed": 0.259,
+        "si_flex": 0.607,
+        "si_all": 0.463,
+        "leg_abs_profile": {
+          "T1_L": 0.188,
+          "T2_L": 0.081,
+          "T1_R": 2.022,
+          "T2_R": 2.317,
+          "T3_L": 0.14,
+          "T3_R": 0.258
+        }
+      },
+      {
+        "idx": 678,
+        "cell_type": "DNp09",
+        "side": "L",
+        "nt_code": 1,
+        "flex_1hop_signed": 0.0,
+        "ext_1hop_signed": 0.0,
+        "flex_2hop_signed": 21.533,
+        "ext_2hop_signed": -0.046,
+        "flex_eff_signed": 1.077,
+        "ext_eff_signed": -0.002,
+        "si_flex": 0.556,
+        "si_all": 0.536,
+        "leg_abs_profile": {
+          "T1_L": 0.047,
+          "T2_L": 0.097,
+          "T1_R": 0.052,
+          "T2_R": 1.123,
+          "T3_L": 0.105,
+          "T3_R": 0.671
+        }
+      },
+      {
+        "idx": 2185,
+        "cell_type": "DNge010",
+        "side": "R",
+        "nt_code": 1,
+        "flex_1hop_signed": 0.0,
+        "ext_1hop_signed": 0.0,
+        "flex_2hop_signed": 6.932,
+        "ext_2hop_signed": 9.793,
+        "flex_eff_signed": 0.347,
+        "ext_eff_signed": 0.49,
+        "si_flex": 0.898,
+        "si_all": 0.946,
+        "leg_abs_profile": {
+          "T1_L": 0.0,
+          "T2_L": 0.024,
+          "T1_R": 0.049,
+          "T2_R": 1.883,
+          "T3_L": 0.028,
+          "T3_R": 0.006
+        }
+      },
+      {
+        "idx": 25715,
+        "cell_type": "DNge013",
+        "side": "R",
+        "nt_code": 1,
+        "flex_1hop_signed": 0.586,
+        "ext_1hop_signed": 0.0,
+        "flex_2hop_signed": 5.468,
+        "ext_2hop_signed": -2.194,
+        "flex_eff_signed": 0.86,
+        "ext_eff_signed": -0.11,
+        "si_flex": 0.63,
+        "si_all": 0.572,
+        "leg_abs_profile": {
+          "T1_L": 0.019,
+          "T2_L": 0.168,
+          "T1_R": 0.155,
+          "T2_R": 0.976,
+          "T3_L": 0.199,
+          "T3_R": 0.19
+        }
+      },
+      {
+        "idx": 378,
+        "cell_type": "DNp73",
+        "side": "L",
+        "nt_code": 1,
+        "flex_1hop_signed": 0.0,
+        "ext_1hop_signed": 0.0,
+        "flex_2hop_signed": 19.423,
+        "ext_2hop_signed": 4.724,
+        "flex_eff_signed": 0.971,
+        "ext_eff_signed": 0.236,
+        "si_flex": 0.5,
+        "si_all": 0.502,
+        "leg_abs_profile": {
+          "T1_L": 0.073,
+          "T2_L": 0.653,
+          "T1_R": 0.245,
+          "T2_R": 1.871,
+          "T3_L": 0.514,
+          "T3_R": 0.369
+        }
+      },
+      {
+        "idx": 503,
+        "cell_type": "DNp06",
+        "side": "R",
+        "nt_code": 1,
+        "flex_1hop_signed": 0.0,
+        "ext_1hop_signed": 2.476,
+        "flex_2hop_signed": 20.71,
+        "ext_2hop_signed": 1.553,
+        "flex_eff_signed": 1.035,
+        "ext_eff_signed": 2.554,
+        "si_flex": 0.234,
+        "si_all": 0.474,
+        "leg_abs_profile": {
+          "T1_L": 0.695,
+          "T2_L": 1.558,
+          "T1_R": 0.481,
+          "T2_R": 3.812,
+          "T3_L": 0.833,
+          "T3_R": 0.669
+        }
+      },
+      {
+        "idx": 1787,
+        "cell_type": "DNb08",
+        "side": "R",
+        "nt_code": 1,
+        "flex_1hop_signed": 0.0,
+        "ext_1hop_signed": 0.0,
+        "flex_2hop_signed": 13.694,
+        "ext_2hop_signed": 6.497,
+        "flex_eff_signed": 0.685,
+        "ext_eff_signed": 0.325,
+        "si_flex": 0.641,
+        "si_all": 0.573,
+        "leg_abs_profile": {
+          "T1_L": 0.037,
+          "T2_L": 0.027,
+          "T1_R": 0.955,
+          "T2_R": 1.519,
+          "T3_L": 0.022,
+          "T3_R": 0.088
+        }
+      },
+      {
+        "idx": 45940,
+        "cell_type": "DNae008",
+        "side": "L",
+        "nt_code": 1,
+        "flex_1hop_signed": 0.0,
+        "ext_1hop_signed": 0.0,
+        "flex_2hop_signed": 13.263,
+        "ext_2hop_signed": 0.018,
+        "flex_eff_signed": 0.663,
+        "ext_eff_signed": 0.001,
+        "si_flex": 0.558,
+        "si_all": 0.532,
+        "leg_abs_profile": {
+          "T1_L": 0.043,
+          "T2_L": 0.069,
+          "T1_R": 0.003,
+          "T2_R": 0.673,
+          "T3_L": 0.025,
+          "T3_R": 0.451
+        }
+      },
+      {
+        "idx": 1815,
+        "cell_type": "DNb08",
+        "side": "R",
+        "nt_code": 1,
+        "flex_1hop_signed": 0.0,
+        "ext_1hop_signed": 0.0,
+        "flex_2hop_signed": 7.755,
+        "ext_2hop_signed": 6.349,
+        "flex_eff_signed": 0.388,
+        "ext_eff_signed": 0.317,
+        "si_flex": 0.631,
+        "si_all": 0.579,
+        "leg_abs_profile": {
+          "T1_L": 0.046,
+          "T2_L": 0.051,
+          "T1_R": 0.677,
+          "T2_R": 1.282,
+          "T3_L": 0.046,
+          "T3_R": 0.112
+        }
+      },
+      {
+        "idx": 2940,
+        "cell_type": "DNa14",
+        "side": "R",
+        "nt_code": 1,
+        "flex_1hop_signed": 0.0,
+        "ext_1hop_signed": 0.0,
+        "flex_2hop_signed": 12.058,
+        "ext_2hop_signed": 0.737,
+        "flex_eff_signed": 0.603,
+        "ext_eff_signed": 0.037,
+        "si_flex": 0.473,
+        "si_all": 0.453,
+        "leg_abs_profile": {
+          "T1_L": 0.041,
+          "T2_L": 0.152,
+          "T1_R": 0.114,
+          "T2_R": 0.805,
+          "T3_L": 0.298,
+          "T3_R": 0.366
+        }
+      },
+      {
+        "idx": 2160,
+        "cell_type": "DNge067",
+        "side": "R",
+        "nt_code": 2,
+        "flex_1hop_signed": -1.848,
+        "ext_1hop_signed": 0.0,
+        "flex_2hop_signed": -7.079,
+        "ext_2hop_signed": 0.91,
+        "flex_eff_signed": -2.202,
+        "ext_eff_signed": 0.046,
+        "si_flex": 0.526,
+        "si_all": 0.524,
+        "leg_abs_profile": {
+          "T1_L": 0.018,
+          "T2_L": 0.021,
+          "T1_R": 0.834,
+          "T2_R": 2.252,
+          "T3_L": 0.212,
+          "T3_R": 0.962
+        }
+      }
+    ],
+    "T3_L": [
+      {
+        "idx": 1939,
+        "cell_type": "DNg14",
+        "side": "R",
+        "nt_code": 1,
+        "flex_1hop_signed": 46.66,
+        "ext_1hop_signed": 19.701,
+        "flex_2hop_signed": -16.471,
+        "ext_2hop_signed": -8.748,
+        "flex_eff_signed": 45.836,
+        "ext_eff_signed": 19.263,
+        "si_flex": 0.998,
+        "si_all": 0.998,
+        "leg_abs_profile": {
+          "T1_L": 0.042,
+          "T2_L": 0.102,
+          "T1_R": 0.0,
+          "T2_R": 0.0,
+          "T3_L": 67.916,
+          "T3_R": 0.009
+        }
+      },
+      {
+        "idx": 187,
+        "cell_type": "DNg35",
+        "side": "R",
+        "nt_code": 1,
+        "flex_1hop_signed": 55.53,
+        "ext_1hop_signed": 0.0,
+        "flex_2hop_signed": 27.47,
+        "ext_2hop_signed": -11.672,
+        "flex_eff_signed": 56.904,
+        "ext_eff_signed": -0.584,
+        "si_flex": 0.673,
+        "si_all": 0.668,
+        "leg_abs_profile": {
+          "T1_L": 0.22,
+          "T2_L": 26.589,
+          "T1_R": 0.072,
+          "T2_R": 0.435,
+          "T3_L": 58.315,
+          "T3_R": 1.674
+        }
+      },
+      {
+        "idx": 21,
+        "cell_type": "pIP1",
+        "side": "L",
+        "nt_code": 1,
+        "flex_1hop_signed": 12.116,
+        "ext_1hop_signed": 0.0,
+        "flex_2hop_signed": 8.226,
+        "ext_2hop_signed": -0.074,
+        "flex_eff_signed": 12.527,
+        "ext_eff_signed": -0.004,
+        "si_flex": 0.661,
+        "si_all": 0.644,
+        "leg_abs_profile": {
+          "T1_L": 1.496,
+          "T2_L": 1.141,
+          "T1_R": 0.186,
+          "T2_R": 1.882,
+          "T3_L": 12.917,
+          "T3_R": 2.426
+        }
+      },
+      {
+        "idx": 2776,
+        "cell_type": "DNg95",
+        "side": "L",
+        "nt_code": 1,
+        "flex_1hop_signed": 14.247,
+        "ext_1hop_signed": 0.513,
+        "flex_2hop_signed": 49.844,
+        "ext_2hop_signed": -5.195,
+        "flex_eff_signed": 16.74,
+        "ext_eff_signed": 0.253,
+        "si_flex": 0.484,
+        "si_all": 0.46,
+        "leg_abs_profile": {
+          "T1_L": 7.031,
+          "T2_L": 12.976,
+          "T1_R": 0.115,
+          "T2_R": 0.366,
+          "T3_L": 17.835,
+          "T3_R": 0.45
+        }
+      },
+      {
+        "idx": 2800,
+        "cell_type": "DNp46",
+        "side": "R",
+        "nt_code": 1,
+        "flex_1hop_signed": 2.67,
+        "ext_1hop_signed": 0.0,
+        "flex_2hop_signed": 9.41,
+        "ext_2hop_signed": 0.179,
+        "flex_eff_signed": 3.141,
+        "ext_eff_signed": 0.009,
+        "si_flex": 0.875,
+        "si_all": 0.856,
+        "leg_abs_profile": {
+          "T1_L": 0.203,
+          "T2_L": 0.126,
+          "T1_R": 0.059,
+          "T2_R": 0.086,
+          "T3_L": 3.192,
+          "T3_R": 0.061
+        }
+      },
+      {
+        "idx": 39626,
+        "cell_type": "DNge144",
+        "side": "L",
+        "nt_code": 1,
+        "flex_1hop_signed": 5.277,
+        "ext_1hop_signed": 0.0,
+        "flex_2hop_signed": 18.386,
+        "ext_2hop_signed": 0.982,
+        "flex_eff_signed": 6.197,
+        "ext_eff_signed": 0.049,
+        "si_flex": 0.567,
+        "si_all": 0.559,
+        "leg_abs_profile": {
+          "T1_L": 2.191,
+          "T2_L": 2.16,
+          "T1_R": 0.068,
+          "T2_R": 0.225,
+          "T3_L": 6.305,
+          "T3_R": 0.339
+        }
+      },
+      {
+        "idx": 756,
+        "cell_type": "DNg39",
+        "side": "R",
+        "nt_code": 1,
+        "flex_1hop_signed": 2.856,
+        "ext_1hop_signed": 0.0,
+        "flex_2hop_signed": 3.736,
+        "ext_2hop_signed": -2.654,
+        "flex_eff_signed": 3.043,
+        "ext_eff_signed": -0.133,
+        "si_flex": 0.708,
+        "si_all": 0.661,
+        "leg_abs_profile": {
+          "T1_L": 0.257,
+          "T2_L": 0.586,
+          "T1_R": 0.091,
+          "T2_R": 0.48,
+          "T3_L": 3.2,
+          "T3_R": 0.225
+        }
+      },
+      {
+        "idx": 69622,
+        "cell_type": "DNge106",
+        "side": "L",
+        "nt_code": 1,
+        "flex_1hop_signed": 2.989,
+        "ext_1hop_signed": 0.0,
+        "flex_2hop_signed": 0.627,
+        "ext_2hop_signed": -1.651,
+        "flex_eff_signed": 3.02,
+        "ext_eff_signed": -0.083,
+        "si_flex": 0.514,
+        "si_all": 0.502,
+        "leg_abs_profile": {
+          "T1_L": 0.539,
+          "T2_L": 2.442,
+          "T1_R": 0.029,
+          "T2_R": 0.093,
+          "T3_L": 3.198,
+          "T3_R": 0.065
+        }
+      },
+      {
+        "idx": 2346,
+        "cell_type": "DNpe043",
+        "side": "R",
+        "nt_code": 1,
+        "flex_1hop_signed": 1.496,
+        "ext_1hop_signed": 0.493,
+        "flex_2hop_signed": 2.413,
+        "ext_2hop_signed": 1.422,
+        "flex_eff_signed": 1.617,
+        "ext_eff_signed": 0.564,
+        "si_flex": 0.658,
+        "si_all": 0.573,
+        "leg_abs_profile": {
+          "T1_L": 0.239,
+          "T2_L": 0.33,
+          "T1_R": 0.303,
+          "T2_R": 0.452,
+          "T3_L": 2.234,
+          "T3_R": 0.338
+        }
+      },
+      {
+        "idx": 70,
+        "cell_type": "aSP22",
+        "side": "L",
+        "nt_code": 1,
+        "flex_1hop_signed": 1.145,
+        "ext_1hop_signed": 12.549,
+        "flex_2hop_signed": -0.217,
+        "ext_2hop_signed": 13.395,
+        "flex_eff_signed": 1.135,
+        "ext_eff_signed": 13.219,
+        "si_flex": 0.307,
+        "si_all": 0.634,
+        "leg_abs_profile": {
+          "T1_L": 2.284,
+          "T2_L": 2.371,
+          "T1_R": 1.542,
+          "T2_R": 1.573,
+          "T3_L": 15.106,
+          "T3_R": 0.951
+        }
+      },
+      {
+        "idx": 3107,
+        "cell_type": "DNge082",
+        "side": "R",
+        "nt_code": 1,
+        "flex_1hop_signed": 0.0,
+        "ext_1hop_signed": 0.0,
+        "flex_2hop_signed": 25.202,
+        "ext_2hop_signed": 2.92,
+        "flex_eff_signed": 1.26,
+        "ext_eff_signed": 0.146,
+        "si_flex": 0.608,
+        "si_all": 0.54,
+        "leg_abs_profile": {
+          "T1_L": 0.749,
+          "T2_L": 0.429,
+          "T1_R": 0.018,
+          "T2_R": 0.0,
+          "T3_L": 1.419,
+          "T3_R": 0.014
+        }
+      },
+      {
+        "idx": 4656,
+        "cell_type": "DNge124",
+        "side": "L",
+        "nt_code": 1,
+        "flex_1hop_signed": 0.0,
+        "ext_1hop_signed": 0.0,
+        "flex_2hop_signed": 13.193,
+        "ext_2hop_signed": 0.0,
+        "flex_eff_signed": 0.66,
+        "ext_eff_signed": 0.0,
+        "si_flex": 0.533,
+        "si_all": 0.478,
+        "leg_abs_profile": {
+          "T1_L": 0.111,
+          "T2_L": 0.094,
+          "T1_R": 0.081,
+          "T2_R": 0.274,
+          "T3_L": 0.704,
+          "T3_R": 0.209
+        }
+      },
+      {
+        "idx": 1228,
+        "cell_type": "DNg31",
+        "side": "R",
+        "nt_code": 2,
+        "flex_1hop_signed": -0.727,
+        "ext_1hop_signed": 0.0,
+        "flex_2hop_signed": -10.927,
+        "ext_2hop_signed": 0.36,
+        "flex_eff_signed": -1.273,
+        "ext_eff_signed": 0.018,
+        "si_flex": 0.465,
+        "si_all": 0.453,
+        "leg_abs_profile": {
+          "T1_L": 0.13,
+          "T2_L": 0.924,
+          "T1_R": 0.015,
+          "T2_R": 0.056,
+          "T3_L": 1.322,
+          "T3_R": 0.471
+        }
+      },
+      {
+        "idx": 940,
+        "cell_type": "DNge067",
+        "side": "L",
+        "nt_code": 2,
+        "flex_1hop_signed": -0.914,
+        "ext_1hop_signed": 0.0,
+        "flex_2hop_signed": -2.586,
+        "ext_2hop_signed": 0.442,
+        "flex_eff_signed": -1.043,
+        "ext_eff_signed": 0.022,
+        "si_flex": 0.47,
+        "si_all": 0.457,
+        "leg_abs_profile": {
+          "T1_L": 0.264,
+          "T2_L": 0.674,
+          "T1_R": 0.018,
+          "T2_R": 0.028,
+          "T3_L": 1.08,
+          "T3_R": 0.301
+        }
+      },
+      {
+        "idx": 295,
+        "cell_type": "DNp19",
+        "side": "L",
+        "nt_code": 1,
+        "flex_1hop_signed": 0.0,
+        "ext_1hop_signed": 1.785,
+        "flex_2hop_signed": 0.152,
+        "ext_2hop_signed": -0.029,
+        "flex_eff_signed": 0.008,
+        "ext_eff_signed": 1.783,
+        "si_flex": 0.158,
+        "si_all": 0.96,
+        "leg_abs_profile": {
+          "T1_L": 0.007,
+          "T2_L": 0.002,
+          "T1_R": 0.018,
+          "T2_R": 0.012,
+          "T3_L": 1.827,
+          "T3_R": 0.037
+        }
+      },
+      {
+        "idx": 1809,
+        "cell_type": "DNp15",
+        "side": "L",
+        "nt_code": 1,
+        "flex_1hop_signed": 0.0,
+        "ext_1hop_signed": 0.505,
+        "flex_2hop_signed": -1.186,
+        "ext_2hop_signed": -0.229,
+        "flex_eff_signed": -0.059,
+        "ext_eff_signed": 0.494,
+        "si_flex": 0.197,
+        "si_all": 0.69,
+        "leg_abs_profile": {
+          "T1_L": 0.004,
+          "T2_L": 0.004,
+          "T1_R": 0.0,
+          "T2_R": 0.133,
+          "T3_L": 0.582,
+          "T3_R": 0.12
+        }
+      },
+      {
+        "idx": 325,
+        "cell_type": "DNa10",
+        "side": "R",
+        "nt_code": 1,
+        "flex_1hop_signed": 0.0,
+        "ext_1hop_signed": 2.266,
+        "flex_2hop_signed": 0.094,
+        "ext_2hop_signed": 0.271,
+        "flex_eff_signed": 0.005,
+        "ext_eff_signed": 2.28,
+        "si_flex": 0.105,
+        "si_all": 0.454,
+        "leg_abs_profile": {
+          "T1_L": 0.01,
+          "T2_L": 0.206,
+          "T1_R": 0.007,
+          "T2_R": 1.713,
+          "T3_L": 2.314,
+          "T3_R": 0.846
+        }
+      },
+      {
+        "idx": 1445,
+        "cell_type": "DNpe005",
+        "side": "L",
+        "nt_code": 1,
+        "flex_1hop_signed": 0.0,
+        "ext_1hop_signed": 0.975,
+        "flex_2hop_signed": -0.011,
+        "ext_2hop_signed": 1.277,
+        "flex_eff_signed": -0.001,
+        "ext_eff_signed": 1.038,
+        "si_flex": 0.054,
+        "si_all": 0.554,
+        "leg_abs_profile": {
+          "T1_L": 0.063,
+          "T2_L": 0.285,
+          "T1_R": 0.091,
+          "T2_R": 0.336,
+          "T3_L": 1.103,
+          "T3_R": 0.112
+        }
+      },
+      {
+        "idx": 8691,
+        "cell_type": "DNge181",
+        "side": "R",
+        "nt_code": 1,
+        "flex_1hop_signed": 0.0,
+        "ext_1hop_signed": 0.522,
+        "flex_2hop_signed": 0.0,
+        "ext_2hop_signed": 0.705,
+        "flex_eff_signed": 0.0,
+        "ext_eff_signed": 0.558,
+        "si_flex": 0.0,
+        "si_all": 0.883,
+        "leg_abs_profile": {
+          "T1_L": 0.0,
+          "T2_L": 0.004,
+          "T1_R": 0.026,
+          "T2_R": 0.011,
+          "T3_L": 0.558,
+          "T3_R": 0.032
+        }
+      },
+      {
+        "idx": 41051,
+        "cell_type": "DNg04",
+        "side": "L",
+        "nt_code": 1,
+        "flex_1hop_signed": 0.0,
+        "ext_1hop_signed": 0.52,
+        "flex_2hop_signed": 0.0,
+        "ext_2hop_signed": -0.022,
+        "flex_eff_signed": 0.0,
+        "ext_eff_signed": 0.519,
+        "si_flex": 0.0,
+        "si_all": 0.995,
+        "leg_abs_profile": {
+          "T1_L": 0.0,
+          "T2_L": 0.0,
+          "T1_R": 0.0,
+          "T2_R": 0.0,
+          "T3_L": 0.53,
+          "T3_R": 0.003
+        }
+      },
+      {
+        "idx": 45930,
+        "cell_type": "DNa10",
+        "side": "L",
+        "nt_code": 1,
+        "flex_1hop_signed": 0.0,
+        "ext_1hop_signed": 3.746,
+        "flex_2hop_signed": -0.01,
+        "ext_2hop_signed": -0.189,
+        "flex_eff_signed": -0.0,
+        "ext_eff_signed": 3.737,
+        "si_flex": 0.007,
+        "si_all": 0.754,
+        "leg_abs_profile": {
+          "T1_L": 0.0,
+          "T2_L": 0.159,
+          "T1_R": 0.012,
+          "T2_R": 1.021,
+          "T3_L": 3.765,
+          "T3_R": 0.035
+        }
+      }
+    ],
+    "T3_R": [
+      {
+        "idx": 46197,
+        "cell_type": "DNg14",
+        "side": "L",
+        "nt_code": 1,
+        "flex_1hop_signed": 57.624,
+        "ext_1hop_signed": 18.365,
+        "flex_2hop_signed": -27.58,
+        "ext_2hop_signed": -8.398,
+        "flex_eff_signed": 56.245,
+        "ext_eff_signed": 17.945,
+        "si_flex": 0.95,
+        "si_all": 0.959,
+        "leg_abs_profile": {
+          "T1_L": 0.0,
+          "T2_L": 0.0,
+          "T1_R": 0.0,
+          "T2_R": 3.261,
+          "T3_L": 0.052,
+          "T3_R": 78.12
+        }
+      },
+      {
+        "idx": 410,
+        "cell_type": "DNg35",
+        "side": "L",
+        "nt_code": 1,
+        "flex_1hop_signed": 50.729,
+        "ext_1hop_signed": 0.0,
+        "flex_2hop_signed": 24.163,
+        "ext_2hop_signed": -11.685,
+        "flex_eff_signed": 51.937,
+        "ext_eff_signed": -0.584,
+        "si_flex": 0.768,
+        "si_all": 0.761,
+        "leg_abs_profile": {
+          "T1_L": 0.269,
+          "T2_L": 0.397,
+          "T1_R": 0.127,
+          "T2_R": 14.676,
+          "T3_L": 1.224,
+          "T3_R": 53.024
+        }
+      },
+      {
+        "idx": 2626,
+        "cell_type": "DNg95",
+        "side": "R",
+        "nt_code": 1,
+        "flex_1hop_signed": 22.007,
+        "ext_1hop_signed": 2.321,
+        "flex_2hop_signed": 45.208,
+        "ext_2hop_signed": -4.461,
+        "flex_eff_signed": 24.268,
+        "ext_eff_signed": 2.098,
+        "si_flex": 0.585,
+        "si_all": 0.603,
+        "leg_abs_profile": {
+          "T1_L": 0.763,
+          "T2_L": 0.128,
+          "T1_R": 0.933,
+          "T2_R": 15.832,
+          "T3_L": 0.203,
+          "T3_R": 27.154
+        }
+      },
+      {
+        "idx": 465,
+        "cell_type": "DNg88",
+        "side": "R",
+        "nt_code": 1,
+        "flex_1hop_signed": 7.701,
+        "ext_1hop_signed": 0.0,
+        "flex_2hop_signed": 30.627,
+        "ext_2hop_signed": -1.309,
+        "flex_eff_signed": 9.232,
+        "ext_eff_signed": -0.065,
+        "si_flex": 0.539,
+        "si_all": 0.528,
+        "leg_abs_profile": {
+          "T1_L": 0.233,
+          "T2_L": 0.331,
+          "T1_R": 0.3,
+          "T2_R": 6.068,
+          "T3_L": 1.492,
+          "T3_R": 9.423
+        }
+      },
+      {
+        "idx": 3009,
+        "cell_type": "DNge106",
+        "side": "R",
+        "nt_code": 1,
+        "flex_1hop_signed": 4.795,
+        "ext_1hop_signed": 0.0,
+        "flex_2hop_signed": -0.878,
+        "ext_2hop_signed": -2.668,
+        "flex_eff_signed": 4.751,
+        "ext_eff_signed": -0.133,
+        "si_flex": 0.588,
+        "si_all": 0.587,
+        "leg_abs_profile": {
+          "T1_L": 0.146,
+          "T2_L": 0.012,
+          "T1_R": 0.109,
+          "T2_R": 3.139,
+          "T3_L": 0.141,
+          "T3_R": 5.042
+        }
+      },
+      {
+        "idx": 10830,
+        "cell_type": "DNge038",
+        "side": "L",
+        "nt_code": 1,
+        "flex_1hop_signed": 5.717,
+        "ext_1hop_signed": 0.0,
+        "flex_2hop_signed": 24.311,
+        "ext_2hop_signed": -3.697,
+        "flex_eff_signed": 6.933,
+        "ext_eff_signed": -0.185,
+        "si_flex": 0.467,
+        "si_all": 0.47,
+        "leg_abs_profile": {
+          "T1_L": 0.761,
+          "T2_L": 0.123,
+          "T1_R": 2.959,
+          "T2_R": 4.444,
+          "T3_L": 0.258,
+          "T3_R": 7.589
+        }
+      },
+      {
+        "idx": 1191,
+        "cell_type": "DNp102",
+        "side": "R",
+        "nt_code": 1,
+        "flex_1hop_signed": 2.879,
+        "ext_1hop_signed": 0.0,
+        "flex_2hop_signed": 1.327,
+        "ext_2hop_signed": 1.022,
+        "flex_eff_signed": 2.945,
+        "ext_eff_signed": 0.051,
+        "si_flex": 0.799,
+        "si_all": 0.722,
+        "leg_abs_profile": {
+          "T1_L": 0.076,
+          "T2_L": 0.227,
+          "T1_R": 0.122,
+          "T2_R": 0.611,
+          "T3_L": 0.275,
+          "T3_R": 3.393
+        }
+      },
+      {
+        "idx": 1644,
+        "cell_type": "DNge023",
+        "side": "R",
+        "nt_code": 1,
+        "flex_1hop_signed": 5.17,
+        "ext_1hop_signed": 0.0,
+        "flex_2hop_signed": 22.555,
+        "ext_2hop_signed": -7.04,
+        "flex_eff_signed": 6.298,
+        "ext_eff_signed": -0.352,
+        "si_flex": 0.466,
+        "si_all": 0.463,
+        "leg_abs_profile": {
+          "T1_L": 0.202,
+          "T2_L": 0.255,
+          "T1_R": 0.348,
+          "T2_R": 5.689,
+          "T3_L": 1.304,
+          "T3_R": 6.726
+        }
+      },
+      {
+        "idx": 46126,
+        "cell_type": "DNp05",
+        "side": "L",
+        "nt_code": 1,
+        "flex_1hop_signed": 4.392,
+        "ext_1hop_signed": 0.0,
+        "flex_2hop_signed": 8.049,
+        "ext_2hop_signed": -0.518,
+        "flex_eff_signed": 4.794,
+        "ext_eff_signed": -0.026,
+        "si_flex": 0.523,
+        "si_all": 0.511,
+        "leg_abs_profile": {
+          "T1_L": 0.076,
+          "T2_L": 0.353,
+          "T1_R": 0.256,
+          "T2_R": 3.31,
+          "T3_L": 0.728,
+          "T3_R": 4.931
+        }
+      },
+      {
+        "idx": 28,
+        "cell_type": "pIP1",
+        "side": "R",
+        "nt_code": 1,
+        "flex_1hop_signed": 3.776,
+        "ext_1hop_signed": 0.0,
+        "flex_2hop_signed": 7.511,
+        "ext_2hop_signed": 0.779,
+        "flex_eff_signed": 4.151,
+        "ext_eff_signed": 0.039,
+        "si_flex": 0.484,
+        "si_all": 0.457,
+        "leg_abs_profile": {
+          "T1_L": 0.418,
+          "T2_L": 0.881,
+          "T1_R": 0.589,
+          "T2_R": 1.229,
+          "T3_L": 2.268,
+          "T3_R": 4.541
+        }
+      },
+      {
+        "idx": 306,
+        "cell_type": "DNa02",
+        "side": "R",
+        "nt_code": 1,
+        "flex_1hop_signed": 1.317,
+        "ext_1hop_signed": 0.79,
+        "flex_2hop_signed": 3.084,
+        "ext_2hop_signed": 0.377,
+        "flex_eff_signed": 1.471,
+        "ext_eff_signed": 0.809,
+        "si_flex": 0.61,
+        "si_all": 0.693,
+        "leg_abs_profile": {
+          "T1_L": 0.012,
+          "T2_L": 0.037,
+          "T1_R": 0.129,
+          "T2_R": 0.751,
+          "T3_L": 0.1,
+          "T3_R": 2.322
+        }
+      },
+      {
+        "idx": 4389,
+        "cell_type": "DNge082",
+        "side": "L",
+        "nt_code": 1,
+        "flex_1hop_signed": 0.0,
+        "ext_1hop_signed": 0.0,
+        "flex_2hop_signed": 18.362,
+        "ext_2hop_signed": 6.193,
+        "flex_eff_signed": 0.918,
+        "ext_eff_signed": 0.31,
+        "si_flex": 0.574,
+        "si_all": 0.604,
+        "leg_abs_profile": {
+          "T1_L": 0.029,
+          "T2_L": 0.0,
+          "T1_R": 0.388,
+          "T2_R": 0.363,
+          "T3_L": 0.036,
+          "T3_R": 1.243
+        }
+      },
+      {
+        "idx": 2131,
+        "cell_type": "DNge124",
+        "side": "R",
+        "nt_code": 1,
+        "flex_1hop_signed": 0.0,
+        "ext_1hop_signed": 0.0,
+        "flex_2hop_signed": 16.839,
+        "ext_2hop_signed": 0.336,
+        "flex_eff_signed": 0.842,
+        "ext_eff_signed": 0.017,
+        "si_flex": 0.517,
+        "si_all": 0.464,
+        "leg_abs_profile": {
+          "T1_L": 0.216,
+          "T2_L": 0.317,
+          "T1_R": 0.048,
+          "T2_R": 0.2,
+          "T3_L": 0.239,
+          "T3_R": 0.884
+        }
+      },
+      {
+        "idx": 2043,
+        "cell_type": "MDN",
+        "side": "L",
+        "nt_code": 1,
+        "flex_1hop_signed": 0.0,
+        "ext_1hop_signed": 0.967,
+        "flex_2hop_signed": 12.071,
+        "ext_2hop_signed": 4.451,
+        "flex_eff_signed": 0.604,
+        "ext_eff_signed": 1.19,
+        "si_flex": 0.335,
+        "si_all": 0.549,
+        "leg_abs_profile": {
+          "T1_L": 0.187,
+          "T2_L": 0.207,
+          "T1_R": 0.09,
+          "T2_R": 0.296,
+          "T3_L": 0.83,
+          "T3_R": 1.961
+        }
+      },
+      {
+        "idx": 1111,
+        "cell_type": "MDN",
+        "side": "L",
+        "nt_code": 1,
+        "flex_1hop_signed": 0.0,
+        "ext_1hop_signed": 0.963,
+        "flex_2hop_signed": 13.361,
+        "ext_2hop_signed": 3.619,
+        "flex_eff_signed": 0.668,
+        "ext_eff_signed": 1.144,
+        "si_flex": 0.299,
+        "si_all": 0.486,
+        "leg_abs_profile": {
+          "T1_L": 0.255,
+          "T2_L": 0.246,
+          "T1_R": 0.131,
+          "T2_R": 0.419,
+          "T3_L": 1.029,
+          "T3_R": 1.965
+        }
+      },
+      {
+        "idx": 1394,
+        "cell_type": "DNg31",
+        "side": "L",
+        "nt_code": 2,
+        "flex_1hop_signed": -2.53,
+        "ext_1hop_signed": 0.0,
+        "flex_2hop_signed": -10.56,
+        "ext_2hop_signed": -0.019,
+        "flex_eff_signed": -3.058,
+        "ext_eff_signed": -0.001,
+        "si_flex": 0.571,
+        "si_all": 0.566,
+        "leg_abs_profile": {
+          "T1_L": 0.012,
+          "T2_L": 0.016,
+          "T1_R": 0.053,
+          "T2_R": 1.862,
+          "T3_L": 0.446,
+          "T3_R": 3.116
+        }
+      },
+      {
+        "idx": 3063,
+        "cell_type": "DNge063",
+        "side": "L",
+        "nt_code": 2,
+        "flex_1hop_signed": -1.228,
+        "ext_1hop_signed": -0.06,
+        "flex_2hop_signed": -14.877,
+        "ext_2hop_signed": -2.162,
+        "flex_eff_signed": -1.972,
+        "ext_eff_signed": -0.168,
+        "si_flex": 0.513,
+        "si_all": 0.511,
+        "leg_abs_profile": {
+          "T1_L": 0.05,
+          "T2_L": 0.1,
+          "T1_R": 0.661,
+          "T2_R": 1.562,
+          "T3_L": 0.099,
+          "T3_R": 2.587
+        }
+      },
+      {
+        "idx": 4995,
+        "cell_type": "DNg21",
+        "side": "L",
+        "nt_code": 1,
+        "flex_1hop_signed": 0.0,
+        "ext_1hop_signed": 0.0,
+        "flex_2hop_signed": 2.81,
+        "ext_2hop_signed": 7.595,
+        "flex_eff_signed": 0.141,
+        "ext_eff_signed": 0.38,
+        "si_flex": 0.769,
+        "si_all": 0.691,
+        "leg_abs_profile": {
+          "T1_L": 0.0,
+          "T2_L": 0.003,
+          "T1_R": 0.193,
+          "T2_R": 0.041,
+          "T3_L": 0.001,
+          "T3_R": 0.534
+        }
+      },
+      {
+        "idx": 924,
+        "cell_type": "DNg96",
+        "side": "L",
+        "nt_code": 3,
+        "flex_1hop_signed": -0.451,
+        "ext_1hop_signed": 0.0,
+        "flex_2hop_signed": -7.474,
+        "ext_2hop_signed": 1.192,
+        "flex_eff_signed": -0.824,
+        "ext_eff_signed": 0.06,
+        "si_flex": 0.598,
+        "si_all": 0.562,
+        "leg_abs_profile": {
+          "T1_L": 0.109,
+          "T2_L": 0.074,
+          "T1_R": 0.041,
+          "T2_R": 0.371,
+          "T3_L": 0.122,
+          "T3_R": 0.918
+        }
+      },
+      {
+        "idx": 1058,
+        "cell_type": "DNa11",
+        "side": "R",
+        "nt_code": 1,
+        "flex_1hop_signed": 0.0,
+        "ext_1hop_signed": 0.483,
+        "flex_2hop_signed": 2.375,
+        "ext_2hop_signed": 2.336,
+        "flex_eff_signed": 0.119,
+        "ext_eff_signed": 0.6,
+        "si_flex": 0.2,
+        "si_all": 0.5,
+        "leg_abs_profile": {
+          "T1_L": 0.034,
+          "T2_L": 0.185,
+          "T1_R": 0.036,
+          "T2_R": 0.167,
+          "T3_L": 0.336,
+          "T3_R": 0.759
+        }
+      },
+      {
+        "idx": 574,
+        "cell_type": "DNge006",
+        "side": "R",
+        "nt_code": 1,
+        "flex_1hop_signed": 0.0,
+        "ext_1hop_signed": 0.837,
+        "flex_2hop_signed": 0.925,
+        "ext_2hop_signed": 0.001,
+        "flex_eff_signed": 0.046,
+        "ext_eff_signed": 0.837,
+        "si_flex": 0.062,
+        "si_all": 0.471,
+        "leg_abs_profile": {
+          "T1_L": 0.016,
+          "T2_L": 0.21,
+          "T1_R": 0.007,
+          "T2_R": 0.411,
+          "T3_L": 0.357,
+          "T3_R": 0.892
+        }
+      },
+      {
+        "idx": 4839,
+        "cell_type": "DNge064",
+        "side": "R",
+        "nt_code": 3,
+        "flex_1hop_signed": 0.0,
+        "ext_1hop_signed": -0.106,
+        "flex_2hop_signed": 0.497,
+        "ext_2hop_signed": -0.293,
+        "flex_eff_signed": 0.025,
+        "ext_eff_signed": -0.121,
+        "si_flex": 0.543,
+        "si_all": 0.556,
+        "leg_abs_profile": {
+          "T1_L": 0.027,
+          "T2_L": 0.061,
+          "T1_R": 0.011,
+          "T2_R": 0.198,
+          "T3_L": 0.125,
+          "T3_R": 0.528
+        }
+      },
+      {
+        "idx": 260,
+        "cell_type": "DNge050",
+        "side": "L",
+        "nt_code": 1,
+        "flex_1hop_signed": 0.0,
+        "ext_1hop_signed": 8.615,
+        "flex_2hop_signed": -1.92,
+        "ext_2hop_signed": 5.686,
+        "flex_eff_signed": -0.096,
+        "ext_eff_signed": 8.9,
+        "si_flex": 0.243,
+        "si_all": 0.502,
+        "leg_abs_profile": {
+          "T1_L": 0.198,
+          "T2_L": 0.58,
+          "T1_R": 2.866,
+          "T2_R": 5.971,
+          "T3_L": 0.852,
+          "T3_R": 10.535
+        }
+      }
+    ]
+  }
+}
