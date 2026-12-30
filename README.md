@@ -139,9 +139,11 @@ Scale smoothly from a laptop CPU to the entire single-animal nervous system with
 
 ## Additional Notes
 
-Even at `v1.5.2`, no digital fly is a 100% atom-for-atom replica of a living *Drosophila* — real biology still has open mysteries (especially around how brains route complex motor learning across the whole body), and running `fast_75k` in real time summarizes the early pixel-grid eye layers (`full_malecns` simulates every single eye neuron when you have the GPU time). Still, every part of FlyNet is built directly on real single-animal connectomes and wet-lab research rather than artificial shortcuts — if anyone working in fly neuroscience spots a flaw or a way to bring it even closer to the real thing, please let me know! :)
+Even at `v1.5.2`, no digital fly is a 100% atom-for-atom replica of a living *Drosophila* — real biology still has open mysteries (especially around how brains route complex motor learning across the whole body), and running `fast_75k` in real time summarizes the early pixel-grid eye layers (`full_malecns` simulates every single eye neuron when you have the GPU time). Still, every part of FlyNet is built directly on real single-animal connectomes and wet-lab research rather than artificial shortcuts — if anyone working in fly neuroscience spots a flaw or a way to bring it even closer to the real thing, please let me know! 
 
-^Gemini Neon :)
+Currently, FlyNet is specialized to handle downstream sensorimotor tasks (see FlyNet - Mania), but work will be done and tokens will be burnt to improve its overall biological adaptation and game adaptation :)
+
+^yes, Gemini Neon :)
 
 ---
 
