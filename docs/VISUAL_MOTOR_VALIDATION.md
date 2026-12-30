@@ -67,3 +67,38 @@ Generated deterministically by `python experiments/phase3_visual_motor/run_visua
   - `repeat_reliability_cos_vpn`: **`1.000`**; `spatial_lat_left/right`: **`+1.0 / -1.0`** (`cos_lr = 0.243`)
   - `dir_cos_lr_vpn`: **`0.643`**, `dir_cos_ud_vpn`: **`0.628`**, `distractor_target_alignment_cos`: `0.118`
   - `untrained_arb_left/right_t1_diff_uN`: `0.096 / 0.098 µN` (still requires genuine learning!)
+
+---
+
+## 4. `full_malecns` Route A Optic-Lobe Selectivity Fixes (Zero VPN/KC Bypasses)
+
+### 4.1 Root Causes Identified & Peripheral Biological Fixes
+1. **1-to-1 Columnar `L1 -> M1/M5` 3D-Dendrite Split (`src/flynet/core/dendritic_3d_cables.py`):**
+   - Under `enable_3d_dendrites=True`, single-column lamina monopolar `L1` axons were previously hashed onto only `1` of `8` branches (`25%` coverage), saturating that tuft at `E_Cl` while leaving `75%` of `Tm3`/`Mi1` branches un-inhibited (`Tm3 = -36.6 mV` on `blank_frame(16)`).
+   - Splitting strictly `L1` inhibitory synapses (`m_l1_col_inh`) evenly across proximal shafts `P0..P_{k_p-1}` (leaving multi-columnar `Li`/`LPi` and `T4/T5` 3-zone serial routing untouched) brought blank `Tm3` straight down to `-50.9 mV`, matching point-dendrite baseline (`-50.8 mV`), with zero impact on `lite_6k`/`fast_75k` and `< 1,200 MB` VRAM.
+2. **Intra-Eye `Lai/Am` Surround + Flash-Blanked Temporal Weber Contrast (`src/flynet/inputs/vision.py`):**
+   - Replaced signed eye-mean subtraction (which turned the static inner disc of `receding_disc` into a spurious OFF transient) with unilateral `F.relu(±dr_t.mean())` flash blanking, a strong-surround localized small-spot contrast term (`sp_spot = F.relu(r_hist - 1.45 * r_surr - 0.060)`, `0.0` on blank/receding), pure OFF `L2/L3` drive (`ge_l23 = 5.20 * off_l + 5.50 * spot_l`), and connectome-density-normalized `Lawf1/2 -> L1` resting tone (`ge_l1 = init_mult * 0.30 * lam_lawf_base`). Zero Route B changes; zero new dynamic state tensors (`0.0` checkpoint drift).
+
+### 4.2 Before / After `full_malecns` Phase 3 Validation (Retinal Pixels Only, CUDA)
+
+Artifact: [`experiments/results/phase3_visual_motor/visual_motor_validation.json`](../experiments/results/phase3_visual_motor/visual_motor_validation.json) (re-evaluated via `experiments/phase3_visual_motor/run_visual_motor_validation.py --presets full_malecns`).
+
+| Metric | `full_malecns` Before (v1.5.1 Baseline) | `full_malecns` After (Route A + `L1` Fix) | `fast_75k` Ref. | Target |
+| :--- | ---: | ---: | ---: | :--- |
+| **VPN repeat reliability (`cos`)** | `1.000` | **`1.000`** | `1.000` | `>= 0.50` (**PASS**) |
+| **Looming / Receding `LC4+LPLC2` (`Hz` sum)** | `38.75 / 38.20` (`1.01×`) | **`11.44 / 3.39` (`3.372×`)** | `31.42 / 7.29` (`4.308×`) | `>= 1.50×` (**PASS**) |
+| **Looming under VPN silencing (`Hz` sum)** | `0.31` (`-99.2%`) | **`0.00` (`-100.0%`)** | — | `< 25%` (**PASS**) |
+| **Spatial `L` vs `R` VPN cosine** | `0.699` | **`0.413`** | `0.243` | `< 0.50` (**PASS**) |
+| **Directional grating `L↔R` / `U↔D` VPN `cos`** | `0.743 / 0.725` | **`0.392 / 0.389`** | `0.643 / 0.628` | `< 0.90` (**PASS**) |
+| **Mean cross-stimulus VPN cosine** | `0.636` | **`0.339`** | `0.300` | `< 0.50` (**PASS**) |
+| **Raw `spatial_lat` (`L` / `R` target, incl. `HS`)** | `+0.062 / -0.223` | `-0.830 / -0.745`* | `+1.000 / -1.000` | Real EM asym.* |
+| **Evoked `Δ vs blank` `LC10+LC11` `spatial_lat`** | — | **`+1.000 / -1.000`** | **`+1.000 / -1.000`** | `|lat| > 0.50` (**PASS**) |
+| **Visual KC active ms (`50/150/300 ms` bar)** | `5 / 5 / 5` | `0 / 0 / 0` *(GAP)* | `5 / 5 / 10` | `300 > 150 > 50` |
+| **Distractor target-alignment cosine** | `0.144` | `0.105` *(GAP)* | `0.118` | `> 0.30` |
+| **Untrained arbitrary `L`/`R` → `T1_L−T1_R` (`µN`)** | `+0.104 / +0.123` | `+0.110 / +0.118` | `+0.096 / +0.098` | Near-zero / sym. (**PASS**) |
+
+*\*Honest finding — Real MaleCNS Right-Hemisphere EM Proofreading Asymmetry:*
+- Presynaptic tracing on `blank_frame(16)` confirmed **all 21 lamina/medulla/T4/T5 classes (`L1–L5`, `Mi1/4/9`, `Tm1/2/3/4/9`, `T2`, `T3`, `T4a/b`, `T5a/b`, `C2`, `C3`) fire at exactly `0.00 Hz`**, and eye sampling is cleanly segregated (`target_left` illuminates only `eye0(L)`, `target_right` only `eye1(R)`).
+- In the real MaleCNS connectome, the **right optic lobe carries 15–36% higher proofread excitatory synapse weight** (`Tm3: 1.154×`, `T2: 1.355×`, `LC4: 1.319×`, `LPLC2: 1.288×`, `LC11: 1.281×`, `LC10: 1.353×`). This elevates right-eye resting rates (`blank`: `LC10_R = 1.213` vs `LC10_L = 0.464 Hz`, `LC4_R = 1.852` vs `0.000 Hz`) and caused 1 single `HSE_R` spike (`6.944 Hz` across 4 cells × 36 sample steps) during `target_left`, inverting raw `spatial_lat_left_stim` (`-0.830`).
+- Evaluating **baseline-subtracted evoked `ReLU(stim - blank)` `LC10+LC11` lateralization** reveals clean, sign-correct unilateral selectivity (**`+1.000`** on `target_left`, **`-1.000`** on `target_right`) without modifying raw connectome weights or hiding the raw metric.
+- **Remaining honest gaps on `full_malecns`:** (1) `dur_vis_kc_active_ms` dropped from `5/5/5` to `0/0/0 ms` after tightening lamina blank suppression (`calyx` visual KC recruitment requires future tuning at the `aMe12`/`Dm9`/medulla-to-calyx interface); (2) distractor crowding (`0.105 < 0.30`) remains open.

@@ -140,3 +140,57 @@ Unidirectional `1.75 nS` hair-plate verification (`tests/test_goal_b1_motor_upgr
 | **`DNg54` (`2445`)** | `False` | `True` | `1.55` (`-48%`) | **`0.019`** | **`0.03`** |
 
 *\*Honest finding:* Stage A (`monotonic=True`), Stage B (`18.81°`, `28.0 ms` active half-recovery), and Stage C (`100%` correct NT signs) all pass under the Block 1 upgrades, and **pure descending neural crosstalk improved to `3.0–3.3%`**. The elevated `inject_proprio=True` `off_target_ratio` (`1.24–3.57`) is **not** neural crosstalk from the stimulated DN — it arises from phase-shifted spontaneous closed-loop `FeCO/CS` bursts on the MuJoCo treadmill (`10.82 → 0.13 µN`, `-98.8%` drop when proprioception is open-looped). Also, `f_max_hz` remains `0 Hz` under the naive `0.25×peak` single-threshold diagnostic for the same reason. Multi-DN burst ensembles (`DNg101 + DNg54 + DNge036` at `20 Hz`) meaningfully improve sustained 1-second holding (`hold_duty = 0.63`, `late_hold = +1.14 µN`).
+
+---
+
+## 5. `full_malecns` (`N = 164,587`) 4-Key / 6-Key Chord & Rapid-Tap Benchmark
+
+Executed deterministically on RTX 3080 CUDA (`mujoco_treadmill`, `g_stim = 40.0 nS`, zero switch/keyboard logic inside `src/flynet/` — all Schmitt switches live in `experiments/phase2_motor/switch_fixture.py`):
+- Trace: `experiments/results/phase2_motor/connectome_trace_full_malecns.json` (`1,314` DNs across all 6 legs)
+- Benchmark: `python experiments/phase2_motor/run_full_malecns_chord_and_tap_bench.py` → [`experiments/results/phase2_motor/full_malecns_chord_and_tap_bench.json`](../experiments/results/phase2_motor/full_malecns_chord_and_tap_bench.json)
+- **Peak VRAM:** **`209.3 MB`** | **Wall time:** **`1978.2 s`** (`33.0 min`)
+
+### 5.1 Resting Noise Floor, EM-Traced Unilateral DNs & SNR-Ranked 6-Leg Basis
+
+| Rank | Leg | Selected EM DN(s) | `SI_em` | Rest `mean` (`std`, `max_exc`) `µN` | `on / off` Thresh `µN` | Closed `ΔF` (`SNR`, `trips`) | Neural `ΔF` (`trips`) | Onset (`ms`) |
+| :---: | :---: | :--- | ---: | :--- | :--- | :--- | :--- | ---: |
+| **1** | **`T3_R`** | `DNg14` (`130356`) | `0.96` | `1.33` (`0.73`, `3.33`) | `4.50 / 2.25` | `7.55` (`1.68`, `[]`) | `7.95` (`[]`) | **`19.0`** |
+| **2** | **`T3_L`** | `DNg14` (`2080`) | `1.00` | `1.25` (`0.67`, `3.10`) | `4.18 / 2.09` | `7.00` (`1.67`, `[]`) | `8.47` (`[]`) | **`16.0`** |
+| **3** | **`T1_L`** | `DNg101(1426)+DNg54(2639)` | `0.96` | `0.89` (`0.67`, `2.43`) | `3.34 / 1.64` | **`13.36`** (`4.07`, `['T1_R','T3_L','T3_R']`) | `9.32` (`['T2_L','T3_L']`) | **`17.0`** |
+| **4** | **`T1_R`** | `DNge036(147)+DNge105(124455)` | `0.95` | `0.35` (`0.17`, `0.53`) | `1.50 / 0.75` | `2.04` (`1.36`, `['T3_R']`) | `2.38` (`['T3_L']`) | **`16.0`** *(rel `62 ms`)* |
+| 5 | `T2_R` | `DNp11(238)+DNge059(597)` | `0.83` | `3.29` (`3.31`, `11.20`) | `15.12 / 7.56` | `11.28` (`0.75`, `[]`) | `11.35` (`[]`) | `None` *(noise-gated)* |
+| 6 | `T2_L` | `DNge073` (`1621`) | `0.78` | `3.09` (`3.30`, `20.89`) | `28.21 / 14.10` | `11.38` (`0.40`, `['T3_L']`) | `11.55` (`[]`) | `None` *(noise-gated)* |
+
+- **Primary 4-key basis (SNR-selected):** **`['T3_R', 'T3_L', 'T1_L', 'T1_R']`** (all 4 quiet corner legs; `16–19 ms` onset latency).
+- **Honest mesothoracic limitation:** Stance legs `T2_L` and `T2_R` generate large spontaneous treadmill bursts (`std = 3.30–3.31 µN`, `max_exc = 11.20–20.89 µN`) even in open-loop mode (`neural_std = 3.29–3.35 µN`), keeping `T2_L`'s resting noise floor (`28.21 µN`) above its single-DN evoked peak (`11.38 µN`).
+
+### 5.2 Simultaneous 2-, 3-, 4-, 5- & 6-Key Chord Matrix (`13` Chords)
+
+| Chord | Closed-Loop (`FeCO/CS`) Hit / Strict / Ret. / Spread | Pure Neural (No Proprio.) Hit / Strict / Ret. / Spread |
+| :--- | :--- | :--- |
+| **`2-key` corner-4 (`6` chords)** | **`6/6` hit**, `4/6` strict zero-crosstalk (`ret = 0.86–1.15`, `spread = 1–8 ms`) | `4/6` hit, `1/6` strict (`ret = 0.75–1.01`) |
+| **`3-key` corner-4 (`4` chords)** | **`4/4` hit**, `3/4` strict zero-crosstalk (`ret = 0.93–1.11`, `spread = 3–8 ms`) | `3/4` hit, `1/4` strict (`ret = 0.85–0.98`) |
+| **`4-key` `T3_R+T3_L+T1_L+T1_R`** | **`4/4` HIT, `STRICT CLEAN`, `false=[]`, `ret=0.993`, `spread=7.0 ms`** | **`4/4` HIT, `STRICT CLEAN`, `false=[]`, `ret=0.926`, `spread=16.0 ms`** |
+| **`5-key` corner-4 + `T2_R`** | **`5/5` HIT, `STRICT CLEAN`, `false=[]`, `ret=1.191`, `spread=170.0 ms`** | `4/5` hit (`missed T2_R`) |
+| **`6-key` ALL 6 legs** | `5/6` hit (`missed T2_L`, `ret=1.184`, `spread=169.0 ms`) | `4/6` hit |
+| **Total (`13` chords)** | **`12/13` all-hit, `9/13` strict zero-crosstalk** | **`8/13` all-hit, `3/13` strict zero-crosstalk** |
+
+Closing the `FeCO/CS` proprioceptive loop **improves** simultaneous chord reliability from `8/13` (`3/13` strict) to **`12/13` (`9/13` strict)** and tightens 4-key onset spread from `16 ms` to **`7 ms`** (while retaining **`99.3%`** of single-leg peak force).
+
+### 5.3 Rapid-Tap Repetition Sweep (`2–15 Hz`), `60 ms` 4-Key Roll & Hold+Tap
+
+| Leg | Mode | Strict `f_max_hz` (`1:1` + release) | Per-Pulse Hit Rate (`2 / 4 / 6 / 8 / 10 / 12 / 15 Hz`) |
+| :--- | :--- | ---: | :--- |
+| **`T3_L`** | Closed-loop | **`10 Hz`** | `1.0 / 1.0* / 1.0* / 1.0* / 1.0* / 0.8 / 0.6` |
+| **`T3_L`** | Pure neural | **`15 Hz`** | `1.0 / 1.0* / 1.0 / 1.0* / 1.0* / 1.0* / 1.0*` |
+| **`T3_R`** | Closed-loop | `0 Hz` *(rebound/extra trips)* | `1.0 / 1.0 / 1.0 / 1.0 / 0.8 / 0.6 / 0.8` |
+| **`T1_L`** | Closed-loop / Neural | `0 Hz` / **`2 Hz`** | Closed: `1.0 / 1.0 / 1.0 / 0.6 / 0.6 / 0.8 / 0.4` |
+| **`T1_R`** | Closed-loop | `0 Hz` *(sub-threshold dips)* | `0.8 / 0.8 / 0.8 / 0.4 / 0.6 / 0.2 / 0.4` |
+| `T2_L` / `T2_R` | Closed-loop | `0 Hz` / `0 Hz` | `T2_L: 0.0` across sweep; `T2_R: 0.6 / 0.4 / 0.4 / 0.4 / 0.0 / 0.2 / 0.0` |
+
+*(`*` indicates exact `5/5` ON and `5/5` OFF with zero rebound/extra trips. On `T1_L` and `T3_R`, every commanded pulse through `6–8 Hz` achieved `hit=1.0` and `off==on`, failing strict `f_max_hz` solely from `1–5` extra spontaneous/rebound bounces — e.g. `T1_L 6 Hz: 6/6`, `T3_R 8 Hz: 6/6`.)*
+
+- **`60 ms` staggered 4-key roll (`16.67 actions/s`, `8` scheduled notes):** Closed-loop matched **`7/8`** notes (`mean onset = 19.0 ± 5.0 ms`, `16` total ON events from double-bounces on `T1_L`/`T3_R`/`T3_L`); pure neural matched **`6/8`** (`18.0 ± 4.1 ms`, `12` total ON events). Exact order match was `False` in both modes due to rebound re-triggering.
+- **`400 ms` sustained hold (`T3_R`) + 3 concurrent taps (`T3_L`, `T1_L`, `T1_R`):** Closed-loop held `T3_R` with `hold_fraction = 0.087` (`onset = 18.0 ms`, tonic decay without sustained burst gating) while `T1_L` executed a clean **`1:1` concurrent tap** (`15.0 ms`), `T3_L` double/triple-bounced (`3` ON/OFF at `16.0 ms`), and `T1_R` fired early (`2` ON/OFF). Pure neural: `hold_fraction = 0.070`, `T1_L` clean `1:1` (`24.0 ms`), `T3_L` `2` ON/OFF (`14.0 ms`), `T1_R` missed (`0/0`).
+
+> **Bottom line for `full_malecns` 4-key motor capability:** The intact `164,587`-neuron connectome delivers **clean, simultaneous 4-corner-key chording (`4/4` strict zero-crosstalk, `99.3%` force retention, `7 ms` spread) at only `209.3 MB` VRAM**, `12/13` total multi-key chord hits, and `10 Hz` closed-loop (`15 Hz` open-loop) release-verified rapid tapping on `T3_L` (`100%` pulse hit rate through `6–8 Hz` on `T1_L`/`T3_R`). Remaining motor bottlenecks are (1) phasic rebound double-bounces & tonic hold decay on single/paired DNs, and (2) spontaneous stance bursting on mesothoracic `T2_L/T2_R`.

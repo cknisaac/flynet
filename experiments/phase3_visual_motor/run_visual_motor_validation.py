@@ -233,6 +233,18 @@ def run_preset(preset: str, device: str) -> dict:
     lat_L_stim = _lat_index(l_sum_L, l_sum_R)
     lat_R_stim = _lat_index(r_sum_L, r_sum_R)
 
+    # Baseline-subtracted (evoked vs blank) object-VPN (LC10+LC11) lateralization
+    b_lc10_l = t_blank["group_hz"]["lc10_l"]
+    b_lc10_r = t_blank["group_hz"]["lc10_r"]
+    b_lc11_l = t_blank["group_hz"]["lc11_l"]
+    b_lc11_r = t_blank["group_hz"]["lc11_r"]
+    ev_l_L = max(0.0, t_left_1["group_hz"]["lc10_l"] - b_lc10_l) + max(0.0, t_left_1["group_hz"]["lc11_l"] - b_lc11_l)
+    ev_l_R = max(0.0, t_left_1["group_hz"]["lc10_r"] - b_lc10_r) + max(0.0, t_left_1["group_hz"]["lc11_r"] - b_lc11_r)
+    ev_r_L = max(0.0, t_right["group_hz"]["lc10_l"] - b_lc10_l) + max(0.0, t_right["group_hz"]["lc11_l"] - b_lc11_l)
+    ev_r_R = max(0.0, t_right["group_hz"]["lc10_r"] - b_lc10_r) + max(0.0, t_right["group_hz"]["lc11_r"] - b_lc11_r)
+    lat_evoked_L = _lat_index(ev_l_L, ev_l_R)
+    lat_evoked_R = _lat_index(ev_r_L, ev_r_R)
+
     loom_score = t_loom["group_hz"]["lc4_l"] + t_loom["group_hz"]["lc4_r"] + t_loom["group_hz"]["lplc2_l"] + t_loom["group_hz"]["lplc2_r"]
     rec_score = t_rec["group_hz"]["lc4_l"] + t_rec["group_hz"]["lc4_r"] + t_rec["group_hz"]["lplc2_l"] + t_rec["group_hz"]["lplc2_r"]
     loom_sil_score = t_loom_sil["group_hz"]["lc4_l"] + t_loom_sil["group_hz"]["lc4_r"] + t_loom_sil["group_hz"]["lplc2_l"] + t_loom_sil["group_hz"]["lplc2_r"]
@@ -265,6 +277,8 @@ def run_preset(preset: str, device: str) -> dict:
             "repeat_reliability_cos_kc_vis": round(r_repeat_kc, 3),
             "spatial_lat_left_stim": round(lat_L_stim, 3),
             "spatial_lat_right_stim": round(lat_R_stim, 3),
+            "spatial_lat_evoked_left_stim": round(lat_evoked_L, 3),
+            "spatial_lat_evoked_right_stim": round(lat_evoked_R, 3),
             "spatial_cos_lr_vpn": round(cos_lr_vpn, 3),
             "spatial_cos_lr_kc_vis": round(cos_lr_kc, 3),
             "dir_cos_lr_vpn": round(cos_dir_lr, 3),

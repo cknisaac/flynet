@@ -829,9 +829,13 @@ class MultiBranchDendriticTree:
             pre_idx, post_idx, nt_block, tp, sc, is_t45_post, is_kc, is_apl, is_local_inh_pre, is_distal_inh_pre
         )
 
-        # Split APL -> KC inhibition evenly across proximal calyx shafts P0..P_{k_p-1} (on-path claw shunting!)
+        # Split APL -> KC inhibition and single-column lamina monopolar L1 -> M1/M5 medulla inhibition
+        # evenly across proximal shafts P0..P_{k_p-1} (prevents artificial single-branch E_Cl clamping
+        # on 1-to-1 co-fasciculating columnar axons while preserving T4/T5 3-zone serial routing).
         m_apl_to_kc = is_apl[pre_idx] & is_kc[post_idx] & (nt_block == 1)
-        m_single = ~m_apl_to_kc
+        m_l1_col_inh = (tp[pre_idx] == "L1") & (nt_block != 0) & (~is_t45_post[post_idx])
+        m_multi_prox = m_apl_to_kc | m_l1_col_inh
+        m_single = ~m_multi_prox
 
         s_orig_idx = np.where(m_single)[0]
         s_rows = rows[s_orig_idx] * b + edge_b[s_orig_idx]
@@ -842,13 +846,13 @@ class MultiBranchDendriticTree:
         col_parts = [s_cols]
         val_parts = [s_vals]
 
-        if np.any(m_apl_to_kc):
-            apl_e = np.where(m_apl_to_kc)[0]
-            apl_share = 1.0 / float(k_p)
+        if np.any(m_multi_prox):
+            mp_e = np.where(m_multi_prox)[0]
+            mp_share = 1.0 / float(k_p)
             for p_shaft in range(k_p):
-                row_parts.append(rows[apl_e] * b + p_shaft)
-                col_parts.append(indices[apl_e])
-                val_parts.append(apl_share * data[apl_e])
+                row_parts.append(rows[mp_e] * b + p_shaft)
+                col_parts.append(indices[mp_e])
+                val_parts.append(mp_share * data[mp_e])
 
         # Block 3 (rows 3*B*N .. 4*B*N): Strictly Glutamate-Gated dNR1/dNR2 NMDA -> distal tufts D_p!
         # Excitatory glutamatergic synapses ONLY (never GluCla inhibitory synapses like Delta7->EPG, ALLN->ALPN, MBON->MBON),

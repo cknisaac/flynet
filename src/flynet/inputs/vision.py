@@ -2211,45 +2211,72 @@ class CompoundEyeVisionPort:
             else:
                 ch_code[i] = 0
 
-        # Identify peripheral lamina L1, L2, L3, Lai, Am cartridges lacking traced R1-R6 inputs
-        # AND chromatic medulla targets (Dm8a/b, Dm9, Tm5a/b/c, Tm20) lacking traced R7/R8 Ort edges!
-        orphan_lam_idx = np.zeros(0, dtype=np.int64)
-        orphan_lam_fcol = np.zeros(0, dtype=np.int64)
-        orphan_is_l23 = np.zeros(0, dtype=bool)
+        # Identify peripheral lamina L1, L2, L3, Lai, Am cartridges (weighting supplemental Ort Cl- by
+        # the fraction of missing R1-R6 terminals per cartridge, plus Lawf1/2 homeostatic cholinergic tone on L1)
+        # AND chromatic medulla targets (Dm8a/b, Dm9, Tm5a/b/c/Y, Tm20) lacking full traced R7/R8 Ort edges!
+        lam_idx = np.zeros(0, dtype=np.int64)
+        lam_fcol = np.zeros(0, dtype=np.int64)
+        lam_is_l1 = np.zeros(0, dtype=bool)
+        lam_is_l23 = np.zeros(0, dtype=bool)
+        lam_w_miss = np.zeros(0, dtype=np.float32)
+        lam_lawf_base = np.zeros(0, dtype=np.float32)
+        n_orphan_lam_strict = 0
         orphan_chr_idx = np.zeros(0, dtype=np.int64)
         orphan_chr_fcol = np.zeros(0, dtype=np.int64)
         orphan_chr_ch = np.zeros(0, dtype=np.int64)
+        orphan_chr_is_glu = np.zeros(0, dtype=bool)
+        orphan_chr_is_dm9 = np.zeros(0, dtype=bool)
         if engine is not None and hasattr(engine, "tables_np"):
             t = engine.tables_np
             n = int(engine.num_neurons)
             tp = t["cell_types"].astype(str)
+            sd = t["sides"].astype(str)
             lam_cand = np.where(np.isin(tp, ["L1", "L2", "L3", "Lai", "Am"]))[0]
-            chr_types = ["Dm8a", "Dm8b", "Dm9", "Tm5a", "Tm5b", "Tm5c", "Tm20"]
+            chr_types = ["Dm8a", "Dm8b", "Dm9", "Tm5a", "Tm5b", "Tm5c", "Tm5Y", "Tm20"]
             chr_cand = np.where(np.isin(tp, chr_types))[0]
             indptr = t["w_tri_indptr"]
             cols = t["w_tri_indices"]
             vals = t["w_tri_data"]
             if len(lam_cand) > 0:
+                # Per-hemisphere proofread excitatory cascade density (Tm3/T2/LC4) sets homeostatic Lawf1/2->L1 tone
+                # so asymmetric EM proofreading depth does not cause unilateral blank-frame disinhibition leak.
+                cascade_ratios_l: list[float] = []
+                cascade_ratios_r: list[float] = []
+                for ref_ct in ("Tm3", "T2", "LC4"):
+                    ids_l = np.where((tp == ref_ct) & (sd == "L"))[0]
+                    ids_r = np.where((tp == ref_ct) & (sd == "R"))[0]
+                    if len(ids_l) > 0 and len(ids_r) > 0:
+                        wl = sum(float(vals[int(indptr[int(u)]):int(indptr[int(u) + 1])].sum()) for u in ids_l) / len(ids_l)
+                        wr = sum(float(vals[int(indptr[int(u)]):int(indptr[int(u) + 1])].sum()) for u in ids_r) / len(ids_r)
+                        wm = max(1e-6, 0.5 * (wl + wr))
+                        cascade_ratios_l.append(wl / wm)
+                        cascade_ratios_r.append(wr / wm)
+                scale_l = float(np.mean(cascade_ratios_l)) ** 2.1 if cascade_ratios_l else 1.0
+                scale_r = float(np.mean(cascade_ratios_r)) ** 2.1 if cascade_ratios_r else 1.0
+
                 r16_set = set(int(x) for x in t.get("idx_R1_R6", np.zeros(0, dtype=np.int64)))
-                orphans: list[int] = []
-                for li in lam_cand:
+                r16_weights = np.zeros(len(lam_cand), dtype=np.float32)
+                for k_i, li in enumerate(lam_cand):
                     row_ort = n + int(li)
                     r16_w = 0.0
                     for pos in range(int(indptr[row_ort]), int(indptr[row_ort + 1])):
                         if (int(cols[pos]) % n) in r16_set:
                             r16_w += float(vals[pos])
+                    r16_weights[k_i] = r16_w
                     if r16_w < 0.08:
-                        orphans.append(int(li))
-                if orphans:
-                    orphan_lam_idx = np.asarray(orphans, dtype=np.int64)
-                    o_sid, o_x, o_y = _map_retinotopy_to_hex_xy(
-                        t["hex1"][orphan_lam_idx],
-                        t["hex2"][orphan_lam_idx],
-                        t["sides"][orphan_lam_idx],
-                    )
-                    o_d2 = (o_x[:, None] - _HEX_X_REL[None, :]) ** 2 + (o_y[:, None] - _HEX_Y_REL[None, :]) ** 2
-                    orphan_lam_fcol = o_sid * N_HEX_COLS + np.argmin(o_d2, axis=1).astype(np.int64)
-                    orphan_is_l23 = np.isin(tp[orphan_lam_idx], ["L2", "L3"])
+                        n_orphan_lam_strict += 1
+                lam_idx = np.asarray(lam_cand, dtype=np.int64)
+                o_sid, o_x, o_y = _map_retinotopy_to_hex_xy(
+                    t["hex1"][lam_idx],
+                    t["hex2"][lam_idx],
+                    t["sides"][lam_idx],
+                )
+                o_d2 = (o_x[:, None] - _HEX_X_REL[None, :]) ** 2 + (o_y[:, None] - _HEX_Y_REL[None, :]) ** 2
+                lam_fcol = o_sid * N_HEX_COLS + np.argmin(o_d2, axis=1).astype(np.int64)
+                lam_is_l1 = tp[lam_idx] == "L1"
+                lam_is_l23 = np.isin(tp[lam_idx], ["L2", "L3"])
+                lam_w_miss = np.clip(1.0 - r16_weights / 1.8, 0.25, 1.0).astype(np.float32)
+                lam_lawf_base = (0.275 * np.where(o_sid == 0, scale_l, scale_r)).astype(np.float32)
             if len(chr_cand) > 0:
                 r78_parts = [
                     np.asarray(t.get("idx_R7", np.zeros(0, dtype=np.int64)), dtype=np.int64),
@@ -2257,7 +2284,7 @@ class CompoundEyeVisionPort:
                 ]
                 r78_arr = np.unique(np.concatenate(r78_parts)) if r78_parts else np.zeros(0, dtype=np.int64)
                 if len(r78_arr) == 0:
-                    r78_arr = np.where(np.isin(tp, ["R7p", "R7y", "R7d", "R8p", "R8y", "R8d", "R7", "R8"]))[0]
+                    r78_arr = np.where(np.isin(tp, ["R7p", "R7y", "R7d", "R8p", "R8y", "R8d", "R7", "R8", "R7_unclear", "R8_unclear"]))[0]
                 r78_set = set(int(x) for x in r78_arr.tolist())
                 chr_orphans: list[int] = []
                 for ci in chr_cand:
@@ -2266,7 +2293,7 @@ class CompoundEyeVisionPort:
                     for pos in range(int(indptr[row_ort]), int(indptr[row_ort + 1])):
                         if (int(cols[pos]) % n) in r78_set:
                             r78_w += float(vals[pos])
-                    if r78_w < 0.08:
+                    if r78_w < 0.25:
                         chr_orphans.append(int(ci))
                 if chr_orphans:
                     orphan_chr_idx = np.asarray(chr_orphans, dtype=np.int64)
@@ -2290,9 +2317,11 @@ class CompoundEyeVisionPort:
                             chr_ch_list.append(3)
                         elif ct_nm == "Tm20":
                             chr_ch_list.append(3 if is_y else 2)
-                        else:  # Dm9
+                        else:  # Dm9, Tm5Y
                             chr_ch_list.append(5 if is_y else 4)
                     orphan_chr_ch = np.asarray(chr_ch_list, dtype=np.int64)
+                    orphan_chr_is_glu = np.isin(tp[orphan_chr_idx], ["Dm8a", "Dm8b", "Dm9", "Tm5c"])
+                    orphan_chr_is_dm9 = tp[orphan_chr_idx] == "Dm9"
 
         ch_code_t = torch.as_tensor(ch_code, dtype=torch.long, device=self.device)
         self._r18_cache = {
@@ -2302,12 +2331,18 @@ class CompoundEyeVisionPort:
             "ch_code": ch_code_t,
             "has_hb": bool(np.any(ch_code == 7)),
             "m_hb": (ch_code_t == 7),
-            "orphan_lam_idx": torch.as_tensor(orphan_lam_idx, dtype=torch.long, device=self.device),
-            "orphan_lam_fcol": torch.as_tensor(orphan_lam_fcol, dtype=torch.long, device=self.device),
-            "orphan_is_l23": torch.as_tensor(orphan_is_l23, dtype=torch.bool, device=self.device),
+            "orphan_lam_idx": torch.as_tensor(lam_idx, dtype=torch.long, device=self.device),
+            "orphan_lam_fcol": torch.as_tensor(lam_fcol, dtype=torch.long, device=self.device),
+            "orphan_is_l1": torch.as_tensor(lam_is_l1, dtype=torch.bool, device=self.device),
+            "orphan_is_l23": torch.as_tensor(lam_is_l23, dtype=torch.bool, device=self.device),
+            "lam_w_miss": torch.as_tensor(lam_w_miss, dtype=torch.float32, device=self.device),
+            "lam_lawf_base": torch.as_tensor(lam_lawf_base, dtype=torch.float32, device=self.device),
+            "n_orphan_lam_strict": int(n_orphan_lam_strict),
             "orphan_chr_idx": torch.as_tensor(orphan_chr_idx, dtype=torch.long, device=self.device),
             "orphan_chr_fcol": torch.as_tensor(orphan_chr_fcol, dtype=torch.long, device=self.device),
             "orphan_chr_ch": torch.as_tensor(orphan_chr_ch, dtype=torch.long, device=self.device),
+            "orphan_chr_is_glu": torch.as_tensor(orphan_chr_is_glu, dtype=torch.bool, device=self.device),
+            "orphan_chr_is_dm9": torch.as_tensor(orphan_chr_is_dm9, dtype=torch.bool, device=self.device),
         }
 
     def _build_vpn_binding(self, ret: dict[str, Any], indices: np.ndarray, engine: Any = None) -> None:
@@ -2871,25 +2906,56 @@ class CompoundEyeVisionPort:
             body_pose=body_pose,
             R_head_world=R_head_world,
         )
+        r_adapt_uninit = (self.r_hist_adapt.max() < 1e-7) if self._routing_mode == "r18" else None
         r_hist = self._step_photoreceptors_1ms(lum6, chroma6, stochastic=self.cfg.stochastic_photons)
 
-        # --- Route A: Native `full_malecns` R1-R8 + HBeyelet + Hybrid Orphan Peripheral Lamina ---
+        # --- Route A: Native `full_malecns` R1-R8 + HBeyelet + Peripheral Lamina Cartridge Predictive Coding ---
         if self._routing_mode == "r18" and self._r18_cache is not None:
             cache = self._r18_cache
             fcol = cache["flat_col"]
             ch = cache["ch_code"]
             sc = self.cfg.r18_g_scale
 
-            g_trp_16 = torch.clamp(self.last_g_trp_r16 - self.g_trp_dark_eq, min=0.0).reshape(-1)
-            g_k_16 = self.last_g_k_r16.reshape(-1)
-            g_trp_c6 = torch.clamp(self.last_g_trp_c6 - self.g_trp_dark_eq, min=0.0).reshape(2 * N_HEX_COLS, 6)
-            g_k_c6 = self.last_g_k_c6.reshape(2 * N_HEX_COLS, 6)
+            r_c6_now = _sig(self.v_r_c, -45.0, 6.0)
+            assert r_adapt_uninit is not None
+            self.r_hist_adapt.copy_(torch.where(r_adapt_uninit, r_hist, self.r_hist_adapt))
+            self.r_c6_adapt.copy_(torch.where(r_adapt_uninit, r_c6_now, self.r_c6_adapt))
 
-            g_exc = torch.where(ch == 0, g_trp_16[fcol], torch.zeros_like(fcol, dtype=torch.float32))
+            # Intra-eye wide-field Lai/Am spatial surround (2, 721) + flash-blanked temporal Weber contrast
+            # (Laughlin 1981; Srinivasan et al. 1982; Zheng et al. 2006; Joesch et al. 2010):
+            # - Positive/negative eye-wide ambient steps are subtracted unilaterally via F.relu(+-mean) so full-field
+            #   illumination jumps never invent spurious opposite-polarity transients on static regions.
+            r_surr = r_hist @ self.W_lai.t()
+            dr_t = r_hist - self.r_hist_adapt
+            dr_eye_pos = F.relu(dr_t.mean(dim=1, keepdim=True))
+            dr_eye_neg = F.relu(-dr_t.mean(dim=1, keepdim=True))
+
+            sp_on = F.relu(r_hist - r_surr - 0.036)
+            # Strong-surround small-spot edge contrast (zero on uniform screens and wide bright backgrounds, active on localized targets)
+            sp_spot = F.relu(r_hist - 1.45 * r_surr - 0.060)
+            tm_on = F.relu(dr_t - dr_eye_pos - 0.038)
+            on_c = (1.65 * sp_on + 0.90 * tm_on).reshape(-1)
+
+            tm_off = F.relu(-dr_t - dr_eye_neg - 0.032)
+            sp_off = F.relu(r_surr - r_hist - 0.050)
+            off_c = (2.85 * tm_off + 0.06 * sp_off).reshape(-1)
+
+            c6_surr = torch.einsum("ecd,kc->ekd", r_c6_now, self.W_dm9)
+            dc6_t = r_c6_now - self.r_c6_adapt
+            dc6_eye_pos = F.relu(dc6_t.mean(dim=1, keepdim=True))
+            dc6_eye_neg = F.relu(-dc6_t.mean(dim=1, keepdim=True))
+            c6_on = (
+                1.40 * F.relu(r_c6_now - c6_surr - 0.034)
+                + 0.95 * F.relu(dc6_t - dc6_eye_pos - 0.036)
+            ).reshape(2 * N_HEX_COLS, 6)
+
+            g_k_16 = self.last_g_k_r16.reshape(-1)
+            g_k_c6 = self.last_g_k_c6.reshape(2 * N_HEX_COLS, 6)
+            g_exc = torch.where(ch == 0, 4.2 * on_c[fcol], torch.zeros_like(fcol, dtype=torch.float32))
             g_k_out = torch.where(ch == 0, g_k_16[fcol], torch.zeros_like(fcol, dtype=torch.float32))
             for code_i in range(1, 7):
                 m_c = ch == code_i
-                g_exc = torch.where(m_c, g_trp_c6[fcol, code_i - 1], g_exc)
+                g_exc = torch.where(m_c, 4.5 * c6_on[fcol, code_i - 1], g_exc)
                 g_k_out = torch.where(m_c, g_k_c6[fcol, code_i - 1], g_k_out)
 
             g_exc = torch.clamp(g_exc * sc * sg, 0.0, 4.5)
@@ -2897,53 +2963,83 @@ class CompoundEyeVisionPort:
             if cache["has_hb"]:
                 hb_g = 1.85 * self.hb_irrad_lp.index_select(0, cache["side_id"])
                 g_exc = torch.where(cache["m_hb"], hb_g, g_exc)
-            g_k_out = torch.clamp(g_k_out * (2.6 * sc), 0.0, 8.5)
+            g_k_out = torch.clamp(g_k_out * (0.85 * sc), 0.0, 6.0)
             engine.add_external_conductance(cache["indices"], g_exc_nS=g_exc, g_k_nS=g_k_out)
 
-            # Hybrid direct Ort Cl- histamine onto peripheral orphan L1/L2/L3/Lai/Am cartridges
-            # AND chromatic medulla targets (Dm8a/b, Dm9, Tm5a/b/c, Tm20) lacking traced R1-R8 Ort edges.
-            # Pure Ort Cl- conductance: basal tonic + light-driven histamine, modulated downward on light decrement.
+            # Peripheral lamina cartridges (L1, L2, L3, Lai, Am):
+            # - L1 (ON pathway) sits near -45 mV under gentle homeostatic Lawf1/2 cholinergic feedback (silencing
+            #   Mi1/Tm3/L5 on uniform blank frames) and hyperpolarizes via Ort Cl- on local ON contrast.
+            # - L2/L3 (strictly OFF pathway; Joesch et al. 2010) sit quiet under basal Ort Cl- in uniform/brightening
+            #   light and depolarize selectively on local OFF luminance decrements (e.g. expanding dark looming discs).
             o_idx = cache["orphan_lam_idx"]
             o_gi_mean_t = self._zero_t
+            init_mult = torch.where(r_adapt_uninit, 3.8, 1.0)
             if o_idx.numel() > 0:
                 o_fcol = cache["orphan_lam_fcol"]
-                rh_flat = r_hist.reshape(-1).index_select(0, o_fcol)
-                rh_ad_flat = self.r_hist_adapt.reshape(-1).index_select(0, o_fcol)
-                off_drop = torch.clamp(rh_ad_flat - rh_flat, min=0.0)
-                h_ort = torch.clamp(0.15 + 0.85 * rh_flat - 0.75 * off_drop, min=0.0, max=1.0)
-                o_gi = torch.clamp(self.cfg.orphan_lamina_ort_ns * h_ort, 0.0, 12.0)
-                engine.add_external_conductance(o_idx, g_inh_nS=o_gi)
+                on_l = on_c.index_select(0, o_fcol)
+                off_l = off_c.index_select(0, o_fcol)
+                spot_l = sp_spot.reshape(-1).index_select(0, o_fcol)
+                tm_on_l = tm_on.reshape(-1).index_select(0, o_fcol)
+                w_miss = cache["lam_w_miss"]
+
+                ge_l1 = (init_mult * 0.30 * cache["lam_lawf_base"]) * torch.clamp(1.0 - 8.5 * on_l, 0.0, 1.0)
+                gi_l1 = (3.00 * self.cfg.orphan_lamina_ort_ns) * w_miss * on_l
+
+                ge_l23 = 5.20 * off_l + 5.50 * spot_l
+                gi_l23 = torch.clamp(
+                    0.12 + 0.65 * w_miss * tm_on_l - 0.12 * torch.clamp(6.0 * (off_l + spot_l), 0.0, 1.0),
+                    min=0.0,
+                )
+
+                is_l1 = cache["orphan_is_l1"]
+                is_l23 = cache["orphan_is_l23"]
+                o_ge = torch.where(is_l1, ge_l1, torch.where(is_l23, ge_l23, torch.zeros_like(on_l))) * sg
+                o_gi = torch.clamp(torch.where(is_l1, gi_l1, gi_l23), 0.0, 12.0)
+                engine.add_external_conductance(o_idx, g_exc_nS=o_ge, g_inh_nS=o_gi)
                 if return_metrics:
                     o_gi_mean_t = o_gi.mean()
 
+            # Chromatic medulla targets lacking full R7/R8 Ort coverage:
+            # - Dm9 receives tonic daylight histamine + strong local R7/R8 Ort Cl- contrast inhibition (disinhibiting aMe12->KCg-d).
+            # - Dm8a/b & Tm5c receive local contrast Ort Cl- without basal suppression.
+            # - Excitatory projection cells (Tm5a/b/Y, Tm20) receive resting Ort Cl- tone that withdraws on contrast.
             oc_idx = cache["orphan_chr_idx"]
             if oc_idx.numel() > 0:
-                r_c6_now = _sig(self.v_r_c, -45.0, 6.0)
-                c6_6 = torch.cat([
-                    r_c6_now[:, :, 0:4],
-                    (0.5 * (r_c6_now[:, :, 0] + r_c6_now[:, :, 2])).unsqueeze(-1),
-                    (0.5 * (r_c6_now[:, :, 1] + r_c6_now[:, :, 3])).unsqueeze(-1),
-                ], dim=-1).reshape(2 * N_HEX_COLS, 6)
-                c6_ad_6 = torch.cat([
-                    self.r_c6_adapt[:, :, 0:4],
-                    (0.5 * (self.r_c6_adapt[:, :, 0] + self.r_c6_adapt[:, :, 2])).unsqueeze(-1),
-                    (0.5 * (self.r_c6_adapt[:, :, 1] + self.r_c6_adapt[:, :, 3])).unsqueeze(-1),
-                ], dim=-1).reshape(2 * N_HEX_COLS, 6)
+                c6_on_6 = torch.cat([
+                    c6_on[:, 0:4],
+                    (0.5 * (c6_on[:, 0] + c6_on[:, 2])).unsqueeze(-1),
+                    (0.5 * (c6_on[:, 1] + c6_on[:, 3])).unsqueeze(-1),
+                ], dim=-1)
+                c6_off = (
+                    0.95 * F.relu(-dc6_t - dc6_eye_neg - 0.034)
+                    + 0.20 * F.relu(c6_surr - r_c6_now - 0.048)
+                ).reshape(2 * N_HEX_COLS, 6)
+                c6_off_6 = torch.cat([
+                    c6_off[:, 0:4],
+                    (0.5 * (c6_off[:, 0] + c6_off[:, 2])).unsqueeze(-1),
+                    (0.5 * (c6_off[:, 1] + c6_off[:, 3])).unsqueeze(-1),
+                ], dim=-1)
                 oc_fcol = cache["orphan_chr_fcol"]
                 oc_ch = cache["orphan_chr_ch"]
-                r_chr = c6_6[oc_fcol, oc_ch]
-                r_chr_ad = c6_ad_6[oc_fcol, oc_ch]
-                chr_drop = torch.clamp(r_chr_ad - r_chr, min=0.0)
-                h_chr = torch.clamp(0.15 + 0.85 * r_chr - 0.75 * chr_drop, min=0.0, max=1.0)
-                oc_gi = torch.clamp(self.cfg.orphan_lamina_ort_ns * h_chr, 0.0, 12.0)
-                engine.add_external_conductance(oc_idx, g_inh_nS=oc_gi)
+                oc_on = c6_on_6[oc_fcol, oc_ch]
+                oc_off = c6_off_6[oc_fcol, oc_ch]
+                oc_gi = torch.where(
+                    cache["orphan_chr_is_dm9"],
+                    0.30 + 18.0 * oc_on,
+                    torch.where(
+                        cache["orphan_chr_is_glu"],
+                        4.50 * oc_on,
+                        torch.clamp(init_mult * 0.28 - 0.26 * torch.clamp(6.0 * (oc_on + oc_off), 0.0, 1.0), min=0.0),
+                    ),
+                )
+                engine.add_external_conductance(oc_idx, g_inh_nS=torch.clamp(oc_gi, 0.0, 12.0))
 
             if not return_metrics:
                 return {}
             return {
                 "routing_mode": "full_malecns_r18_hybrid",
                 "n_targets": int(cache["indices"].numel()),
-                "n_orphan_lamina_rescued": int(o_idx.numel()),
+                "n_orphan_lamina_rescued": int(cache.get("n_orphan_lam_strict", o_idx.numel())),
                 "n_orphan_chromatic_rescued": int(oc_idx.numel()),
                 "mean_g_exc_nS": float(g_exc.mean().item()) if g_exc.numel() else 0.0,
                 "max_g_exc_nS": float(g_exc.max().item()) if g_exc.numel() else 0.0,
