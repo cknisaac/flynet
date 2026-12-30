@@ -676,6 +676,17 @@ class HopfStereoAristaPort:
         if n_in == n_target and (sample_rate_hz is None or int(sample_rate_hz) == INTERNAL_SR_HZ):
             return np.ascontiguousarray(stereo, dtype=np.float64)
 
+        if sample_rate_hz is not None and int(sample_rate_hz) != INTERNAL_SR_HZ:
+            sr_in = max(250, int(sample_rate_hz))
+            n_expected = max(1, int(round(target_ms * sr_in / 1000.0)))
+            if n_in > n_expected:
+                stereo = stereo[:n_expected]
+                n_in = n_expected
+            elif 0 < n_in < n_expected:
+                pad = np.zeros((n_expected - n_in, 2), dtype=np.float64)
+                stereo = np.vstack([stereo, pad])
+                n_in = n_expected
+
         if n_in == 1:
             return np.repeat(stereo, n_target, axis=0)
         x_old = np.linspace(0.0, 1.0, n_in, endpoint=False)
@@ -693,7 +704,7 @@ class HopfStereoAristaPort:
             raise ValueError(f"wind_vec must have 2 or 3 elements (wx, wy[, wz]), got {w.shape}")
         out = np.zeros(3, dtype=np.float64)
         out[: min(3, w.size)] = w[: min(3, w.size)]
-        return out
+        return np.nan_to_num(out, nan=0.0, posinf=50.0, neginf=-50.0)
 
     @staticmethod
     def _parse_gravity_3d(gravity_vec: Sequence[float] | None) -> np.ndarray | None:
@@ -702,7 +713,7 @@ class HopfStereoAristaPort:
         g = np.asarray(gravity_vec, dtype=np.float64).reshape(-1)
         if g.size != 3:
             raise ValueError(f"gravity_vec must have 3 elements (gx, gy, gz) in m/s^2, got {g.shape}")
-        return g.copy()
+        return np.nan_to_num(g.copy(), nan=0.0, posinf=50.0, neginf=-50.0)
 
     def set_step_input(
         self,
@@ -1029,7 +1040,8 @@ class HopfStereoAristaPort:
 
         # Select 1 ms audio slice (16 samples at 16 kHz)
         if audio is not None:
-            pcm_1ms = self._normalize_and_resample_audio(audio, target_ms=1, sample_rate_hz=sample_rate_hz)
+            sr_aud = self.audio_sample_rate_hz if sample_rate_hz is None else sample_rate_hz
+            pcm_1ms = self._normalize_and_resample_audio(audio, target_ms=1, sample_rate_hz=sr_aud)
         elif self._audio_queue is not None and (self._audio_cursor_ms + 1) * SAMPLES_PER_MS <= len(self._audio_queue):
             s0 = self._audio_cursor_ms * SAMPLES_PER_MS
             pcm_1ms = self._audio_queue[s0 : s0 + SAMPLES_PER_MS]
@@ -1185,7 +1197,7 @@ class HopfStereoAristaPort:
             if "linvel_mm_s" in body_pose:
                 lv = np.asarray(body_pose["linvel_mm_s"], dtype=np.float64).reshape(-1)
                 if lv.size >= 3:
-                    v_head_mps = 1e-3 * lv[:3]
+                    v_head_mps = 1e-3 * np.nan_to_num(lv[:3], nan=0.0, posinf=1e4, neginf=-1e4)
 
         # Transform relative airflow & 1g gravity vector into the 3D head coordinate frame
         u_rel_head = r_head.T @ (w_world - v_head_mps)

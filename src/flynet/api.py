@@ -618,6 +618,7 @@ class FlyNet:
             )
         }
         self._dn_telemetry_names: tuple[str, ...] = tuple(self._dn_telemetry_groups.keys())
+        self._last_oa_vuma1_f: float = 0.0
 
     @property
     def preset(self) -> PresetName:
@@ -925,31 +926,32 @@ class FlyNet:
                 return_metrics=False,
             )
 
+        need_oa_sync = self.config.body != "dn_direct" and hasattr(self.engine, "c_oa_vuma1")
         if self.mb is not None:
             k_upd = max(1, int(self.mb.edge_update_interval_ms))
             need_atp = (self.glia is not None) and (((self.mb._step_counter + 1) % k_upd) == 0)
             need_pdf = self.peptides is not None
-            if need_atp and need_pdf:
-                atp_g, pdf_v = (
-                    torch.stack(
-                        (
-                            self.glia._compute_atp_ltm_gate_tensor().reshape(()),
-                            self.peptides.r_occ[2].reshape(()),
-                        )
-                    )
-                    .detach()
-                    .cpu()
-                    .tolist()
-                )
-            elif need_atp:
-                atp_g = self.glia.atp_ltm_gate
-                pdf_v = self.viscera.pdf_level if self.viscera is not None else 0.60
-            elif need_pdf:
-                atp_g = 1.0
-                pdf_v = float(self.peptides.r_occ[2].item())
-            else:
-                atp_g = 1.0
-                pdf_v = self.viscera.pdf_level if self.viscera is not None else 0.60
+            # Pack ATP gate, PDF occupancy, and c_oa_vuma1 into ONE GPU->CPU transfer per ms!
+            sync_ts: list[torch.Tensor] = []
+            sync_tags: list[str] = []
+            if need_atp:
+                sync_ts.append(self.glia._compute_atp_ltm_gate_tensor().reshape(()).to(dtype=torch.float32))
+                sync_tags.append("atp")
+            if need_pdf:
+                sync_ts.append(self.peptides.r_occ[2].reshape(()).to(dtype=torch.float32))
+                sync_tags.append("pdf")
+            if need_oa_sync:
+                sync_ts.append(self.engine.c_oa_vuma1.reshape(()).to(dtype=torch.float32))
+                sync_tags.append("oa")
+            sync_vals: dict[str, float] = {}
+            if sync_ts:
+                packed = torch.stack(sync_ts).detach().cpu().tolist()
+                for tag_k, v_k in zip(sync_tags, packed):
+                    sync_vals[tag_k] = float(v_k)
+            atp_g = sync_vals.get("atp", 1.0)
+            pdf_v = sync_vals.get("pdf", self.viscera.pdf_level if self.viscera is not None else 0.60)
+            if need_oa_sync:
+                self._last_oa_vuma1_f = sync_vals.get("oa", 0.0)
 
             zt_mb = self.viscera.circadian_hour if self.viscera is not None else None
             clk_amp = self.viscera.circadian_clock_amplitude if self.viscera is not None else 0.0
@@ -970,6 +972,8 @@ class FlyNet:
                 dnpf_level=dnpf_mb,
                 energy_reserve=eres_mb,
             )
+        elif need_oa_sync:
+            self._last_oa_vuma1_f = float(self.engine.c_oa_vuma1.item())
 
         if self.pan_plasticity is not None:
             ka_da = self.mb.c_da_kc.max(dim=1).values if self.mb is not None else None
@@ -1102,10 +1106,21 @@ class FlyNet:
         else:
             pol_ang = float(s.sky_pol_angle_rad)
 
-        tact_max = float(np.max(np.asarray(s.tactile))) if s.tactile is not None else 0.0
-        arousal_shock = float(max(s.heat_nociception, 0.75 * s.bitter, 0.85 * tact_max))
+        if s.tactile is not None:
+            tact_arr = np.asarray(s.tactile, dtype=np.float64)
+            tact_arr = np.nan_to_num(tact_arr, nan=0.0, posinf=1.0, neginf=0.0)
+            tact_max = float(np.max(tact_arr)) if tact_arr.size > 0 else 0.0
+        else:
+            tact_max = 0.0
+        h_noci_f = float(s.heat_nociception) if math.isfinite(float(s.heat_nociception)) else 0.0
+        bit_f = float(s.bitter) if math.isfinite(float(s.bitter)) else 0.0
+        sug_f = float(s.sugar) if math.isfinite(float(s.sugar)) else 0.0
+        wat_f = float(s.water) if math.isfinite(float(s.water)) else 0.0
+        aa_f = float(s.amino_acid) if math.isfinite(float(s.amino_acid)) else 0.0
+        salt_f = float(s.salt_mM) if math.isfinite(float(s.salt_mM)) else 0.0
+        arousal_shock = float(max(h_noci_f, 0.75 * bit_f, 0.85 * tact_max))
         salience_dishab = float(
-            max(s.sugar, s.water, s.bitter, s.amino_acid, s.heat_nociception, 1.0 if s.salt_mM > 200.0 else 0.0)
+            max(sug_f, wat_f, bit_f, aa_f, h_noci_f, 1.0 if salt_f > 200.0 else 0.0)
         )
 
         dev = self.engine.device
@@ -1187,8 +1202,12 @@ class FlyNet:
                 wing_dust_v = 0.0
                 thorax_dust_v = 0.0
 
-            # Active Hopf aristae + 3D 1g graviception + wind adaptation + 5-HT/OA/flight corollary gating!
-            sht_lvl = self.mb.dpm_5ht_level if self.mb is not None else 0.0
+            # Active Hopf aristae + 3D 1g graviception + wind adaptation (skip dpm_5ht sync unless mosquito demo enabled)
+            sht_lvl = (
+                self.mb.dpm_5ht_level
+                if (self.mb is not None and self.audition_port.cfg.enable_mosquito_efferent_demo)
+                else 0.0
+            )
             fl_drv = min(1.0, float(last_pose.get("flight_power_uW", 0.0)) / 18.0)
             self.audition_port.step_1ms(
                 self.engine,
@@ -1272,7 +1291,8 @@ class FlyNet:
             # Unified cVA drive from explicit `cva_pheromone`, `cVA`/`DA1` odor stimulus, OR `Or67d/DA1` ORN conductance
             da1_g = float(np.max(self.world_port.last_orn_g_lr[:, self._da1_glom_idx]))
             da1_norm = max(0.0, (da1_g - da1_base - 0.15) / da1_span)
-            cva_drv = max(float(s.cva_pheromone), odor_cva_in, min(1.5, da1_norm))
+            cva_in_f = float(s.cva_pheromone) if math.isfinite(float(s.cva_pheromone)) else 0.0
+            cva_drv = max(cva_in_f, odor_cva_in if math.isfinite(odor_cva_in) else 0.0, min(1.5, da1_norm))
 
             w_fwd, w_lat = _wind_to_head_frame(s.wind_vec, last_pose)
             has_vis_lum = s.vision is not None or s.ocelli is not None
@@ -1283,8 +1303,8 @@ class FlyNet:
                 is_sleeping=False,
                 arousal_shock=arousal_shock,
                 dishabituate_signal=salience_dishab,
-                sugar_input=float(s.sugar),
-                water_input=float(s.water),
+                sugar_input=max(0.0, min(1.0, sug_f * per_gate)),
+                water_input=max(0.0, min(1.0, wat_f * per_gate)),
                 caloric_density=s.caloric_density,
                 amino_acid_input=float(s.amino_acid),
                 protein_ingest=float(s.protein_ingest),
@@ -1327,7 +1347,7 @@ class FlyNet:
                 if idx_t.numel() > 0:
                     dn_sums_t[name].add_(spikes.index_select(0, idx_t).mean())
 
-            oa_val = float(self.engine.c_oa_vuma1.item()) if need_body_oa else 0.0
+            oa_val = self._last_oa_vuma1_f if need_body_oa else 0.0
             motor_out = self.body_port.step_1ms(
                 spikes,
                 engine=self.engine,
@@ -1578,6 +1598,7 @@ class FlyNet:
         self.body_port.reset()
         self._last_v_fwd = 0.0
         self._last_v_lat = 0.0
+        self._last_oa_vuma1_f = 0.0
         self._last_body_pose = {}
 
     def close(self) -> None:

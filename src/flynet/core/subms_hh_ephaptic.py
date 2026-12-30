@@ -1404,7 +1404,9 @@ class SubMsHHEphapticSolver:
         )
         self._na_vh_m_vec.copy_(float(p["na_v_half_m_mv"]) + self._para_dv_m_mv + self._v_shift)
         self._na_vh_h_vec.copy_(float(p["na_v_half_h_mv"]) + self._para_dv_h_mv + self._v_shift)
-        self.gbar_na.copy_(self._gbar_na_base * eng.s_para * float(eng.pharm_para_avail))
+        cc = float(getattr(eng, "chill_coma_paralysis", 0.0))
+        eff_para = float(eng.pharm_para_avail) * ((1.0 - 0.88 * cc) if cc > 0.05 else 1.0)
+        self.gbar_na.copy_(self._gbar_na_base * eng.s_para * eff_para)
 
     def _compute_hh_steady_states(
         self, v_rest: torch.Tensor
@@ -2182,7 +2184,7 @@ class SubMsHHEphapticSolver:
             self.ap_ca_max,
             v_min_b,
             v_max_b,
-            float(eng.pharm_para_avail),
+            float(eng.pharm_para_avail) * ((1.0 - 0.88 * float(getattr(eng, "chill_coma_paralysis", 0.0))) if float(getattr(eng, "chill_coma_paralysis", 0.0)) > 0.05 else 1.0),
             float(eng.pharm_cav12_avail),
             float(eng.pharm_cav3_avail),
         )
@@ -2206,7 +2208,7 @@ class SubMsHHEphapticSolver:
                 has_serial_t45,
                 n_sub,
                 round(q10, 4),
-                round(float(eng.pharm_para_avail), 5),
+                round(float(eng.pharm_para_avail) * ((1.0 - 0.88 * float(getattr(eng, "chill_coma_paralysis", 0.0))) if float(getattr(eng, "chill_coma_paralysis", 0.0)) > 0.05 else 1.0), 5),
                 round(float(eng.pharm_cav12_avail), 5),
                 round(float(eng.pharm_cav3_avail), 5),
                 round(cal_vh_b, 3),
@@ -2398,7 +2400,9 @@ class SubMsHHEphapticSolver:
             eng._graded_release_col.copy_(r_grade_q + r_cat_burst)
         else:
             eng._graded_release_col.copy_(r_grade + r_cat_burst)
-            a_eff = (sp_eff + r_grade + r_cat_burst) * eng._axo_presyn_gate * float(eng.pharm_ca_rel_avail)
+            cc_rel = float(getattr(eng, "chill_coma_paralysis", 0.0))
+            eff_ca_rel = float(eng.pharm_ca_rel_avail) * ((1.0 - 0.70 * cc_rel) if cc_rel > 0.05 else 1.0)
+            a_eff = (sp_eff + r_grade + r_cat_burst) * eng._axo_presyn_gate * eff_ca_rel
 
         # Fast 2-copy D-ms delay stack shift
         if d_bins > 1:

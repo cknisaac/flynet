@@ -271,3 +271,87 @@ def test_subms_hh_updates_dn_an_monitors() -> None:
     # Just assert execution completes cleanly without error and preserves finite states
     assert math.isfinite(float(fly.engine.v_dend_mV.mean().item()))
     fly.close()
+
+
+def test_v152_throughput_and_edge_case_polish() -> None:
+    from flynet.core.mushroom_body_5zone import MushroomBody5Zone
+    from flynet.inputs.optogenetics import OptogeneticsPort
+
+    # 1. ExternalSwitchConfig validation + SensorimotorSession device='auto' + _sw_state sidecar persistence
+    with pytest.raises(ValueError):
+        ExternalSwitchConfig(on_threshold_uN=1.0, off_threshold_uN=2.0)
+
+    sess = SensorimotorSession(
+        preset="lite_6k",
+        body="vnc_motor",
+        seed=31,
+        step_ms=1,
+        switch_cfg=ExternalSwitchConfig(on_threshold_uN=1.8, off_threshold_uN=0.9),
+    )
+    sess._sw_state["T1_L"] = True
+    with tempfile.TemporaryDirectory() as td:
+        ckpt = Path(td) / "sw_test.npz"
+        sess.save(ckpt)
+        assert Path(f"{ckpt}.session.json").exists()
+        sess2 = SensorimotorSession(
+            preset="lite_6k",
+            body="vnc_motor",
+            seed=99,
+            step_ms=1,
+            switch_cfg=ExternalSwitchConfig(on_threshold_uN=1.8, off_threshold_uN=0.9),
+        )
+        assert sess2._sw_state["T1_L"] is False
+        sess2.load(ckpt)
+        assert sess2._sw_state["T1_L"] is True
+        sess2.close()
+    sess.close()
+
+    # 2. LegPhysiology.feco_flex_activity reads strictly channel 0 (claw_flex, excludes channel 1 claw_ext)
+    eng = MaleCNSEngine(preset="lite_6k", device="cpu", enable_ou_noise=False)
+    for port in (HeadlessVNCMotorPort(engine=eng), MuJoCoFlyBodyPort(mode="mujoco_treadmill", engine=eng)):
+        port.g_mech_6x10[:, 0] = 1.25
+        port.g_mech_6x10[:, 1] = 3.50
+        mo = port._build_motor_output() if hasattr(port, "_build_motor_output") else port.step_1ms(np.zeros(eng.num_neurons, dtype=np.float32), engine=eng)
+        assert mo.leg_physiology["T1_L"].feco_flex_activity == pytest.approx(1.25)
+
+    # 3. mb.mp1_osc_gate live @property + extreme-starvation 20E doesn't boost basal_orb2a_seed
+    mb = MushroomBody5Zone(eng)
+    mb.reset_state()
+    mb._mp1_osc_gate_t.fill_(0.42)
+    assert mb.mp1_osc_gate == pytest.approx(0.42)
+    mb.kc_orb2a_seed.zero_()
+    mb.kc_creb.zero_()
+    mb.step_1ms(eng, ecdysone_20e=0.80)
+    assert float(mb.kc_orb2a_seed.max().item()) == pytest.approx(float(mb.params["basal_orb2a_seed"]), rel=1e-5)
+
+    # 4. Audition non-16kHz chunk padding/truncation + NaN wind/gravity sanitization
+    aud = HopfStereoAristaPort(seed=5)
+    out_pad = aud._normalize_and_resample_audio(np.ones(4, dtype=np.float32), target_ms=1, sample_rate_hz=8000)
+    assert out_pad.shape == (16, 2) and float(out_pad[-1, 0]) == pytest.approx(0.0)
+    out_tr = aud._normalize_and_resample_audio(np.arange(20, dtype=np.float32), target_ms=1, sample_rate_hz=8000)
+    assert out_tr.shape == (16, 2) and float(out_tr[-1, 0]) < 8.0
+    assert np.all(np.isfinite(aud._parse_wind_3d([float("nan"), float("inf"), 0.0])))
+    assert np.all(np.isfinite(aud._parse_gravity_3d([float("nan"), 0.0, -9.81])))
+
+    # 5. Optogenetics & World NaN/Inf sanitization
+    opto = OptogeneticsPort()
+    opto.stimulate("pC1", intensity_mw_mm2=float("inf"), duration_ms=float("nan"))
+    opto.inject_current("pC1", current_pA=float("nan"), duration_ms=5.0)
+    opto.step_1ms(eng)
+    assert math.isfinite(float(opto.optical_heating_delta_c))
+    wp = WorldAndNaturalRLPort(ambient_world_noise=False, seed=3)
+    wp.step_1ms(eng, temperature_c=float("nan"), humidity_rel=float("nan"), sugar=float("nan"), bitter=float("inf"))
+    assert math.isfinite(wp._sweet_state) and math.isfinite(wp._bitter_state)
+
+    # 6. SubMsHH chill_coma_paralysis scaling reduces gbar_na
+    fly_hh = FlyNet(preset="lite_6k", body="dn_direct", device="cpu", enable_subms_hh=True, seed=19)
+    assert fly_hh.hh_solver is not None
+    fly_hh.engine.set_chill_coma_paralysis(0.0)
+    fly_hh.hh_solver._refresh_para_isoform_vectors(fly_hh.engine)
+    g0 = float(fly_hh.hh_solver.gbar_na.mean().item())
+    fly_hh.engine.set_chill_coma_paralysis(0.8)
+    fly_hh.hh_solver._refresh_para_isoform_vectors(fly_hh.engine)
+    g1 = float(fly_hh.hh_solver.gbar_na.mean().item())
+    assert g1 < 0.35 * g0
+    fly_hh.close()
+

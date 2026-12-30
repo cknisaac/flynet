@@ -1384,7 +1384,6 @@ class MushroomBody5Zone(nn.Module):
         self.register_buffer("mult_buf", torch.ones(self.n_edges, dtype=dtype, device=dev))
 
         self.register_buffer("_mp1_osc_gate_t", torch.zeros((), dtype=dtype, device=dev))
-        self.mp1_osc_gate: float = 0.0
         self.gi_from_kc: float = 0.0
 
         # Precomputed static edge constants (A8 speedup — zero per-step recomputation!)
@@ -1439,6 +1438,14 @@ class MushroomBody5Zone(nn.Module):
     @property
     def is_frozen(self) -> bool:
         return self._frozen
+
+    @property
+    def mp1_osc_gate(self) -> float:
+        return float(self._mp1_osc_gate_t.item())
+
+    @mp1_osc_gate.setter
+    def mp1_osc_gate(self, val: float) -> None:
+        self._mp1_osc_gate_t.fill_(float(val))
 
     def freeze(self, frozen: bool = True) -> None:
         self._frozen = bool(frozen)
@@ -1999,7 +2006,7 @@ class MushroomBody5Zone(nn.Module):
         spaced_raw = creb_4 / (creb_4 + 0.12 ** 4)
         spaced_orb2a = spaced_raw * g_metab
         basal_seed = float(p["basal_orb2a_seed"])
-        orb2a_target = (basal_seed + (1.0 - basal_seed) * spaced_orb2a) * ecdysone_ltm_gain
+        orb2a_target = torch.clamp(basal_seed + (1.0 - basal_seed) * spaced_orb2a * ecdysone_ltm_gain, 0.0, 1.0)
         self.kc_orb2a_seed.copy_(torch.maximum(self.kc_orb2a_seed * self.q_creb, orb2a_target))
 
         # Live MP1 (PPL101) activity-gated consolidation switch (zero hardcoded 0.15 Hz wall-clock sine injection!)
@@ -2314,7 +2321,6 @@ class MushroomBody5Zone(nn.Module):
             self._step_counter = int(state["step_counter"])
         if "edge_update_interval_ms" in state:
             self.edge_update_interval_ms = max(1, int(state["edge_update_interval_ms"]))
-        self.mp1_osc_gate = float(self._mp1_osc_gate_t.item())
         if "mult_buf" not in bufs:
             self._refresh_multipliers_()
         if self._engine is not None:

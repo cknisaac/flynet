@@ -4011,7 +4011,7 @@ class MuJoCoFlyBodyPort:
                 ti_ext_rate_fast_hz=float(self._ti_rate_ema[li, 1, 2]),
                 ground_force_uN=float(self.ground_forces_uN[li]),
                 cs_load=float(self.g_mech_6x10[li, 7]),
-                feco_flex_activity=float(self.g_mech_6x10[li, 0] + self.g_mech_6x10[li, 1]),
+                feco_flex_activity=float(self.g_mech_6x10[li, 0]),
                 muscle_fatigue=float(1.0 - np.mean(self.stp_r[li, 2:4, :])),
             )
 

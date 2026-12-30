@@ -1404,8 +1404,10 @@ class WorldAndNaturalRLPort:
     ) -> dict[str, Any]:
         c = self.cfg
         b = self._bindings
-        t_c = float(temperature_c)
-        rh = float(np.clip(humidity_rel, 0.0, 1.0))
+        raw_t = float(temperature_c)
+        t_c = raw_t if math.isfinite(raw_t) else 23.0
+        raw_rh = float(humidity_rel)
+        rh = float(np.clip(raw_rh if math.isfinite(raw_rh) else 0.55, 0.0, 1.0))
 
         # Stull (2011) closed-form wet-bulb temperature, Magnus-Tetens VPD & convective airflow cooling
         rh_pct = 100.0 * float(np.clip(rh, 0.05, 0.99))
@@ -1667,14 +1669,14 @@ class WorldAndNaturalRLPort:
         c = self.cfg
         b = self._bindings
 
-        c_sug = float(np.clip(sugar, 0.0, 1.0))
-        c_wat = float(np.clip(water, 0.0, 1.0))
-        c_bit = float(np.clip(bitter, 0.0, 1.0))
-        c_na = max(0.0, float(salt_mM))
-        c_aa = float(np.clip(amino_acid, 0.0, 1.0))
-        c_fat = float(np.clip(fatty_acid, 0.0, 1.0))
-        c_aci = float(np.clip(sour_acid, 0.0, 1.0))
-        c_co2 = float(np.clip(carbonation, 0.0, 1.0))
+        c_sug = float(np.clip(np.nan_to_num(float(sugar), nan=0.0, posinf=1.0, neginf=0.0), 0.0, 1.0))
+        c_wat = float(np.clip(np.nan_to_num(float(water), nan=0.0, posinf=1.0, neginf=0.0), 0.0, 1.0))
+        c_bit = float(np.clip(np.nan_to_num(float(bitter), nan=0.0, posinf=1.0, neginf=0.0), 0.0, 1.0))
+        c_na = max(0.0, float(np.nan_to_num(float(salt_mM), nan=0.0, posinf=1000.0, neginf=0.0)))
+        c_aa = float(np.clip(np.nan_to_num(float(amino_acid), nan=0.0, posinf=1.0, neginf=0.0), 0.0, 1.0))
+        c_fat = float(np.clip(np.nan_to_num(float(fatty_acid), nan=0.0, posinf=1.0, neginf=0.0), 0.0, 1.0))
+        c_aci = float(np.clip(np.nan_to_num(float(sour_acid), nan=0.0, posinf=1.0, neginf=0.0), 0.0, 1.0))
+        c_co2 = float(np.clip(np.nan_to_num(float(carbonation), nan=0.0, posinf=1.0, neginf=0.0), 0.0, 1.0))
 
         # 1. Peripheral OBP49a bitter-on-sweet inhibition (Jeong et al. 2013) & osmotic ppk28 inhibition (Cameron 2010)
         sweet_eff = c_sug / (1.0 + c.obp49a_bitter_supp * c_bit + c.acid_sweet_supp * c_aci)
@@ -1713,20 +1715,20 @@ class WorldAndNaturalRLPort:
         self._fatty_state = _upd(self._fatty_state, fat_eff)
         self._sour_state = _upd(self._sour_state, sour_av)
         self._carb_state = _upd(self._carb_state, c_co2)
-        self._pher_f_state = _upd(self._pher_f_state, float(np.clip(female_pheromone_7_11_hd, 0.0, 1.0)))
-        self._pher_m_state = _upd(self._pher_m_state, float(np.clip(male_pheromone_7_t, 0.0, 1.0)))
-        self._noci_state = _upd(self._noci_state, noci_in)
+        self._pher_f_state = _upd(self._pher_f_state, float(np.clip(np.nan_to_num(float(female_pheromone_7_11_hd), nan=0.0, posinf=1.0, neginf=0.0), 0.0, 1.0)))
+        self._pher_m_state = _upd(self._pher_m_state, float(np.clip(np.nan_to_num(float(male_pheromone_7_t), nan=0.0, posinf=1.0, neginf=0.0), 0.0, 1.0)))
+        self._noci_state = _upd(self._noci_state, float(np.clip(np.nan_to_num(float(noci_in), nan=0.0, posinf=1.0, neginf=0.0), 0.0, 1.0)))
 
         # 5. Route across the 5 anatomical MaleCNS gustatory organs (Tastekin et al. Cell 2026)
         #    - Organ 1: 6-leg tarsal GRNs (`LgLG` + `LgAG`) detect substrate tastants immediately on foot contact!
         leg_gates: np.ndarray | None = None
         if leg_contact_gates is not None:
-            raw_lg = np.clip(np.asarray(leg_contact_gates, dtype=np.float64).reshape(-1), 0.0, 1.0)
+            raw_lg = np.clip(np.nan_to_num(np.asarray(leg_contact_gates, dtype=np.float64).reshape(-1), nan=0.0, posinf=1.0, neginf=0.0), 0.0, 1.0)
             leg_gates = np.ones(6, dtype=np.float64)
             leg_gates[: min(6, raw_lg.size)] = raw_lg[: min(6, raw_lg.size)]
 
         if tarsal_taste is not None:
-            tt = np.clip(np.asarray(tarsal_taste, dtype=np.float64).reshape(-1), 0.0, 1.0)
+            tt = np.clip(np.nan_to_num(np.asarray(tarsal_taste, dtype=np.float64).reshape(-1), nan=0.0, posinf=1.0, neginf=0.0), 0.0, 1.0)
             for l_i in range(min(6, tt.size)):
                 gate_i = float(leg_gates[l_i]) if leg_gates is not None else 1.0
                 g_leg = float(c.grn_g_exc_max_ns * tt[l_i] * gate_i)

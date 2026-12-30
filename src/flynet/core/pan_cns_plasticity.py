@@ -264,7 +264,7 @@ class PanCNSPlasticity:
         self.cx_dark_drift_ou = torch.zeros(1, dtype=dtype, device=dev)
         self.cx_bump_phase_est = torch.tensor([1.0, 0.0], dtype=dtype, device=dev)
         self.pfna_wind_vec_allo = torch.zeros(2, dtype=dtype, device=dev)
-        self._cx_bump_seeded: bool = False
+        self._cx_bump_seeded_t = torch.zeros((), dtype=torch.bool, device=dev)
         self._wind_ref_rad: float | None = None
         self._cx_seed: int = int(getattr(engine, "seed", 42)) + 404
         self.cx_rng = torch.Generator(device="cpu")
@@ -964,6 +964,21 @@ class PanCNSPlasticity:
         self.an_r_idx = torch.from_numpy(np.where(an_mask & (sds_arr == "R"))[0].astype(np.int64)).to(device=dev, dtype=torch.long)
         self.dan_l_idx = torch.from_numpy(np.where(dan_mask & (sds_arr == "L"))[0].astype(np.int64)).to(device=dev, dtype=torch.long)
         self.dan_r_idx = torch.from_numpy(np.where(dan_mask & (sds_arr == "R"))[0].astype(np.int64)).to(device=dev, dtype=torch.long)
+        if self.n_ka_edges > 0:
+            ka_pre_g_np = self.ka_pre_global.index_select(0, self.ka_edge_pre).detach().cpu().numpy()
+            self._ka_side_idx = torch.from_numpy(
+                np.array([1 if (int(g) < len(sds_arr) and sds_arr[int(g)] == "R") else 0 for g in ka_pre_g_np], dtype=np.int64)
+            ).to(device=dev, dtype=torch.long)
+        else:
+            self._ka_side_idx = torch.zeros(0, dtype=torch.long, device=dev)
+
+    @property
+    def _cx_bump_seeded(self) -> bool:
+        return bool(self._cx_bump_seeded_t.item())
+
+    @_cx_bump_seeded.setter
+    def _cx_bump_seeded(self, val: bool) -> None:
+        self._cx_bump_seeded_t.fill_(bool(val))
 
     @property
     def frozen(self) -> bool:
@@ -1295,24 +1310,20 @@ class PanCNSPlasticity:
             self._wind_ref_rad = None
             if self.epg_global_i.numel() > 0 and hasattr(eng, "_epg_trace"):
                 epg_act = eng._epg_trace
-                epg_tot = float(epg_act.sum().item())
-                if epg_tot > 0.15:
-                    ex = float((epg_act * self.epg_cos).sum().item()) / epg_tot
-                    ey = float((epg_act * self.epg_sin).sum().item()) / epg_tot
-                    e_str = math.hypot(ex, ey)
-                    if e_str > 0.15:
-                        q_ph = self._q_cx_phase
-                        if not self._cx_bump_seeded:
-                            self.cx_bump_phase_est[0] = ex / e_str
-                            self.cx_bump_phase_est[1] = ey / e_str
-                            self._cx_bump_seeded = True
-                        else:
-                            pc = q_ph * float(self.cx_bump_phase_est[0].item()) + (1.0 - q_ph) * (ex / e_str)
-                            ps = q_ph * float(self.cx_bump_phase_est[1].item()) + (1.0 - q_ph) * (ey / e_str)
-                            pn = math.hypot(pc, ps)
-                            if pn > 1e-5:
-                                self.cx_bump_phase_est[0] = pc / pn
-                                self.cx_bump_phase_est[1] = ps / pn
+                epg_tot_t = epg_act.sum()
+                epg_safe_t = epg_tot_t.clamp_min(1e-6)
+                ex_t = (epg_act * self.epg_cos).sum() / epg_safe_t
+                ey_t = (epg_act * self.epg_sin).sum() / epg_safe_t
+                e_str_t = torch.hypot(ex_t, ey_t)
+                valid_bump = (epg_tot_t > 0.15) & (e_str_t > 0.15)
+                e_unit = torch.stack((ex_t, ey_t)) / e_str_t.clamp_min(1e-6)
+                q_ph = self._q_cx_phase
+                blended = q_ph * self.cx_bump_phase_est + (1.0 - q_ph) * e_unit
+                b_norm = torch.hypot(blended[0], blended[1])
+                normed = torch.where(b_norm > 1e-5, blended / b_norm.clamp_min(1e-6), self.cx_bump_phase_est)
+                cand = torch.where(self._cx_bump_seeded_t, normed, e_unit)
+                self.cx_bump_phase_est.copy_(torch.where(valid_bump, cand, self.cx_bump_phase_est))
+                self._cx_bump_seeded_t.logical_or_(valid_bump)
 
             # Body-frame sensory airflow input to LNOa_L/R & PFNa_L/R (zero world-frame rotation injection onto hDeltaC/FC2!)
             q_w = self._q_pfna_wind
@@ -1657,9 +1668,24 @@ class PanCNSPlasticity:
             self.vnc_mult.add_(p["vnc_k_homeo_s"] * drive * headroom * dt_s).clamp_(vnc_min, vnc_max)
 
         # 4. Fan-Shaped Body `FC2` Allocentric Goal-Heading Vector Plasticity (Pires 2024; Dan 2024)
-        pam_hz = float(self.al_r_pam.mean().item()) if self.al_r_pam.numel() else 0.0
-        ppl_hz = float(self.al_r_ppl1.mean().item()) if self.al_r_ppl1.numel() else 0.0
-        da_fb = float(eng.c_da_fb.item()) if hasattr(eng, "c_da_fb") else 0.0
+        fb_ts: list[torch.Tensor] = []
+        fb_tags: list[str] = []
+        if self.al_r_pam.numel():
+            fb_ts.append(self.al_r_pam.mean().reshape(()).to(dtype=torch.float32))
+            fb_tags.append("pam")
+        if self.al_r_ppl1.numel():
+            fb_ts.append(self.al_r_ppl1.mean().reshape(()).to(dtype=torch.float32))
+            fb_tags.append("ppl")
+        if hasattr(eng, "c_da_fb"):
+            fb_ts.append(eng.c_da_fb.reshape(()).to(dtype=torch.float32))
+            fb_tags.append("da")
+        fb_map: dict[str, float] = {}
+        if fb_ts:
+            for tag_k, v_k in zip(fb_tags, torch.stack(fb_ts).detach().cpu().tolist()):
+                fb_map[tag_k] = float(v_k)
+        pam_hz = fb_map.get("pam", 0.0)
+        ppl_hz = fb_map.get("ppl", 0.0)
+        da_fb = fb_map.get("da", 0.0)
         if valence_override is not None:
             r_val = float(max(-1.0, min(1.0, valence_override)))
         else:
@@ -1729,14 +1755,7 @@ class PanCNSPlasticity:
                 elif da_t.numel() == self.n_ka_edges:
                     da_pre = da_t
                 elif da_t.numel() == 2:
-                    sides_ka = self.ka_pre_global.index_select(0, self.ka_edge_pre)
-                    sds_list = getattr(eng, "sides", [])
-                    side_idx = torch.tensor(
-                        [1 if (int(g) < len(sds_list) and sds_list[int(g)] == "R") else 0 for g in sides_ka.detach().cpu().tolist()],
-                        dtype=torch.long,
-                        device=self.device,
-                    )
-                    da_pre = da_t.index_select(0, side_idx)
+                    da_pre = da_t.index_select(0, self._ka_side_idx)
                 else:
                     da_pre = None
                 if da_pre is not None:

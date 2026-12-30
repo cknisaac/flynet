@@ -659,8 +659,10 @@ class VirtualOptogeneticsRig:
         spec = _lookup_opsin(opsin)
         if spec.mode != "exc":
             raise ValueError(f"Opsin '{opsin}' is inhibitory; use silence() instead of stimulate().")
-        intensity = max(0.0, float(intensity_mw_mm2))
-        dur = None if duration_ms is None else max(0.0, float(duration_ms))
+        raw_int = float(intensity_mw_mm2)
+        intensity = max(0.0, raw_int) if math.isfinite(raw_int) else 0.0
+        raw_dur = None if duration_ms is None else float(duration_ms)
+        dur = None if raw_dur is None else (max(0.0, raw_dur) if math.isfinite(raw_dur) else 0.0)
         eff_cuticle = self._default_through_cuticle if through_cuticle is None else bool(through_cuticle)
         eff_depth = self._default_depth_um if tissue_depth_um is None else max(0.0, float(tissue_depth_um))
         eff_heat = self._default_enable_heating if enable_heating is None else bool(enable_heating)
@@ -709,8 +711,10 @@ class VirtualOptogeneticsRig:
         spec = _lookup_opsin(opsin)
         if spec.mode == "exc":
             raise ValueError(f"Opsin '{opsin}' is excitatory; use stimulate() instead of silence().")
-        intensity = max(0.0, float(intensity_mw_mm2))
-        dur = None if duration_ms is None else max(0.0, float(duration_ms))
+        raw_int = float(intensity_mw_mm2)
+        intensity = max(0.0, raw_int) if math.isfinite(raw_int) else 0.0
+        raw_dur = None if duration_ms is None else float(duration_ms)
+        dur = None if raw_dur is None else (max(0.0, raw_dur) if math.isfinite(raw_dur) else 0.0)
         eff_cuticle = self._default_through_cuticle if through_cuticle is None else bool(through_cuticle)
         eff_depth = self._default_depth_um if tissue_depth_um is None else max(0.0, float(tissue_depth_um))
         eff_heat = self._default_enable_heating if enable_heating is None else bool(enable_heating)
@@ -748,8 +752,10 @@ class VirtualOptogeneticsRig:
         side: str | None = None,
     ) -> str:
         """Inject direct somatic patch-clamp current (`pA`, positive or negative) into `target`."""
-        cur = float(current_pA)
-        dur = None if duration_ms is None else max(0.0, float(duration_ms))
+        raw_cur = float(current_pA)
+        cur = raw_cur if math.isfinite(raw_cur) else 0.0
+        raw_dur = None if duration_ms is None else float(duration_ms)
+        dur = None if raw_dur is None else (max(0.0, raw_dur) if math.isfinite(raw_dur) else 0.0)
         cid = self._alloc_id("cur")
         self._channels.append(_OptoChannel(
             channel_id=cid,
@@ -937,7 +943,7 @@ class VirtualOptogeneticsRig:
                     ch.remaining_ms = max(0.0, ch.remaining_ms - 1.0)
 
             if ch.kind == "current":
-                if ch.light_on and len(idx) > 0 and ch.current_pA != 0.0:
+                if ch.light_on and len(idx) > 0 and math.isfinite(ch.current_pA) and ch.current_pA != 0.0:
                     try:
                         engine.add_external_current_pA(idx, ch.current_pA, site="soma")
                     except TypeError:

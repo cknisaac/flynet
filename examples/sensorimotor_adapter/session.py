@@ -9,6 +9,7 @@ Zero game-specific or keyboard-mapping logic lives inside `src/flynet/`.
 """
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -25,6 +26,12 @@ class ExternalSwitchConfig:
 
     on_threshold_uN: float = 1.8
     off_threshold_uN: float = 0.9
+
+    def __post_init__(self) -> None:
+        if float(self.off_threshold_uN) > float(self.on_threshold_uN):
+            raise ValueError(
+                f"off_threshold_uN ({self.off_threshold_uN}) must be <= on_threshold_uN ({self.on_threshold_uN})"
+            )
 
 
 @dataclass
@@ -46,7 +53,7 @@ class SensorimotorSession:
         *,
         preset: str = "fast_75k",
         body: str = "vnc_motor",
-        device: str = "cuda",
+        device: str = "auto",
         seed: int = 42,
         individual_seed: int | None = None,
         step_ms: int = 5,
@@ -133,11 +140,24 @@ class SensorimotorSession:
         return self.fly.sleep(seconds=seconds)
 
     def save(self, path: str | Path) -> Path:
-        return self.fly.save(Path(path))
+        target = self.fly.save(Path(path))
+        sidecar = Path(f"{target}.session.json")
+        sidecar.write_text(
+            json.dumps({"external_switches": {k: bool(v) for k, v in self._sw_state.items()}}),
+            encoding="utf-8",
+        )
+        return target
 
     def load(self, path: str | Path) -> None:
-        self.fly.load(Path(path))
-        self._sw_state = {l: False for l in LEG_NAMES_6}
+        target = Path(path)
+        self.fly.load(target)
+        sidecar = Path(f"{target}.session.json")
+        if sidecar.exists():
+            data = json.loads(sidecar.read_text(encoding="utf-8"))
+            saved_sw = data.get("external_switches", {})
+            self._sw_state = {l: bool(saved_sw.get(l, False)) for l in LEG_NAMES_6}
+        else:
+            self._sw_state = {l: False for l in LEG_NAMES_6}
 
     def close(self) -> None:
         if hasattr(self.fly, "close"):
@@ -159,6 +179,8 @@ class GymSensorimotorEnv:
         reset_plasticity_weights: bool = False,
     ) -> tuple[dict[str, float], dict[str, Any]]:
         self.session.reset(reset_plasticity_weights=reset_plasticity_weights)
+        if seed is not None:
+            self.session.fly.engine.reset_state(seed=int(seed), reseed_rng=True)
         snap = self.session.step(np.zeros(self.frame_shape, dtype=np.uint8))
         self.last_obs = snap
         return {l: lp.ti_flex_force_uN for l, lp in snap.leg_physiology.items()}, {"sim_time_ms": snap.sim_time_ms}

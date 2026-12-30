@@ -85,3 +85,12 @@ Six parallel read-only auditors (`Pass2-C1` API/Types/Gym/Adapter, `Pass2-C2` En
   pytest tests/test_v151_two_pass_audit_guards.py tests/test_universal_reafference_and_calyx.py tests/test_full_malecns_optic_and_chords.py tests/test_p1_biological_audit_fixes.py tests/test_p2_motor_circuits.py tests/test_p3_visual_motor.py tests/test_p4_learning.py tests/test_goal_b1_motor_upgrades.py tests/test_goal_b2_fullscale_learning.py tests/test_goal_b4_sensorimotor_session.py tests/test_r5_audit_io_guards.py tests/test_r5_audit_regression_guards.py tests/test_flynet_end_to_end.py tests/test_r3_a8_checkpoint_zero_drift_and_cuda_speed.py -v
   ```
 - *(Note: untouched historical `v1.2–v1.5.0` tests expecting removed Python bypasses — e.g. `test_r2_cycle_b` `lplc2`/`mb_backward`/`cx_fc2`, `test_r3_a3` peripheral `JO-B` `35 ms` `g_pulse` bandpass, `test_r4_a2` `NOS_AL_LN >= 40`, and `test_r5_a1` `B21` scripted grooming — remain honestly un-weakened per `docs/VALIDATION.md` §6.)*
+
+---
+
+## 4. `v1.5.2` Post-Audit Throughput & Edge-Case Polish
+
+Applied directly under **`v1.5.2`** (zero biological shortcut changes, zero checkpoint breakage):
+- **GPU→CPU sync consolidation:** Skipped unused `mb.dpm_5ht_level` readback when `enable_mosquito_efferent_demo=False`; packed `(atp_ltm_gate, pdf_occ, c_oa_vuma1)` into ONE transfer per ms (`api.py`); converted `cx_bump_phase_est` update to pure GPU tensors (`_cx_bump_seeded_t`), packed `(al_r_pam, al_r_ppl1, c_da_fb)` into one transfer, and precomputed `_ka_side_idx` (`pan_cns_plasticity.py`).
+- **Audio & `NaN`/`Inf` hardening:** Proper truncate/pad resampling for irregular non-16kHz audio chunk lengths + `NaN`/`Inf` guards on wind, gravity, `linvel_mm_s`, optogenetic intensity/duration/current, `world_and_rl` tastants/temperature/humidity, and `api.py` `tactile`/`cva`/`arousal_shock`.
+- **Behavioral / API polish:** `LegPhysiology.feco_flex_activity` reads pure `claw_flex` channel `0`; `SensorimotorSession` defaults `device="auto"`, validates `off_threshold_uN <= on_threshold_uN`, persists `_sw_state` via `.session.json` sidecar, and wires `GymSensorimotorEnv.reset(seed=...)`; `api.py` gates `viscera`/`pan_plasticity` `sugar_input`/`water_input` by `per_gate` in `closed_loop` mode; `mb.mp1_osc_gate` is now a live `@property` and `ecdysone_ltm_gain` scales only `spaced_orb2a`; `subms_hh_ephaptic.py` mirrors `chill_coma_paralysis` `gbar_na`/`eff_ca_rel` scaling.
