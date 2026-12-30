@@ -1358,8 +1358,10 @@ def _select_preset_indices(
             slot_m = (sn_leg_id == li) & (sn_chan_id == ch) & not_wing_halt_nerve
             if np.any(slot_m):
                 _add_top(slot_m, 7, balance_lr=False)
-    # Wing & haltere campaniform sensilla afferents
-    _add_top(np.array([t.startswith(("SNpp16", "SNpp19", "SNpp20", "SNpp28", "SNpp30", "SNpp31", "SApp13", "SApp14")) for t in tp]), 40)
+    # Non-leg proprioceptive afferents split by nerve root: neck (PrN), wing CS (ADMN), haltere CS (DMetaN)
+    _add_top(np.array([t.startswith(("SNpp19", "SNcv")) for t in tp]), 8)
+    _add_top(np.array([t.startswith(("SNpp04", "SNpp05", "SNpp16", "SNpp28", "SNpp30", "SNpp31", "SNpp32", "SNpp33", "SNpp36", "SNpp37", "SNpp38", "SApp04", "SApp10", "SApp13", "SApp14", "SApp19", "SApp20", "SApp21")) for t in tp]), 20)
+    _add_top(np.array([t.startswith(("SNpp20", "SNpp21", "SNpp24", "SNpp34", "SNpp35", "SApp01", "SApp06,SApp15", "SApp07", "SApp08", "SApp09", "SApp22")) for t in tp]), 20)
 
     an_mask = (sc == "ascending_neuron") & (~keep)
     an_score = (W5_bwd @ (is_dan | lal_mask | is_dn).astype(np.float32)) + 0.1 * tot_syn
@@ -2255,11 +2257,14 @@ def _compile_single_preset(
     m_psi_dlm = is_psi_vec[pre_k] & is_dlmn_vec[post_k]
     dlmn_with_psi: set[int] = set()
     if np.any(m_psi_dlm):
+        psi_posts = post_k[m_psi_dlm]
         unit_psi_g = np.maximum(
-            float(dg_ach) * post_scale_exc_n[post_k[m_psi_dlm]] * s_ach[m_psi_dlm] * vnc_exc_mult[m_psi_dlm], 1e-6
+            float(dg_ach) * post_scale_exc_n[psi_posts] * s_ach[m_psi_dlm] * vnc_exc_mult[m_psi_dlm], 1e-6
         )
-        we_k[m_psi_dlm] = 32.0 / unit_psi_g
-        for d_i in post_k[m_psi_dlm].tolist():
+        # Scale total PSI -> DLMn conductance to 32.0 nS PER POSTSYNAPTIC DLMn (not per edge!).
+        uniq_d, inv_d, cnt_d = np.unique(psi_posts, return_inverse=True, return_counts=True)
+        we_k[m_psi_dlm] = (32.0 / cnt_d[inv_d].astype(np.float32)) / unit_psi_g
+        for d_i in uniq_d.tolist():
             dlmn_with_psi.add(int(d_i))
 
     # Reconstruct ONLY DLMn axons completely lacking any incoming PSI edge (zero double-addition!)
@@ -3055,8 +3060,8 @@ def load_preset_tables(
     cache_npz, atlas_json = preset_cache_paths(preset, d)
 
     if (not force_rebuild) and cache_npz.exists() and atlas_json.exists():
-        npz = np.load(str(cache_npz), allow_pickle=False)
-        tables = {k: npz[k] for k in npz.files}
+        with np.load(str(cache_npz), allow_pickle=False) as npz:
+            tables = {k: npz[k] for k in npz.files}
         if (
             int(tables.get("schema_version", np.array([0]))[0]) == CACHE_SCHEMA_VERSION
             and int(tables.get("n_delay_bins", np.array([0]))[0]) == int(n_delay_bins)

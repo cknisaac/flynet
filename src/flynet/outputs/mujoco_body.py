@@ -1696,24 +1696,25 @@ class MuJoCoFlyBodyPort:
         self._org_flat_dst = np.concatenate(org_dst_parts) if org_dst_parts else np.empty(0, dtype=np.int64)
         self._org_pool_sizes = org_sizes
 
-        # Non-leg ascending sensory targets: PO neck hair-plates, wCS wing CS, hCS haltere CS
+        # Non-leg ascending sensory targets: strict nerve-root partition (zero AbN3/SApp23 contamination)
+        # PO neck hair-plates (PrN / SNcv / SNpp19), wCS wing CS (ADMN), hCS haltere CS (DMetaN).
         po_L = _resolve_query_indices(
-            engine, ("prosternal_sn", "neck_sn", "SNcv", "SNpp01", "SNpp02", "SNpp03", "SNpp04", "SNpp05", "SApp01", "SApp04", "SAxx02"), side="L"
+            engine, ("prosternal_sn", "neck_sn", "SNcv", "SNpp19"), side="L"
         )
         po_R = _resolve_query_indices(
-            engine, ("prosternal_sn", "neck_sn", "SNcv", "SNpp01", "SNpp02", "SNpp03", "SNpp04", "SNpp05", "SApp01", "SApp04", "SAxx02"), side="R"
+            engine, ("prosternal_sn", "neck_sn", "SNcv", "SNpp19"), side="R"
         )
         wcs_L = _resolve_query_indices(
-            engine, ("wing_cs", "wCS", "SNwi", "SNpp16", "SNpp19", "SNpp20", "SNpp21", "SNpp23", "SNpp24", "SApp06,SApp15", "SApp07", "SApp08", "SApp23"), side="L"
+            engine, ("wing_cs", "wCS", "SNwi", "SNpp04", "SNpp05", "SNpp16", "SNpp28", "SNpp30", "SNpp31", "SNpp32", "SNpp33", "SNpp36", "SNpp37", "SNpp38", "SApp04", "SApp10", "SApp13", "SApp14", "SApp19", "SApp20", "SApp21"), side="L"
         )
         wcs_R = _resolve_query_indices(
-            engine, ("wing_cs", "wCS", "SNwi", "SNpp16", "SNpp19", "SNpp20", "SNpp21", "SNpp23", "SNpp24", "SApp06,SApp15", "SApp07", "SApp08", "SApp23"), side="R"
+            engine, ("wing_cs", "wCS", "SNwi", "SNpp04", "SNpp05", "SNpp16", "SNpp28", "SNpp30", "SNpp31", "SNpp32", "SNpp33", "SNpp36", "SNpp37", "SNpp38", "SApp04", "SApp10", "SApp13", "SApp14", "SApp19", "SApp20", "SApp21"), side="R"
         )
         hcs_L = _resolve_query_indices(
-            engine, ("haltere_cs", "hCS", "SNha", "SNpp28", "SNpp30", "SNpp31", "SNpp32", "SNpp33", "SNpp34", "SNpp35", "SNpp36", "SNpp37", "SNpp38", "SApp13", "SApp14", "SApp19", "SApp20", "SApp21", "SApp23"), side="L"
+            engine, ("haltere_cs", "hCS", "SNha", "SNpp20", "SNpp21", "SNpp24", "SNpp34", "SNpp35", "SApp01", "SApp06,SApp15", "SApp07", "SApp08", "SApp09", "SApp22"), side="L"
         )
         hcs_R = _resolve_query_indices(
-            engine, ("haltere_cs", "hCS", "SNha", "SNpp28", "SNpp30", "SNpp31", "SNpp32", "SNpp33", "SNpp34", "SNpp35", "SNpp36", "SNpp37", "SNpp38", "SApp13", "SApp14", "SApp19", "SApp20", "SApp21", "SApp23"), side="R"
+            engine, ("haltere_cs", "hCS", "SNha", "SNpp20", "SNpp21", "SNpp24", "SNpp34", "SNpp35", "SApp01", "SApp06,SApp15", "SApp07", "SApp08", "SApp09", "SApp22"), side="R"
         )
         org_sn_parts: list[np.ndarray] = []
         org_sn_ch_parts: list[np.ndarray] = []
@@ -3707,14 +3708,14 @@ class MuJoCoFlyBodyPort:
         # Ch 5: hp_cx (coxal hair-plate limit + unidirectional positive pitch boost capped at 1.75 nS)
         thc_deg = np.degrees(q_thc_p) + 0.5 * np.abs(np.degrees(q_thc_y))
         hp_cx_lim = np.clip((q_thc_p - 0.45) / 0.35, 0.0, 1.0)
-        g[:, 5] = np.clip(1.75 / (1.0 + np.exp(-(thc_deg - 22.0) / 4.5)) + 0.25 * hp_cx_lim, 0.0, 1.75)
+        g[:, 5] = np.clip(1.50 / (1.0 + np.exp(-(thc_deg - 22.0) / 4.5)) + 0.25 * hp_cx_lim, 0.0, 1.75)
         # Ch 6: hp_tr (SNpp52 trochanteral hair-plate limit + upward swing levation boost capped at 1.75 nS)
         cxtr_dev = q_cxtr - self._rest0_cxtr
         cxtr_deg = np.degrees(cxtr_dev)
         hp_tr_lim = np.clip((-cxtr_dev - 0.55) / 0.35, 0.0, 1.0)
         self._hair_plate_6x2[:, 0] = hp_cx_lim
         self._hair_plate_6x2[:, 1] = hp_tr_lim
-        g[:, 6] = np.clip(1.75 / (1.0 + np.exp(-(-cxtr_deg - 20.0) / 5.0)) + 0.25 * hp_tr_lim, 0.0, 1.75)
+        g[:, 6] = np.clip(1.50 / (1.0 + np.exp(-(-cxtr_deg - 20.0) / 5.0)) + 0.25 * hp_tr_lim, 0.0, 1.75)
         # Ch 7: cs_load — 3-segment leg Campaniform Sensilla (TrCS, fCS, tiCS) matched to 0.820 mg stance loads
         # + Dallmann et al. (2017) unloading-rate transient u_ul (K_cs = 2.8 uN -> ~55-115 Hz tripod, <3 Hz air)
         self._cs_peak_force_6 = np.maximum(forces_uN, self._cs_peak_force_6 * math.exp(-1.0 / 120.0))
@@ -3845,8 +3846,8 @@ class MuJoCoFlyBodyPort:
             self._ball_rot_rad += omega * 0.001
             self._virtual_yaw_rad += -inst_turn * 0.001  # standard +CCW yaw heading
             c, s = math.cos(self._virtual_yaw_rad), math.sin(self._virtual_yaw_rad)
-            self._virtual_pos_mm[0] += (inst_fwd * c - inst_lat * s) * 0.001
-            self._virtual_pos_mm[1] += (inst_fwd * s + inst_lat * c) * 0.001
+            self._virtual_pos_mm[0] += (inst_fwd * c + inst_lat * s) * 0.001
+            self._virtual_pos_mm[1] += (inst_fwd * s - inst_lat * c) * 0.001
 
             ball_quat = self.data.sensordata[self._ball_quat_adr : self._ball_quat_adr + 4].copy()
             body_pose: dict[str, Any] = {
@@ -3883,6 +3884,7 @@ class MuJoCoFlyBodyPort:
             body_pose = {
                 "pos_mm": pos.astype(np.float32),
                 "quat": quat.astype(np.float32),
+                "linvel_mm_s": linvel.astype(np.float32),
                 "yaw_rad": float(yaw),
                 "ground_forces_uN": self.ground_forces_uN.astype(np.float32),
                 "total_ground_force_uN": float(self.ground_forces_uN.sum()),
@@ -4008,7 +4010,7 @@ class MuJoCoFlyBodyPort:
                 ti_ext_rate_slow_hz=float(self._ti_rate_ema[li, 1, 0]),
                 ti_ext_rate_fast_hz=float(self._ti_rate_ema[li, 1, 2]),
                 ground_force_uN=float(self.ground_forces_uN[li]),
-                cs_load=float(self.g_mech_6x10[li, 5]),
+                cs_load=float(self.g_mech_6x10[li, 7]),
                 feco_flex_activity=float(self.g_mech_6x10[li, 0] + self.g_mech_6x10[li, 1]),
                 muscle_fatigue=float(1.0 - np.mean(self.stp_r[li, 2:4, :])),
             )
@@ -4186,7 +4188,7 @@ class MuJoCoFlyBodyPort:
         inject_proprioception: bool = True,
     ) -> MotorOutput:
         """Step 1 ms (or T ms if given 2D `(T, N)` spike window or `dt_ms > 1`)."""
-        if isinstance(spikes, np.ndarray) and spikes.ndim == 2:
+        if spikes is not None and getattr(spikes, "ndim", 0) == 2:
             out = self._last_output
             for t in range(spikes.shape[0]):
                 out = self.step_1ms(
@@ -4903,7 +4905,6 @@ class MuJoCoFlyBodyPort:
             self._groom_neural_fraction = 0.0
         self._groom_active_zone = -1
         self._groom_bout_mode = "idle"
-        self._groom_neural_fraction = 0.0
 
         if "cs_peak_force_6" in d:
             self._cs_peak_force_6[:] = np.asarray(d["cs_peak_force_6"], dtype=np.float64).reshape(6)
@@ -4989,6 +4990,8 @@ class MuJoCoFlyBodyPort:
             for k, v in zip(keys, vals):
                 if k in self._aux_rates_hz:
                     self._aux_rates_hz[k] = float(v)
+        for ch in self._custom_channels.values():
+            ch.rate_hz = 0.0
         if "custom_keys" in d and "custom_rates" in d:
             ckeys = [str(k) for k in np.asarray(d["custom_keys"]).ravel()]
             cvals = np.asarray(d["custom_rates"], dtype=np.float64).ravel()

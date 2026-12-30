@@ -326,6 +326,7 @@ class PanCNSPlasticity:
         #    `MBON/PFL/LAL/SMP/VES/CRE/PS/VPN -> DN` with universal per-DN 85 ms action-receipt reafference,
         #    hemisphere AN_L/AN_R -> DAN corollary discharge, and optional endogenous exploratory babbling.
         self.enable_lal_dn_plasticity: bool = False
+        self.enable_opponent_z_wait: bool = False
         self.exploration_babble_ns: float = 0.0
         self.lal_e_pre = torch.zeros(self.n_lal_pre, dtype=dtype, device=dev)
         self.lal_e_post = torch.zeros(self.n_lal_post, dtype=dtype, device=dev)
@@ -957,7 +958,7 @@ class PanCNSPlasticity:
 
         # Hemisphere-local ascending-neuron (AN_L/AN_R) -> MB DAN corollary-discharge pools (Zolin et al. 2021)
         sds_arr = np.asarray(t.get("sides", np.array([""] * n))).astype(str)
-        an_mask = np.array([sc == "ascending" for sc in scs], dtype=bool)
+        an_mask = np.array([sc in ("ascending_neuron", "sensory_ascending", "efferent_ascending", "ascending") for sc in scs], dtype=bool)
         dan_mask = np.array([ct.upper().startswith(("PAM", "PPL1")) for ct in cts], dtype=bool)
         self.an_l_idx = torch.from_numpy(np.where(an_mask & (sds_arr == "L"))[0].astype(np.int64)).to(device=dev, dtype=torch.long)
         self.an_r_idx = torch.from_numpy(np.where(an_mask & (sds_arr == "R"))[0].astype(np.int64)).to(device=dev, dtype=torch.long)
@@ -1140,7 +1141,7 @@ class PanCNSPlasticity:
         return
 
     @torch.no_grad()
-    def reset_state(self, reset_weights: bool = True) -> None:
+    def reset_state(self, reset_weights: bool = True, *, reseed_rng: bool | None = None) -> None:
         self.cx_r_pre.zero_()
         self.cx_r_post.zero_()
         self.cx_r_pen.zero_()
@@ -1184,7 +1185,9 @@ class PanCNSPlasticity:
         self.pfna_wind_vec_allo.zero_()
         self._cx_bump_seeded = False
         self._wind_ref_rad = None
-        self.cx_rng.manual_seed(self._cx_seed)
+        do_reseed = reset_weights if reseed_rng is None else bool(reseed_rng)
+        if do_reseed:
+            self.cx_rng.manual_seed(self._cx_seed)
         self._step_count = 0
         self._last_cx_gate = float(self.params["cx_gate_base"])
         self._last_cx_gate_t = None
@@ -1378,8 +1381,8 @@ class PanCNSPlasticity:
 
                 # Read-only pose displacement telemetry (zero injection onto FC2!)
                 tau_pi = max(10.0, float(p.get("pi_tau_s", 300.0)))
-                vx_comp = v_fwd_f * ec_hd + v_lat_f * es_hd
-                vy_comp = v_fwd_f * es_hd - v_lat_f * ec_hd
+                vx_comp = v_fwd_f * ec_hd - v_lat_f * es_hd
+                vy_comp = v_fwd_f * es_hd + v_lat_f * ec_hd
                 self.home_vec_xy.mul_(1.0 - dt_s_1 / tau_pi).add_(torch.stack((vx_comp, vy_comp)), alpha=dt_s_1)
 
             sugar_f = max(0.0, float(sugar_input))
@@ -1479,22 +1482,24 @@ class PanCNSPlasticity:
             eng.add_external_conductance(self.lal_post_global, g_exc_nS=g_bab)
 
         # Hemisphere-local AN_L/AN_R -> DAN corollary-discharge trace (strictly 0.0 at rest!)
+        # Trace updates continuously; conductance injection is gated behind opt-in LAL->DN plasticity (zero .item() stalls).
         if self.an_l_idx.numel() > 0 or self.an_r_idx.numel() > 0:
             r_an_l = sp_1d.index_select(0, self.an_l_idx).mean() * rs if self.an_l_idx.numel() > 0 else self._zero_scalar
             r_an_r = sp_1d.index_select(0, self.an_r_idx).mean() * rs if self.an_r_idx.numel() > 0 else self._zero_scalar
             self.an_reaff_lr[0] = self._q_reaff * self.an_reaff_lr[0] + (1.0 - self._q_reaff) * (r_an_l / (r_an_l + 15.0))
             self.an_reaff_lr[1] = self._q_reaff * self.an_reaff_lr[1] + (1.0 - self._q_reaff) * (r_an_r / (r_an_r + 15.0))
-            if self.dan_l_idx.numel() > 0 and float(self.an_reaff_lr[0].item()) > 1e-4:
-                eng.add_external_conductance(self.dan_l_idx, g_exc_nS=0.18 * self.an_reaff_lr[0])
-            if self.dan_r_idx.numel() > 0 and float(self.an_reaff_lr[1].item()) > 1e-4:
-                eng.add_external_conductance(self.dan_r_idx, g_exc_nS=0.18 * self.an_reaff_lr[1])
+            if self.enable_lal_dn_plasticity:
+                if self.dan_l_idx.numel() > 0:
+                    eng.add_external_conductance(self.dan_l_idx, g_exc_nS=0.18 * self.an_reaff_lr[0])
+                if self.dan_r_idx.numel() > 0:
+                    eng.add_external_conductance(self.dan_r_idx, g_exc_nS=0.18 * self.an_reaff_lr[1])
 
         if self.n_op_edges > 0:
             sp_op_pre = self._sample_activity(sp_1d, gr_1d, self.op_pre_global)
             sp_op_post = self._sample_activity(sp_1d, gr_1d, self.op_post_global)
             self.op_e_pre.mul_(self._q_op_elig).add_(sp_op_pre, alpha=(1.0 - self._q_op_elig) * rs)
             self.op_e_post.mul_(self._q_op_elig).add_(sp_op_post, alpha=(1.0 - self._q_op_elig) * rs)
-            # 2-stage 85 ms action-receipt alpha cascade (per-post target, zero hardcoded key count)
+            # 2-stage 85 ms internal postsynaptic spike-history / efference eligibility cascade (per-post target)
             self.op_reaff_post.mul_(self._q_reaff).add_(self.op_cmd_post, alpha=1.0 - self._q_reaff)
             sp_op_cl = sp_op_post.clamp(0.0, 1.0)
             self.op_cmd_post.copy_(torch.maximum(self.op_cmd_post * self._q_reaff, sp_op_cl))
@@ -1513,11 +1518,11 @@ class PanCNSPlasticity:
             self.op_reaff_mn.mul_(self._q_reaff).add_(self.op_cmd_mn, alpha=1.0 - self._q_reaff)
             self.op_cmd_mn.copy_(torch.maximum(self.op_cmd_mn * self._q_reaff, sp_mn.clamp(0.0, 1.0)))
         if self.n_lal_edges > 0 and self.enable_lal_dn_plasticity:
-            sp_lp = sp_1d.index_select(0, self.lal_pre_global)
+            sp_lp = self._sample_activity(sp_1d, gr_1d, self.lal_pre_global)
             sp_ld = sp_1d.index_select(0, self.lal_post_global)
             self.lal_e_pre.mul_(self._q_reaff_elig).add_(sp_lp, alpha=(1.0 - self._q_reaff_elig) * rs)
             self.lal_e_post.mul_(self._q_reaff_elig).add_(sp_ld, alpha=(1.0 - self._q_reaff_elig) * rs)
-            # 2-stage 85 ms per-DN action-receipt alpha cascade (works for ANY number of DNs / keys)
+            # 2-stage 85 ms internal postsynaptic spike-history / efference eligibility cascade (per-DN)
             self.lal_reaff_post.mul_(self._q_reaff).add_(self.lal_cmd_post, alpha=1.0 - self._q_reaff)
             sp_ld_cl = sp_ld.clamp(0.0, 1.0)
             self.lal_cmd_post.copy_(torch.maximum(self.lal_cmd_post * self._q_reaff, sp_ld_cl))
@@ -1679,7 +1684,7 @@ class PanCNSPlasticity:
             if self.n_fbi_edges > 0:
                 ui_pre = self.fbi_r_pre / (self.fbi_r_pre + fb_half)
                 # Use live subthreshold + spiking activity on FC2 columns so active goal column is tagged!
-                v_post_i = (eng.v_dend_mV.index_select(0, self.fbi_post_global) - (-62.0)).clamp_min(0.0) / 15.0
+                v_post_i = (eng.v_dend_mV.index_select(0, self.fbi_post_global) - (eng.e_l.squeeze(1).index_select(0, self.fbi_post_global) + 2.0)).clamp_min(0.0) / 15.0
                 ui_post = torch.clamp(self.fbi_r_post / (self.fbi_r_post + fb_half) + 0.5 * v_post_i, 0.0, 1.5)
                 co_i = ui_pre.index_select(0, self.fbi_edge_pre) * ui_post.index_select(0, self.fbi_edge_post)
                 imin, imax = p["fb_inh_w_min"], p["fb_inh_w_max"]
@@ -1695,7 +1700,7 @@ class PanCNSPlasticity:
 
             if self.n_fbe_edges > 0:
                 ue_pre = self.fbe_r_pre / (self.fbe_r_pre + fb_half)
-                v_post_e = (eng.v_dend_mV.index_select(0, self.fbe_post_global) - (-62.0)).clamp_min(0.0) / 15.0
+                v_post_e = (eng.v_dend_mV.index_select(0, self.fbe_post_global) - (eng.e_l.squeeze(1).index_select(0, self.fbe_post_global) + 2.0)).clamp_min(0.0) / 15.0
                 ue_post = torch.clamp(self.fbe_r_post / (self.fbe_r_post + fb_half) + 0.5 * v_post_e, 0.0, 1.5)
                 co_e = ue_pre.index_select(0, self.fbe_edge_pre) * ue_post.index_select(0, self.fbe_edge_post)
                 emin, emax = p["fb_exc_w_min"], p["fb_exc_w_max"]
@@ -1749,7 +1754,7 @@ class PanCNSPlasticity:
             op_half = p["op_rate_half_hz"]
             omin, omax = p["op_w_min"], p["op_w_max"]
             vlim = p["op_vth_max_mv"]
-            w_opp_op = p["op_wait_opp_gain"]
+            w_opp_op = p["op_wait_opp_gain"] if self.enable_opponent_z_wait else 0.0
             if abs(r_op) > 0.03:
                 if self.n_op_edges > 0:
                     up = self.op_e_pre / (self.op_e_pre + op_half)
@@ -1784,7 +1789,7 @@ class PanCNSPlasticity:
         if self.enable_lal_dn_plasticity and self.n_lal_edges > 0:
             lmin, lmax = p["lal_w_min"], p["lal_w_max"]
             lhalf = p["lal_rate_half_hz"]
-            w_opp_l = p["lal_wait_opp_gain"]
+            w_opp_l = p["lal_wait_opp_gain"] if self.enable_opponent_z_wait else 0.0
             if abs(r_val) > 0.03:
                 up_l = self.lal_e_pre / (self.lal_e_pre + lhalf)
                 reaff_e = (self.lal_reaff_post / 0.18).clamp(0.0, 1.0).index_select(0, self.lal_edge_post)
@@ -1849,6 +1854,7 @@ class PanCNSPlasticity:
             "op_valence": float(self._last_op_valence),
             "lal_mult_mean": float(self.lal_mult.mean().item()) if self.n_lal_edges > 0 else 1.0,
             "lal_enabled": 1.0 if self.enable_lal_dn_plasticity else 0.0,
+            "opponent_z_wait_enabled": 1.0 if self.enable_opponent_z_wait else 0.0,
             "frozen": 1.0 if self._frozen else 0.0,
             "updated": 1.0 if updated else 0.0,
         }
@@ -1966,7 +1972,7 @@ class PanCNSPlasticity:
             ),
             "meta_last_op_valence": torch.tensor([self._last_op_valence], dtype=torch.float64),
             "meta_lal_flags": torch.tensor(
-                [self.n_lal_edges, 1 if self.enable_lal_dn_plasticity else 0],
+                [self.n_lal_edges, 1 if self.enable_lal_dn_plasticity else 0, 1 if self.enable_opponent_z_wait else 0],
                 dtype=torch.int64,
             ),
             "meta_last_lal_valence": torch.tensor([self._last_lal_valence], dtype=torch.float64),
@@ -2016,6 +2022,7 @@ class PanCNSPlasticity:
         self.lal_mult.fill_(1.0)
         self.an_reaff_lr.zero_()
         self.enable_lal_dn_plasticity = False
+        self.enable_opponent_z_wait = False
         self.exploration_babble_ns = 0.0
         self._last_lal_valence = 0.0
         self.cx_rng.manual_seed(self._cx_seed)
@@ -2076,6 +2083,8 @@ class PanCNSPlasticity:
             lf = state["meta_lal_flags"].detach().cpu().tolist()
             if len(lf) >= 2:
                 self.enable_lal_dn_plasticity = bool(lf[1] != 0)
+            if len(lf) >= 3:
+                self.enable_opponent_z_wait = bool(lf[2] != 0)
         if "meta_last_lal_valence" in state:
             self._last_lal_valence = float(state["meta_last_lal_valence"].detach().cpu().reshape(-1)[0].item())
         if "meta_exploration_babble_ns" in state:

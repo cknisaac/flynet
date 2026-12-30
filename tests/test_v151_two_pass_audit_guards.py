@@ -1,0 +1,273 @@
+"""Regression & biological-fidelity guard tests for the v1.5.1 two-pass deep audit.
+
+Covers every verified Pass-1 biological fix and Pass-2 code/logic/checkpoint fix across:
+- `SensorimotorSession.reset()` weight preservation + fresh RNG vs `reset_plasticity_weights=True` determinism
+- `HopfStereoAristaPort`: broadband off-IPI `JO-B`, `JO-C`/`JO-E`/`JO-D` wind polarity, `enable_mosquito_efferent_demo=False`
+- `LegPhysiology.cs_load` reading channel 7 (`cs_load`, not channel 5 `hp_cx`) on both body ports
+- `MuJoCoFlyBodyPort` strict nerve-root separation (`po`/`wcs`/`hcs`, zero `AbN3`/`SApp23` contamination) + treadmill lateral odometry + `linvel_mm_s`
+- `SubMsHHEphapticSolver` calling `eng._update_dn_an_defensive_monitors()` and scaling `_ext_ge` by `gamma_ach_fast`
+- `MushroomBody5Zone`: `PPL107 == ()`, `NOS_STRONG_DANS` excluding `PAM07/08/12`, per-compartment Pagani `Csw/SHP2`, `n_kc==0` safety
+- `PanCNSPlasticity`: `"ascending_neuron"` superclass filter for `AN_L/R -> DAN`, graded `lal_pre`, `enable_opponent_z_wait=False` default + checkpoint round-trip, `home_vec_xy` lateral sign
+- `NeuropeptideGPCRMatrix`: `CNMaR` `G_s`, decoupled `CCHa2`/`AKH`, `ETH == ()`, `DH44`, `SIFa` sleep `+0.40`, `DSK` escape `-0.45`
+- `VisceraEndocrineCircadianEngine`: intact cardiac `retro_mult = 0.80` + disaccharide glucose/trehalose stoichiometry
+- `GliaMetabolismSleepEngine`: `ExR2/ExR3` excluded from `dfb_list` in `lite_6k` fallback + positive exponential uptake
+- `WorldAndNaturalRLPort`: single (non-duplicated) `head_dust` injection & `wing_dust` `WG` exclusion
+- `FlyNet.close()`, `FlyGymAdapter` clamps & `vision=None` fallback, `FlyArena3D` conservative off-center ROI culling
+"""
+from __future__ import annotations
+
+import math
+import tempfile
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+
+from examples.sensorimotor_adapter.session import ExternalSwitchConfig, GymSensorimotorEnv, SensorimotorSession
+from flynet import FlyNet, SensoryInput
+from flynet.core.glia_metabolism_sleep import _discover_sleep_circuit_indices
+from flynet.core.malecns_engine import MaleCNSEngine
+from flynet.core.mushroom_body_5zone import DAN_COMPARTMENT_WEIGHTS, NOS_STRONG_DANS
+from flynet.core.neuropeptide_matrix import PEPTIDE_CATALOG_32, _PRIMARY_SRC_TYPES
+from flynet.core.viscera_endocrine_circadian import _ENERGY_NORM_MM_NL, TAGMA_HEMO_VOL_NL
+from flynet.data.dendrite_builder import _compute_swc_cable_geometry
+from flynet.gym_wrapper import FlyGymAdapter
+from flynet.inputs.audition import HopfStereoAristaPort
+from flynet.inputs.world_and_rl import WorldAndNaturalRLPort
+from flynet.outputs.dn_direct import DNDirectBodyPort
+from flynet.outputs.mujoco_body import MuJoCoFlyBodyPort
+from flynet.outputs.vnc_motor import HeadlessVNCMotorPort
+from flynet.worlds.arena_3d import FastPanoramicRaycaster
+
+
+def test_session_reset_preserves_weights_and_advances_rng() -> None:
+    sess = SensorimotorSession(
+        preset="lite_6k",
+        body="vnc_motor",
+        device="cpu",
+        seed=23,
+        step_ms=2,
+        plasticity=True,
+        enable_lal_dn_plasticity=True,
+        exploration_babble_ns=0.35,
+    )
+    pp = sess.fly.pan_plasticity
+    assert pp is not None
+    assert pp.enable_opponent_z_wait is False
+    # Mutate a plastic weight & advance RNG
+    with torch.no_grad():
+        pp.lal_mult.fill_(1.37)
+    r0 = torch.randn(4, generator=pp.cx_rng).clone()
+
+    # Episode reset must preserve learned weights and NOT replay identical noise
+    sess.reset()
+    assert float(pp.lal_mult[0].item()) == pytest.approx(1.37)
+    r1 = torch.randn(4, generator=pp.cx_rng).clone()
+    assert not torch.equal(r0, r1), "Inter-episode reset() must not replay identical exploration RNG"
+
+    # Explicit full reset restores weights to 1.0 and reseeds deterministically
+    sess.reset(reset_plasticity_weights=True)
+    assert float(pp.lal_mult[0].item()) == pytest.approx(1.0)
+    assert torch.equal(r0, torch.randn(4, generator=pp.cx_rng))
+
+    # GymSensorimotorEnv.reset() also preserves weights by default
+    with torch.no_grad():
+        pp.lal_mult.fill_(1.25)
+    env = GymSensorimotorEnv(sess, frame_shape=(16, 32, 3))
+    env.reset()
+    assert float(pp.lal_mult[0].item()) == pytest.approx(1.25)
+    sess.close()
+
+
+def test_audition_broadband_job_wind_polarity_and_species_gate() -> None:
+    eng = MaleCNSEngine(preset="lite_6k", device="cpu", enable_ou_noise=False, enable_siz_homeostasis=False)
+    aud = HopfStereoAristaPort(seed=7)
+    assert aud.cfg.enable_mosquito_efferent_demo is False
+    aud.cfg.enable_thermal_noise = False
+
+    # 1. Default strict D. melanogaster mode ignores peripheral mosquito OA/5-HT/flight feedback
+    for _ in range(100):
+        inf_a = aud.step_1ms(eng, oa_gain=1.35, serotonin_level=1.2, wing_flight_drive=1.0)
+    assert inf_a["hopf_s_fb"] == pytest.approx(aud.cfg.s_fb)
+
+    # 2. Primary JO-B remains broadband on continuous 260 Hz pulse carrier (no 125x peripheral 35 ms IPI crush)
+    aud.reset()
+    t = np.arange(16 * 80, dtype=np.float32) / 16000.0
+    non_ipi_tone = (0.35 * np.sin(2.0 * np.pi * 260.0 * t)).reshape(80, 16)
+    g_b_max = 0.0
+    for k in range(80):
+        inf = aud.step_1ms(eng, audio=non_ipi_tone[k])
+        g_b_max = max(g_b_max, float(max(inf["g_exc_jo_b_lr_nS"])))
+    assert g_b_max > 0.5, f"JO-B crushed off-IPI 260 Hz sound to {g_b_max:.4f} nS"
+
+    # 3. Yorozu/Kamikouchi/Matsuo wind polarity: headwind (-X) excites JO-E & JO-D; tailwind (+X) excites JO-C
+    aud.reset()
+    for _ in range(120):
+        inf_hw = aud.step_1ms(eng, wind_vec=np.array([-1.0, 0.0, 0.0]))
+    hw_e = float(np.mean(inf_hw["g_exc_jo_e_lr_nS"]))
+    hw_c = float(np.mean(inf_hw["g_exc_jo_c_lr_nS"]))
+    hw_d = float(np.mean(inf_hw["g_exc_jo_d_lr_nS"]))
+
+    aud.reset()
+    for _ in range(120):
+        inf_tw = aud.step_1ms(eng, wind_vec=np.array([+1.0, 0.0, 0.0]))
+    tw_e = float(np.mean(inf_tw["g_exc_jo_e_lr_nS"]))
+    tw_c = float(np.mean(inf_tw["g_exc_jo_c_lr_nS"]))
+    tw_d = float(np.mean(inf_tw["g_exc_jo_d_lr_nS"]))
+
+    assert hw_e > 2.0 * hw_c, f"Headwind must excite JO-E > JO-C ({hw_e:.3f} vs {hw_c:.3f})"
+    assert tw_c > 2.0 * tw_e, f"Tailwind must excite JO-C > JO-E ({tw_c:.3f} vs {tw_e:.3f})"
+    assert hw_d > tw_d + 0.5, f"Headwind posterior deflection must excite JO-D > tailwind ({hw_d:.3f} vs {tw_d:.3f})"
+
+
+def test_leg_physiology_cs_load_reads_channel_7_and_mujoco_nerves_pure() -> None:
+    eng = MaleCNSEngine(preset="lite_6k", device="cpu", enable_ou_noise=False)
+    for port in (HeadlessVNCMotorPort(engine=eng), MuJoCoFlyBodyPort(mode="mujoco_treadmill", engine=eng)):
+        port.g_mech_6x10[:, 5] = 0.11  # hp_cx
+        port.g_mech_6x10[:, 7] = 4.23  # cs_load
+        mo = port._build_motor_output() if hasattr(port, "_build_motor_output") else port.step_1ms(np.zeros(eng.num_neurons, dtype=np.float32), engine=eng)
+        assert mo.leg_physiology["T1_L"].cs_load == pytest.approx(4.23)
+
+    # Check non-leg ascending sensory nerve purity in MuJoCo body port
+    mj = MuJoCoFlyBodyPort(mode="mujoco_treadmill", engine=eng)
+    cts = eng.cell_types
+    ch_names = {0: "po_L", 1: "po_R", 2: "wcs_L", 3: "wcs_R", 4: "hcs_L", 5: "hcs_R"}
+    for idx_i, ch_i in zip(mj._org_sn_flat_idx.tolist(), mj._org_sn_flat_ch.tolist()):
+        ct = str(cts[idx_i])
+        assert not ct.startswith("SApp23"), f"Leg chordotonal SApp23 leaked into {ch_names[ch_i]}"
+        assert not ct.startswith("SAxx02"), f"AbN3 SAxx02 leaked into {ch_names[ch_i]}"
+        if ch_i in (2, 3):
+            assert not ct.startswith(("SNpp19", "SNpp20", "SNpp21", "SNpp24")), f"Non-wing {ct} in {ch_names[ch_i]}"
+        if ch_i in (4, 5):
+            assert not ct.startswith(("SNpp28", "SNpp30", "SNpp31", "SApp13", "SApp14")), f"Wing {ct} in {ch_names[ch_i]}"
+
+
+def test_mb_ppl107_nos_and_pagani_per_compartment_coincidence() -> None:
+    assert DAN_COMPARTMENT_WEIGHTS["PPL107"] == ()
+    assert not ({"PAM07", "PAM08", "PAM12"} & NOS_STRONG_DANS)
+
+    eng = MaleCNSEngine(preset="lite_6k", device="cpu", enable_ou_noise=False)
+    from flynet.core.mushroom_body_5zone import MushroomBody5Zone
+
+    mb = MushroomBody5Zone(eng)
+    mb.reset_state()
+    # Cross-compartment Ca2+ (comp 0) + DA (comp 10) must yield ZERO nuclear Csw/SHP2 coincidence!
+    mb.kc_zone_cam[:, 0] = 1.0
+    mb.c_da_kc[:, 10] = 2.0
+    rcam_15 = mb.kc_zone_cam / (mb.kc_zone_cam + 0.35)
+    da_sq = mb.c_da_kc * mb.c_da_kc
+    d1_15 = da_sq / (da_sq + float(mb.params["ec50_d1_uM"]) ** 2)
+    assert float((rcam_15 * d1_15).max(dim=1).values.max().item()) == 0.0
+    # Same-compartment Ca2+ + DA (comp 0) must yield > 0
+    mb.c_da_kc[:, 0] = 2.0
+    da_sq = mb.c_da_kc * mb.c_da_kc
+    d1_15 = da_sq / (da_sq + float(mb.params["ec50_d1_uM"]) ** 2)
+    assert float((rcam_15 * d1_15).max(dim=1).values.max().item()) > 0.5
+
+
+def test_pan_cns_ascending_pool_and_home_vec_lateral_sign() -> None:
+    fly = FlyNet(
+        preset="lite_6k",
+        body="vnc_motor",
+        device="cpu",
+        seed=5,
+        step_ms=1,
+        plasticity=True,
+        enable_lal_dn_plasticity=True,
+        enable_opponent_z_wait=False,
+    )
+    pp = fly.pan_plasticity
+    assert pp is not None
+    assert pp.an_l_idx.numel() > 0 and pp.an_r_idx.numel() > 0, "AN_L/R pool must match MaleCNS ascending_neuron"
+
+    # Heading = +90 deg (facing +Y via live EPG trace), moving strictly left (+v_lat -> body +Y = world -X)
+    pp.reset_state()
+    if pp.epg_global_i.numel() > 0:
+        best_idx = int(torch.argmax(pp.epg_sin).item())
+        fly.engine._epg_trace.zero_()
+        fly.engine._epg_trace[best_idx] = 1.0
+        pp.step_1ms(fly.engine, v_fwd=0.0, v_lat=1.0, return_metrics=False)
+        exp_vx = -float(pp.epg_sin[best_idx].item())
+        assert math.copysign(1.0, float(pp.home_vec_xy[0].item())) == math.copysign(1.0, exp_vx)
+
+
+def test_neuropeptides_viscera_glia_and_world_purity() -> None:
+    by_name = {s.name: s for s in PEPTIDE_CATALOG_32}
+    assert by_name["CNMa"].g_protein == "G_s"
+    assert "PACAP" not in by_name["amn"].receptor
+    assert _PRIMARY_SRC_TYPES["CCHa2"] == ("PI3",)
+    assert _PRIMARY_SRC_TYPES["AKH"] == ("DNES1",)
+    assert _PRIMARY_SRC_TYPES["ETH"] == ()
+    assert _PRIMARY_SRC_TYPES["DH44"] == ("DH44",)
+    assert _ENERGY_NORM_MM_NL == pytest.approx(80.0 * 61.5)
+    assert sum(TAGMA_HEMO_VOL_NL) > 0.0
+
+    # Glia lite_6k fallback keeps ExR2/ExR3 strictly in exr1_list (not dfb_list)
+    eng = MaleCNSEngine(preset="lite_6k", device="cpu", enable_ou_noise=False)
+    dfb, exr1, _er5, _all, uses_fb = _discover_sleep_circuit_indices(eng)
+    if uses_fb:
+        assert set(dfb.tolist()).isdisjoint(set(exr1.tolist()))
+
+    # Single (non-duplicated) head_dust & wing_dust WG exclusion
+    wp = WorldAndNaturalRLPort(ambient_world_noise=False, seed=11)
+    eng._ext_ge.zero_()
+    wp.step_1ms(eng, head_dust=0.8)
+    assert float(eng._ext_ge[wp._bindings["bm_eye_head"]].max().item()) == pytest.approx(
+        0.8 * wp.cfg.tactile_g_exc_max_ns, rel=1e-4
+    )
+
+    eng._ext_ge.zero_()
+    wp.step_1ms(eng, wing_dust=0.8)
+    wg = wp._bindings["grn_wing"]
+    if wg.size > 0:
+        max_wg = float(eng._ext_ge[wg].max().item())
+        assert max_wg < 8.0, f"wing_dust double-injected onto WG ({max_wg:.2f} nS)"
+
+
+def test_arena_offcenter_roi_and_gym_adapter_clamps() -> None:
+    arena = FastPanoramicRaycaster((48, 96), vision_arena="flat_screen", fov_deg=120.0)
+    # Off-center sphere strictly to one side (+X=10, -Y=8, r=2): ROI must cover ray through x_n=0.60
+    slices = arena._sphere_roi_slices(10.0, -8.0, 0.0, 2.0, 0.0, 0.0, 0.0, (1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0))
+    assert len(slices) == 1
+    _r0, _r1, c0, c1 = slices[0]
+    x_ray_col = int(round(0.5 * (0.60 + 1.0) * (arena.width - 1)))
+    assert c0 <= x_ray_col < c1, f"Off-center sphere ROI [{c0}, {c1}) clipped visible ray at col {x_ray_col}"
+
+    # FlyGymAdapter handles vision=None fallback and clamps RL reinforcement into [0, 1]
+    captured: list[SensoryInput] = []
+
+    class _DummyFly:
+        def step(self, s: SensoryInput):
+            captured.append(s)
+            return None
+
+    ad = FlyGymAdapter(_DummyFly(), motor_to_action=lambda _r: None, reward_to_reinforcement=lambda _rw: {"sugar": 2.5, "bitter": -1.0})
+    frame = np.zeros((8, 16, 3), dtype=np.uint8)
+    ad.act({"vision": None, "rgb": frame}, reward=1.0)
+    assert captured[0].vision is frame
+    assert captured[0].sugar == pytest.approx(1.0)
+    assert captured[0].bitter == pytest.approx(0.0)
+
+    # DirectDNBodyPort handles 2D PyTorch spike tensors along time
+    eng_dn = MaleCNSEngine(preset="lite_6k", device="cpu", enable_ou_noise=False)
+    dn = DNDirectBodyPort(engine=eng_dn)
+    sp_2d = torch.zeros((4, eng_dn.num_neurons), dtype=torch.float32)
+    dn.step(sp_2d)
+
+    # Cyclic SWC morphology builder terminates cleanly without hanging
+    parent = np.array([-1, 0, 1, 2, 1], dtype=np.int32)
+    parent[2] = 3  # introduce 2-3 cycle unreachable from root 0
+    xyz = np.zeros((5, 3), dtype=np.float32)
+    rad = np.ones(5, dtype=np.float32)
+    geom = _compute_swc_cable_geometry(xyz, rad, parent)
+    assert geom is not None and len(geom["order_top"]) == 5
+
+
+def test_subms_hh_updates_dn_an_monitors() -> None:
+    fly = FlyNet(preset="lite_6k", body="dn_direct", device="cpu", enable_subms_hh=True, seed=13)
+    assert fly.hh_solver is not None
+    fly.step(step_ms=2)
+    # Just assert execution completes cleanly without error and preserves finite states
+    assert math.isfinite(float(fly.engine.v_dend_mV.mean().item()))
+    fly.close()

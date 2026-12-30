@@ -341,19 +341,18 @@ Generated deterministically from:
 - `experiments/goal_6h/block3_reaudit_b1_b24.py` → [`experiments/results/goal_6h/block3_b1_b24_reaudit.json`](../experiments/results/goal_6h/block3_b1_b24_reaudit.json)
 - `experiments/goal_6h/block3_independent_wetlab.py` → [`experiments/results/goal_6h/block3_independent_wetlab.json`](../experiments/results/goal_6h/block3_independent_wetlab.json)
 
-> **Transparency Note:** The historical `v1.5.0` scorecard above (`24/24 PASS`) predated Phase 1–4 removal of circular bypasses (e.g., scripted grooming hierarchies, analytic `PFL2/3 -> LAL/DN` steering injections, and synthetic `CS-alone` clamps). Re-running the untouched legacy tests under zero-bypass **`v1.5.1`** honestly yields **`11 PASSED, 13 FAILED`** — zero bypasses were restored and zero thresholds were weakened.
+> **Transparency Note:** The historical `v1.5.0` scorecard above (`24/24 PASS`) predated Phase 1–4 removal of circular bypasses (e.g., scripted grooming hierarchies, analytic `PFL2/3 -> LAL/DN` steering injections, and synthetic `CS-alone` clamps). Re-running the untouched legacy tests under zero-bypass **`v1.5.1`** honestly yields **`11/24 PASS` at Block 3 → `12/24 PASS` post-Block-4 `B12` fix** — zero bypasses were restored and zero thresholds were weakened.
 
 ### 6.1 Summary Table (`tests/test_r3/r4/r5_invivo_validation.py` on Zero-Bypass `v1.5.1`)
 
 | Benchmark | Suite | Status | Exact Observation / Root-Cause Classification |
 | :--- | :--- | :---: | :--- |
 | `B01`, `B02`, `B06`, `B08`, `B09`, `B10` | `r3` | **PASS** (6/6) | Emergent pass under zero-bypass `v1.5.1` |
-| `B11`, `B12`, `B14`, `B17`, `B18`, `B19` | `r4` | **PASS** (6/6) | Emergent pass under zero-bypass `v1.5.1` (`B12` fixed in Block 4: `op_orig_w`/`lal_orig_w` synced in `individuality.py` → `0.0` cross-seed drift!) |
+| `B11`, `B12`, `B14`, `B17`, `B18`, `B19` | `r4` | **PASS** (6/6) | Emergent pass under zero-bypass `v1.5.1` (`B12` originally `drift=9.34 mV`; fixed in Block 4 by syncing `op_orig_w`/`lal_orig_w` in `individuality.py` → `0.0` cross-seed drift!) |
 | `B03` (`CS-alone`) | `r3` | **FAIL** | Removed bypass: `+22.47%` spontaneous KC→MBON drift (outside `[-3, +3]%`) |
 | `B04` (`Orb2` spaced) | `r3` | **FAIL** | Removed bypass: `Orb2 = 0.0000` over short unforced protocol |
 | `B05` (`E-PG` FWHM) | `r3` | **FAIL** | Removed bypass: `FWHM = 0.0°` without forced bump-width seeding |
 | `B07` (`GF` latencies) | `r3` | **FAIL** | Operating-point shift: `TTM=1, PSI=1, DLM=-1` (under `w_syn_mv=0.275`) |
-| `B12` (`E/I` + cross-seed ckpt) | `r4` | **PASS** *(post-fix)* | Originally `drift=9.34 mV`; **fixed in Block 4** (`individuality.py` now syncs `op_orig_w`/`lal_orig_w` → **`0.0` exact cross-seed drift**) |
 | `B13` (`MN12/11` anti-phase) | `r4` | **FAIL** | Removed bypass: `-0.133` correlation without scripted cibarial oscillator |
 | `B15` (`20E -> Orb2`) | `r4` | **FAIL** | Removed bypass: `2.01×` ratio preserved, absolute `0.0000 → 0.0000` without forced nucleation |
 | `B16` (gaze slip reduction) | `r4` | **FAIL** | Removed bypass: `R=0.0%, P=0.0%, Y=0.0%` without active vestibular loop stimulus |

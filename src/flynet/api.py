@@ -286,10 +286,22 @@ def _merge_cva_into_odor(
             out["plume"] = _merge_cva_single_side(out.get("plume"), cva)
             return out
         return _merge_cva_single_side(odor, cva)
-    if isinstance(odor, (tuple, list)) and len(odor) == 2 and (
-        isinstance(odor[0], Mapping) or isinstance(odor[1], Mapping) or odor[0] is None or odor[1] is None
-    ):
-        return (_merge_cva_single_side(odor[0], cva), _merge_cva_single_side(odor[1], cva))
+    if isinstance(odor, (tuple, list)) and len(odor) == 2:
+        if (
+            isinstance(odor[0], Mapping)
+            or isinstance(odor[1], Mapping)
+            or odor[0] is None
+            or odor[1] is None
+        ):
+            return (_merge_cva_single_side(odor[0], cva), _merge_cva_single_side(odor[1], cva))
+        l_arr = np.asarray(odor[0], dtype=np.float64).copy()
+        r_arr = np.asarray(odor[1], dtype=np.float64).copy()
+        if l_arr.ndim == 1 and r_arr.ndim == 1 and l_arr.size >= 14 and r_arr.size >= 14:
+            l_arr[1] = max(float(l_arr[1]), 0.98 * cva)
+            l_arr[13] = max(float(l_arr[13]), 0.52 * cva)
+            r_arr[1] = max(float(r_arr[1]), 0.98 * cva)
+            r_arr[13] = max(float(r_arr[13]), 0.52 * cva)
+            return (l_arr, r_arr)
     arr = np.asarray(odor, dtype=np.float64).copy()
     if arr.ndim == 2 and arr.shape[0] == 2 and arr.shape[1] >= 14:
         arr[:, 1] = np.maximum(arr[:, 1], 0.98 * cva)
@@ -307,8 +319,8 @@ def _pack_body_pose(pose: Mapping[str, Any], prefix: str = "meta__last_body_pose
     out: dict[str, np.ndarray] = {}
     for k, v in pose.items():
         ks = str(k)
-        if isinstance(v, bool):
-            out[f"{prefix}b__{ks}"] = np.array([1 if v else 0], dtype=np.int8)
+        if isinstance(v, (bool, np.bool_)):
+            out[f"{prefix}b__{ks}"] = np.array([1 if bool(v) else 0], dtype=np.int8)
         elif isinstance(v, (int, float, np.integer, np.floating)):
             out[f"{prefix}f__{ks}"] = np.array([float(v)], dtype=np.float64)
         elif isinstance(v, np.ndarray):
@@ -316,14 +328,18 @@ def _pack_body_pose(pose: Mapping[str, Any], prefix: str = "meta__last_body_pose
                 out[f"{prefix}a__{ks}"] = v.copy()
         elif isinstance(v, (list, tuple)):
             if all(isinstance(x, str) for x in v):
-                out[f"{prefix}ls__{ks}"] = np.array([str(x) for x in v], dtype="U64")
-            elif all(isinstance(x, (int, float, np.integer, np.floating)) for x in v):
+                s_vals = [str(x) for x in v]
+                w_u = max(1, max((len(s) for s in s_vals), default=1))
+                out[f"{prefix}ls__{ks}"] = np.array(s_vals, dtype=f"U{w_u}")
+            elif all(isinstance(x, (int, float, np.integer, np.floating)) and not isinstance(x, (bool, np.bool_)) for x in v):
                 out[f"{prefix}a__{ks}"] = np.asarray(v, dtype=np.float64)
         elif isinstance(v, Mapping):
-            keys = sorted(str(mk) for mk in v.keys())
-            if all(isinstance(v[mk], (int, float, np.integer, np.floating)) for mk in keys):
-                out[f"{prefix}dk__{ks}"] = np.array(keys, dtype="U64")
-                out[f"{prefix}dv__{ks}"] = np.array([float(v[mk]) for mk in keys], dtype=np.float64)
+            raw_keys = sorted(v.keys(), key=lambda mk: str(mk))
+            if all(isinstance(v[mk], (int, float, np.integer, np.floating)) and not isinstance(v[mk], (bool, np.bool_)) for mk in raw_keys):
+                s_keys = [str(mk) for mk in raw_keys]
+                w_u = max(1, max((len(s) for s in s_keys), default=1))
+                out[f"{prefix}dk__{ks}"] = np.array(s_keys, dtype=f"U{w_u}")
+                out[f"{prefix}dv__{ks}"] = np.array([float(v[mk]) for mk in raw_keys], dtype=np.float64)
     return out
 
 
@@ -401,6 +417,7 @@ class FlyNet:
         enable_spatial_neuromod: bool | None = None,
         spatial_neuromod_config: SpatialNeuromodConfig | Mapping[str, Any] | None = None,
         enable_lal_dn_plasticity: bool = False,
+        enable_opponent_z_wait: bool = False,
         exploration_babble_ns: float = 0.0,
         seed: int | None = None,
         data_dir: Path | str | None = None,
@@ -476,6 +493,7 @@ class FlyNet:
         )
         if self.pan_plasticity is not None:
             self.pan_plasticity.enable_lal_dn_plasticity = bool(enable_lal_dn_plasticity)
+            self.pan_plasticity.enable_opponent_z_wait = bool(enable_opponent_z_wait)
             self.pan_plasticity.exploration_babble_ns = max(0.0, float(exploration_babble_ns))
         self.freeze_plasticity(not self.config.plasticity)
 
@@ -1215,8 +1233,8 @@ class FlyNet:
                 temperature_c=eff_temp_c,
                 humidity_rel=s.humidity_rel,
                 tactile=s.tactile,
-                sugar=min(1.0, eff_sugar),
-                water=min(1.0, eff_water),
+                sugar=max(0.0, min(1.0, eff_sugar)),
+                water=max(0.0, min(1.0, eff_water)),
                 bitter=s.bitter,
                 salt_mM=s.salt_mM,
                 amino_acid=s.amino_acid,
@@ -1530,14 +1548,16 @@ class FlyNet:
         *,
         reset_plasticity_weights: bool = True,
         washout_drugs: bool = True,
+        reseed_rng: bool | None = None,
     ) -> None:
         """Reset neural membrane dynamics, glia/ATP, opto/pharmacology, sensory adaptation states, and body pose."""
-        self.engine.reset_state()
+        do_reseed = reset_plasticity_weights if reseed_rng is None else bool(reseed_rng)
+        self.engine.reset_state(reseed_rng=do_reseed)
         self.pharmacology.reset(washout_drugs=washout_drugs, engine=self.engine)
         if self.mb is not None:
             self.mb.reset_state(reset_weights=reset_plasticity_weights, reset_traces=True)
         if self.pan_plasticity is not None:
-            self.pan_plasticity.reset_state(reset_weights=reset_plasticity_weights)
+            self.pan_plasticity.reset_state(reset_weights=reset_plasticity_weights, reseed_rng=do_reseed)
         if self.glia is not None:
             self.glia.reset_state()
         if self.dendrites is not None:
@@ -1559,6 +1579,11 @@ class FlyNet:
         self._last_v_fwd = 0.0
         self._last_v_lat = 0.0
         self._last_body_pose = {}
+
+    def close(self) -> None:
+        """Release any underlying body-port / renderer resources (e.g. MuJoCo)."""
+        if hasattr(self.body_port, "close"):
+            self.body_port.close()
 
     def save(self, path: str | Path, *, compressed: bool = False) -> Path:
         """Save complete whole-organism state (schema v2) to a strictly pickle-free `.npz` file (`0.0` drift)."""
@@ -1873,6 +1898,8 @@ class FlyNet:
                         pan_sd[f"meta_{key[len('pan_m__') :]}"] = torch.from_numpy(z[key])
                 if pan_sd:
                     self.pan_plasticity.load_state_dict(pan_sd)
+                    if self.mb is None and "meta_frozen" in pan_sd:
+                        self.config.plasticity = not bool(self.pan_plasticity._frozen)
 
             # 5. 4-Subtype Glia, ATP/Lactate Shuttle & 3-Stage Sleep
             glia_num_k = "glia_m__num_neurons" if "glia_m__num_neurons" in files else "glia_meta__num_neurons"
@@ -1964,13 +1991,21 @@ class FlyNet:
                 port_d = _extract_prefixed_numpy(z, prefix)
                 if port_d and hasattr(port, "load_state_dict_numpy"):
                     port.load_state_dict_numpy(port_d)
+                elif hasattr(port, "reset"):
+                    if port is self.opto:
+                        port.reset(clear_channels=True, clear_recorders=False)
+                    else:
+                        port.reset()
 
             # 11. Output Body Port (MuJoCo / VNC / Direct-DN)
             out_body_d = _extract_prefixed_numpy(z, "out_body__")
             saved_body_mode = str(z["meta__body_mode"][0]) if "meta__body_mode" in files else None
-            if out_body_d and hasattr(self.body_port, "load_state_dict_numpy"):
-                if saved_body_mode is None or saved_body_mode == self.config.body:
-                    self.body_port.load_state_dict_numpy(out_body_d)
+            if out_body_d and hasattr(self.body_port, "load_state_dict_numpy") and (
+                saved_body_mode is None or saved_body_mode == self.config.body
+            ):
+                self.body_port.load_state_dict_numpy(out_body_d)
+            elif hasattr(self.body_port, "reset"):
+                self.body_port.reset()
 
             # 12. Top-level FlyNet scalars & cached body pose
             if schema_v >= 2:

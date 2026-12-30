@@ -1442,6 +1442,8 @@ class SubMsHHEphapticSolver:
         self._prev_vs_mV.copy_(v_rest)
 
         self._last_ap_peak_col.copy_(v_rest)
+        self._step_vs_peak_col.copy_(v_rest)
+        self._step_vd_peak_col.copy_(self.engine._v_d)
         self._last_ap_halfwidth_col.zero_()
         self._last_spike_offset_col.fill_(-1.0)
         self._ap_ca_factor_col.fill_(1.0)
@@ -1582,7 +1584,7 @@ class SubMsHHEphapticSolver:
             d_nmda_b_sub = d_nmda_b_1ms
 
             if eng._has_ext_input:
-                self._tri_ach_f_sub.copy_(eng._ext_ge).mul_(sc_ach_f)
+                self._tri_ach_f_sub.copy_(eng._ext_ge).mul_(eng.gamma_ach_fast * sc_ach_f)
                 self._tri_gaba_sub.copy_(eng._ext_gi).mul_(sc_gaba)
                 self._tri_glucl_sub.copy_(eng._ext_g_glucl).mul_(sc_glucl)
             else:
@@ -2408,6 +2410,7 @@ class SubMsHHEphapticSolver:
             eng._sp_kc_col.copy_(self._sp_1ms_f.index_select(0, eng.kc_i))
             eng.gk_machrb.mul_(eng.q_machrb).add_(torch.sparse.mm(eng.w_machrb_gpu, eng._sp_kc_col))
 
+        eng._update_dn_an_defensive_monitors()
         eng._update_wireless_gpcr_pools()
 
         if eng._epg_idx_t.numel() > 0:

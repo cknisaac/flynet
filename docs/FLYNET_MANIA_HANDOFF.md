@@ -14,7 +14,7 @@ Every mechanism below runs natively inside `MaleCNS v1.0` with **zero hardcoded 
 | **Scale presets** | `preset="fast_75k"` (`71,111` neurons, 29ch EM VPN) or `"full_malecns"` (`164,587` neurons, native `R1–R8` + `93,493` EM optic lobe) | Full brain + VNC + `57`-DOF body (`lite_6k` for fast CI tests) |
 | **Visual calyx recruitment (`#4a`)** | `src/flynet/inputs/vision.py` (Route A `R7/R8 → Dm9/Dm8/Tm5 → aMe12/MeVP/LoVP → KCg-d/KCab-p` & Route B `fast_75k` accessory calyx disinhibition) | Organic visual KC activity with exact `0.00 Hz` dark silence |
 | **Slow metabotropic relays (`#4b`)** | `src/flynet/core/flycellatlas_biophysics.py` (`alpha_machra`: `Central_Excitatory_Relay=0.22`, `CX_Compass_Steering=0.16`, `Descending_Neuron=0.24`, `Head_Motor_Neuron=0.14`; `τ = 250 ms`) | Real `mAChR-A` / `GABA_B` plateau integration along native `MBON → LAL/SMP/VES/CRE/PS → DN` relays |
-| **Universal per-DN & per-MN action-receipt reafference (`#3`)** | `src/flynet/core/pan_cns_plasticity.py` (`enable_lal_dn_plasticity=True` opt-in on `FlyNet(...)`, `reaff_tau_ms=85.0`, `reaff_elig_tau_ms=140.0`, `lal_z_act` vs `z_wait`, `op_z_act` vs `z_wait`) | Works automatically across **all `1,314` DNs and all MNs** under **strict 1-channel global `sugar`/`bitter`/`heat_nociception`** — zero hardcoded 4-lane pools |
+| **Universal per-DN & per-MN internal spike-history / efference eligibility (`#3`)** | `src/flynet/core/pan_cns_plasticity.py` (`enable_lal_dn_plasticity=True`, optional `enable_opponent_z_wait=False` opt-in on `FlyNet(...)`, `reaff_tau_ms=85.0`, `reaff_elig_tau_ms=140.0`, `lal_z_act` vs opt-in `z_wait`, `op_z_act` vs opt-in `z_wait`) | Works automatically across **all `1,314` DNs and all MNs** under **strict 1-channel global `sugar`/`bitter`/`heat_nociception`** — zero hardcoded 4-lane pools; uses a 2-stage internal postsynaptic spike-history alpha cascade (not peripheral sensory receipt) |
 | **Hemisphere `AN_L/R → DAN` corollary discharge** | `src/flynet/core/pan_cns_plasticity.py` (`an_reaff_lr`, `0.0` at rest) | Real ascending-neuron movement feedback into left/right `PAM`/`PPL1` DANs (Zolin et al. 2021) |
 | **Exploratory motor babbling** | `FlyNet(..., exploration_babble_ns=0.0)` (`> 0` enables sparse `τ = 45 ms` unrewarded DN exploration when `ou_noise_scale > 0` and not frozen) | Generates initial action receipts without pre-wired game reflexes; strictly `0.0` at deterministic eval / frozen weights |
 | **Auditory arista front-end** | `FlyNet.step(audio=pcm)` (`HopfStereoAristaPort`) | Nonlinear mechanical arista + `JO-A/B` hair cells from mono/stereo PCM |
@@ -83,10 +83,12 @@ session = SensorimotorSession(
     seed=42,
     step_ms=5,                         # 200 Hz display/keycap poll
     plasticity=True,
-    enable_lal_dn_plasticity=True,     # universal #3 per-DN 85 ms reafference
+    enable_lal_dn_plasticity=True,     # universal #3 per-DN 85 ms internal spike-history eligibility
+    enable_opponent_z_wait=False,      # keep False on dense polyphonic streams; set True for sparse competition
     exploration_babble_ns=0.35,        # anneal -> 0.0 during evaluation
     switch_cfg=ExternalSwitchConfig(on_threshold_uN=3.5, off_threshold_uN=1.7),
 )
+# Between songs/episodes: session.reset() now defaults to reset_plasticity_weights=False (preserves weights + advances RNG)!
 
 key_map = {
     "D": "leg_flex_T3_R",
@@ -112,5 +114,5 @@ session.save("checkpoints/mania_v151_ckpt.npz")
 
 ## 5. Honest Remaining Gaps to Expect During `flynetmania` Testing
 1. **Visual crowding:** Moving background videos/BGA distractors drop target-vs-blank VPN cosine alignment to `0.105–0.118`; keep playfield backgrounds dim/static.
-2. **Short-horizon `Task 5` / `Task 9` convergence:** Universal per-DN `z_act`/`z_wait` reafference is verified unit-level (exact potentiation of acted DN + depression of unacted DN under 1-channel global reward), but end-to-end visuomotor 4K song mastery still requires **long multi-minute active training horizons** with babbling + `sleep()` consolidation.
+2. **Short-horizon `Task 5` / `Task 9` convergence:** Universal per-DN internal spike-history eligibility (with optional `enable_opponent_z_wait=True` for sparse competing choices) is verified unit-level (exact potentiation of acted DN + depression of unacted DN under 1-channel global reward), but end-to-end visuomotor 4K song mastery still requires **long multi-minute active training horizons** with babbling + `sleep()` consolidation.
 3. **`full_malecns` right-eye EM proofreading bias:** Right optic lobe carries `1.15–1.36×` more proofread excitatory weight than left (evoked `Δ vs blank` `LC10+LC11` lateralization is clean `+1.0 / -1.0`).

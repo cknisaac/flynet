@@ -232,6 +232,8 @@ class AuditionConfig:
     x_max_m: float = 8.0e-5
     l_eff_m: float = 3.0e-4
     enable_thermal_noise: bool = True
+    # Optional Culex/Anopheles-style peripheral OA/5-HT/efferent Hopf feedback (Andrés et al. 2016); OFF for strict D. melanogaster
+    enable_mosquito_efferent_demo: bool = False
     hopf_q10: float = 1.95
     temp_ref_c: float = 23.0
 
@@ -950,75 +952,80 @@ class HopfStereoAristaPort:
         b = self._bindings
         sg = max(0.15, min(1.0, float(sensory_gate)))
 
-        # Ectotherm Q10 + 5-HT / OA / pharmacology / GNG656+flight efferent tuning of Hopf bifurcation distance
+        # Ectotherm Q10 + optional mosquito-style (Culex/Anopheles) peripheral OA/5-HT/efferent Hopf modulation.
         t_c = float(body_temp_c) if body_temp_c is not None else float(getattr(engine, "body_temp_c", c.temp_ref_c))
         q10_scale = float(c.hopf_q10 ** ((t_c - c.temp_ref_c) / 10.0))
-        k_h = 0.35
+        if c.enable_mosquito_efferent_demo:
+            k_h = 0.35
 
-        # Pack any GPU neuromodulator / efferent readbacks into ONE sync instead of 4 separate `.item()` stalls!
-        t_reads: list[torch.Tensor] = []
-        r_tags: list[str] = []
-        if oa_gain is None:
-            if hasattr(engine, "c_oa_vuma1") and isinstance(engine.c_oa_vuma1, torch.Tensor):
-                t_reads.append(engine.c_oa_vuma1.reshape(()).to(dtype=torch.float32))
-                r_tags.append("oa1")
-            if hasattr(engine, "c_oa_optic") and isinstance(engine.c_oa_optic, torch.Tensor):
-                t_reads.append(engine.c_oa_optic.reshape(()).to(dtype=torch.float32))
-                r_tags.append("oa2")
-        if serotonin_level is None and hasattr(engine, "c_5ht_al") and isinstance(engine.c_5ht_al, torch.Tensor):
-            t_reads.append(engine.c_5ht_al.reshape(()).to(dtype=torch.float32))
-            r_tags.append("5ht")
-        if len(b["jo_eff"]) > 0 and hasattr(engine, "last_spikes"):
-            ls = engine.last_spikes
-            if isinstance(ls, torch.Tensor):
-                eff_idx = self._jo_eff_idx_gpu if self._jo_eff_idx_gpu is not None else torch.as_tensor(b["jo_eff"], dtype=torch.long, device=ls.device)
-                t_reads.append(ls.index_select(0, eff_idx).mean().reshape(()).to(dtype=torch.float32))
-                r_tags.append("eff")
+            # Pack any GPU neuromodulator / efferent readbacks into ONE sync instead of 4 separate `.item()` stalls!
+            t_reads: list[torch.Tensor] = []
+            r_tags: list[str] = []
+            if oa_gain is None:
+                if hasattr(engine, "c_oa_vuma1") and isinstance(engine.c_oa_vuma1, torch.Tensor):
+                    t_reads.append(engine.c_oa_vuma1.reshape(()).to(dtype=torch.float32))
+                    r_tags.append("oa1")
+                if hasattr(engine, "c_oa_optic") and isinstance(engine.c_oa_optic, torch.Tensor):
+                    t_reads.append(engine.c_oa_optic.reshape(()).to(dtype=torch.float32))
+                    r_tags.append("oa2")
+            if serotonin_level is None and hasattr(engine, "c_5ht_al") and isinstance(engine.c_5ht_al, torch.Tensor):
+                t_reads.append(engine.c_5ht_al.reshape(()).to(dtype=torch.float32))
+                r_tags.append("5ht")
+            if len(b["jo_eff"]) > 0 and hasattr(engine, "last_spikes"):
+                ls = engine.last_spikes
+                if isinstance(ls, torch.Tensor):
+                    eff_idx = self._jo_eff_idx_gpu if self._jo_eff_idx_gpu is not None else torch.as_tensor(b["jo_eff"], dtype=torch.long, device=ls.device)
+                    t_reads.append(ls.index_select(0, eff_idx).mean().reshape(()).to(dtype=torch.float32))
+                    r_tags.append("eff")
 
-        vals_map: dict[str, float] = {}
-        if t_reads:
-            packed = torch.stack(t_reads).detach().cpu().tolist()
-            for tag, v in zip(r_tags, packed):
-                vals_map[tag] = float(v)
+            vals_map: dict[str, float] = {}
+            if t_reads:
+                packed = torch.stack(t_reads).detach().cpu().tolist()
+                for tag, v in zip(r_tags, packed):
+                    vals_map[tag] = float(v)
 
-        b_oa = max(0.0, float(bath_oa if bath_oa is not None else getattr(engine, "pharm_oa_bath", 0.0)))
-        b_5ht = max(0.0, float(bath_5ht if bath_5ht is not None else getattr(engine, "pharm_5ht_bath", 0.0)))
+            b_oa = max(0.0, float(bath_oa if bath_oa is not None else getattr(engine, "pharm_oa_bath", 0.0)))
+            b_5ht = max(0.0, float(bath_5ht if bath_5ht is not None else getattr(engine, "pharm_5ht_bath", 0.0)))
 
-        if oa_gain is not None:
-            m_oa = max(0.0, min(1.5, (float(oa_gain) - 1.0) / 0.35 + (b_oa / (k_h + b_oa) if b_oa > 0.0 else 0.0)))
+            if oa_gain is not None:
+                m_oa = max(0.0, min(1.5, (float(oa_gain) - 1.0) / 0.35 + (b_oa / (k_h + b_oa) if b_oa > 0.0 else 0.0)))
+            else:
+                c_oa = (
+                    vals_map.get("oa1", float(getattr(engine, "c_oa_vuma1", 0.0)) if not isinstance(getattr(engine, "c_oa_vuma1", 0.0), torch.Tensor) else 0.0)
+                    + vals_map.get("oa2", float(getattr(engine, "c_oa_optic", 0.0)) if not isinstance(getattr(engine, "c_oa_optic", 0.0), torch.Tensor) else 0.0)
+                    + b_oa
+                )
+                m_oa = c_oa / (k_h + c_oa) if c_oa > 0.0 else 0.0
+
+            if serotonin_level is not None:
+                c_5ht = max(0.0, float(serotonin_level)) + b_5ht
+            else:
+                c_5ht = (
+                    vals_map.get("5ht", float(getattr(engine, "c_5ht_al", 0.0)) if not isinstance(getattr(engine, "c_5ht_al", 0.0), torch.Tensor) else 0.0)
+                    + b_5ht
+                )
+            m_5ht = c_5ht / (k_h + c_5ht) if c_5ht > 0.0 else 0.0
+
+            eff_sp = vals_map.get("eff", 0.0)
+            if "eff" not in vals_map and len(b["jo_eff"]) > 0 and hasattr(engine, "last_spikes"):
+                eff_sp = float(np.mean(np.asarray(engine.last_spikes)[b["jo_eff"]]))
+            w_flight = max(0.0, min(1.0, float(wing_flight_drive)))
+            if body_pose and "flight_power_uW" in body_pose:
+                w_flight = max(w_flight, min(1.0, float(body_pose["flight_power_uW"]) / 15.0))
+            eff_tgt = max(0.0, min(1.2, 12.0 * eff_sp + 0.65 * w_flight))
+            self._eff_trace += (-math.expm1(-1.0 / 220.0)) * (eff_tgt - self._eff_trace)
+
+            s_fb_eff = max(0.35, min(0.98, c.s_fb * (1.0 + 0.14 * m_oa + 0.22 * m_5ht - 0.56 * self._eff_trace)))
+            motor_gain = max(0.55, min(1.45, 1.0 + 0.18 * m_5ht + 0.12 * m_oa - 0.46 * self._eff_trace))
+            damping_scale = max(0.75, 1.0 - 0.08 * m_5ht + 1.15 * self._eff_trace)
+            alpha_0 = c.g_slope_target * c.f_max_ratio * c.s_fb - (c.g_slope_target - 1.0)
+            alpha_eff = c.g_slope_target * (c.f_max_ratio * motor_gain) * s_fb_eff - (c.g_slope_target - 1.0)
+            stiff_scale = max(0.58, min(1.35, 1.0 + 0.03 * m_oa - 0.42 * (alpha_eff - alpha_0)))
         else:
-            c_oa = (
-                vals_map.get("oa1", float(getattr(engine, "c_oa_vuma1", 0.0)) if not isinstance(getattr(engine, "c_oa_vuma1", 0.0), torch.Tensor) else 0.0)
-                + vals_map.get("oa2", float(getattr(engine, "c_oa_optic", 0.0)) if not isinstance(getattr(engine, "c_oa_optic", 0.0), torch.Tensor) else 0.0)
-                + b_oa
-            )
-            m_oa = c_oa / (k_h + c_oa) if c_oa > 0.0 else 0.0
-
-        if serotonin_level is not None:
-            c_5ht = max(0.0, float(serotonin_level)) + b_5ht
-        else:
-            c_5ht = (
-                vals_map.get("5ht", float(getattr(engine, "c_5ht_al", 0.0)) if not isinstance(getattr(engine, "c_5ht_al", 0.0), torch.Tensor) else 0.0)
-                + b_5ht
-            )
-        m_5ht = c_5ht / (k_h + c_5ht) if c_5ht > 0.0 else 0.0
-
-        eff_sp = vals_map.get("eff", 0.0)
-        if "eff" not in vals_map and len(b["jo_eff"]) > 0 and hasattr(engine, "last_spikes"):
-            eff_sp = float(np.mean(np.asarray(engine.last_spikes)[b["jo_eff"]]))
-        w_flight = max(0.0, min(1.0, float(wing_flight_drive)))
-        if body_pose and "flight_power_uW" in body_pose:
-            w_flight = max(w_flight, min(1.0, float(body_pose["flight_power_uW"]) / 15.0))
-        eff_tgt = max(0.0, min(1.2, 12.0 * eff_sp + 0.65 * w_flight))
-        self._eff_trace += (-math.expm1(-1.0 / 220.0)) * (eff_tgt - self._eff_trace)
-
-        s_fb_eff = max(0.35, min(0.98, c.s_fb * (1.0 + 0.14 * m_oa + 0.22 * m_5ht - 0.56 * self._eff_trace)))
-        motor_gain = max(0.55, min(1.45, 1.0 + 0.18 * m_5ht + 0.12 * m_oa - 0.46 * self._eff_trace))
-        damping_scale = max(0.75, 1.0 - 0.08 * m_5ht + 1.15 * self._eff_trace)
-        # Compensate linearized gating-spring adaptation restoring shift so 5-HT/OA increases active Hopf Q at ~200 Hz without detuning!
-        alpha_0 = c.g_slope_target * c.f_max_ratio * c.s_fb - (c.g_slope_target - 1.0)
-        alpha_eff = c.g_slope_target * (c.f_max_ratio * motor_gain) * s_fb_eff - (c.g_slope_target - 1.0)
-        stiff_scale = max(0.58, min(1.35, 1.0 + 0.03 * m_oa - 0.42 * (alpha_eff - alpha_0)))
+            s_fb_eff = c.s_fb
+            motor_gain = 1.0
+            damping_scale = 1.0
+            stiff_scale = 1.0
 
         # Select 1 ms audio slice (16 samples at 16 kHz)
         if audio is not None:
@@ -1151,8 +1158,9 @@ class HopfStereoAristaPort:
         ga_pull *= 0.25
         gb_spush *= 0.25
         gb_spull *= 0.25
-        gb_ppush = 0.25 * gb_ppush * ipi_mod_lr
-        gb_ppull = 0.25 * gb_ppull * ipi_mod_lr
+        # Primary JO-B mechanoreceptors stay broadband (central AMMC-B2 35 ms IPI gate remains diagnostic in last_ipi_gate_lr).
+        gb_ppush *= 0.25
+        gb_ppull *= 0.25
         gd_vib *= 0.25
 
         # 4. 3D `1g` Graviception + Closed-Loop Self-Motion Wind Deflection onto JO-C/E/D/F
@@ -1240,13 +1248,15 @@ class HopfStereoAristaPort:
             supp = c.jo_ce_tonic_base_ns * np.exp(-np.maximum(0.0, -d_signed) / (0.6 * c.wind_d_half))
             return np.where(d_signed >= 0.0, c.jo_ce_tonic_base_ns + pos, supp)
 
-        ge_e_ton = _ce_g(d_tonic)
-        ge_e_adp = _ce_g(d_phasic)
-        ge_c_ton = _ce_g(-d_tonic)
-        ge_c_adp = _ce_g(-d_phasic)
+        # Yorozu et al. (Nature 2009) / Kamikouchi et al. (Nature 2009):
+        # Headwind / posterior deflection (-d_tonic > 0) excites JO-E; tailwind / anterior deflection (+d_tonic > 0) excites JO-C.
+        ge_e_ton = _ce_g(-d_tonic)
+        ge_e_adp = _ce_g(-d_phasic)
+        ge_c_ton = _ce_g(d_tonic)
+        ge_c_adp = _ce_g(d_phasic)
 
-        # 5. JO-D (vibration + posterior deflection) & JO-F (antennal grooming / dust / large deflection)
-        gd_tot = gd_vib + 0.45 * c.g_exc_jo_d_max_ns * np.tanh(np.maximum(0.0, d_tonic) / c.wind_d_half)
+        # 5. JO-D (vibration + posterior deflection; Matsuo et al. 2014) & JO-F (antennal grooming / dust / large deflection)
+        gd_tot = gd_vib + 0.45 * c.g_exc_jo_d_max_ns * np.tanh(np.maximum(0.0, -d_tonic) / c.wind_d_half)
 
         if antennal_contact is not None:
             ac = np.asarray(antennal_contact, dtype=np.float64).reshape(-1)

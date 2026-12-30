@@ -171,7 +171,7 @@ _BETA_OST: Final[float] = 0.85
 _GAMMA_OST: Final[float] = 1.35
 _V_STROKE_ANTERO_NL: Final[float] = 2.4
 _V_STROKE_RETRO_NL: Final[float] = 2.2
-_ENERGY_NORM_MM_NL: Final[float] = 80.0 * 66.0  # 5280.0 mM*nL trehalose-equiv at reserve=1.0
+_ENERGY_NORM_MM_NL: Final[float] = 80.0 * 61.5  # 4920.0 mM*nL trehalose-equiv at reserve=1.0 (1 trehalose = 2 glucose)
 
 _PHOTOPERIOD_MODES: Final[tuple[str, ...]] = ("manual", "LD", "DD", "LL")
 _PHOTOPERIOD_MODE_TO_ID: Final[dict[str, int]] = {m: i for i, m in enumerate(_PHOTOPERIOD_MODES)}
@@ -2963,7 +2963,7 @@ class VisceraEndocrineCircadianEngine:
         tr_h, tr_t, tr_a = self._trehalose_head_mM, self._trehalose_thorax_mM, self._trehalose_abdomen_mM
         gl_h, gl_t, gl_a = self._glucose_head_mM, self._glucose_thorax_mM, self._glucose_abdomen_mM
         if d_energy_gain > 0.0:
-            d_gluc_a = (d_energy_gain * _ENERGY_NORM_MM_NL) / (2.0 * v_a)
+            d_gluc_a = (d_energy_gain * _ENERGY_NORM_MM_NL) * 2.0 / v_a
             gl_a_new = gl_a + d_gluc_a
             if gl_a_new > 10.0:
                 tr_a = min(70.0, tr_a + 0.5 * (gl_a_new - 10.0))
@@ -2993,7 +2993,7 @@ class VisceraEndocrineCircadianEngine:
             if tr_v >= b_v:
                 return tr_v - b_v, gl_v
             rem = b_v - tr_v
-            return 0.0, max(0.0, gl_v - 0.5 * rem)
+            return 0.0, max(0.0, gl_v - 2.0 * rem)
 
         tr_h, gl_h = _burn_tagma(tr_h, gl_h, burn_h_mm)
         tr_t, gl_t = _burn_tagma(tr_t, gl_t, burn_t_mm)
@@ -3010,9 +3010,9 @@ class VisceraEndocrineCircadianEngine:
         self._glucose_abdomen_mM = _clamp(gl_a, 0.0, 10.0)
 
         total_sugar_mm_nl = (
-            v_h * (self._trehalose_head_mM + 2.0 * self._glucose_head_mM)
-            + v_t * (self._trehalose_thorax_mM + 2.0 * self._glucose_thorax_mM)
-            + v_a * (self._trehalose_abdomen_mM + 2.0 * self._glucose_abdomen_mM)
+            v_h * (self._trehalose_head_mM + 0.5 * self._glucose_head_mM)
+            + v_t * (self._trehalose_thorax_mM + 0.5 * self._glucose_thorax_mM)
+            + v_a * (self._trehalose_abdomen_mM + 0.5 * self._glucose_abdomen_mM)
         )
         self._energy_reserve = _clamp(total_sugar_mm_nl / _ENERGY_NORM_MM_NL, 0.0, 1.0)
         hunger = self.hunger_drive
@@ -3296,7 +3296,7 @@ class VisceraEndocrineCircadianEngine:
         self._snpf_level = self._q_snpf * self._snpf_level + (1.0 - self._q_snpf) * snpf_tgt
 
         # Caloric energy_reserve + head sugar + CCHa2/incretin NPF drive real Pars Intercerebralis IPC neurons
-        head_energy = _clamp((self._trehalose_head_mM + 2.0 * self._glucose_head_mM) / 66.0, 0.0, 1.0)
+        head_energy = _clamp((self._trehalose_head_mM + 0.5 * self._glucose_head_mM) / 61.5, 0.0, 1.0)
         ipc_drive = _clamp(
             0.35 * self._energy_reserve + 0.20 * head_energy + 0.35 * self._ccha2_hormone + 0.20 * self._incretin_npf - 0.20,
             0.0,
@@ -3568,7 +3568,7 @@ class VisceraEndocrineCircadianEngine:
 
         # Dulcis & Levine (J. Neurosci. 2005) periodic dorsal-vessel cardiac reversal:
         #   - Anterograde (+1, abdominal A7/A8 pacemaker -> cephalic aorta, ~13.5 s bout)
-        #   - Retrograde (-1, conical-chamber A1 pacemaker -> abdomen, ~4.8 s bout, ~1.24x faster intrinsic beat!)
+        #   - Retrograde (-1, conical-chamber A1 pacemaker -> abdomen, ~4.8 s bout, ~0.80x slower intact in vivo; Dulcis & Levine 2005)
         self._heart_bout_s += dt_s
         if self._heart_direction >= 0.0:
             t_antero = max(6.0, 13.5 - 3.5 * oa_drive)
@@ -3580,7 +3580,7 @@ class VisceraEndocrineCircadianEngine:
                 self._heart_direction = 1.0
                 self._heart_bout_s = 0.0
 
-        retro_mult = 1.24 if self._heart_direction < 0.0 else 1.0
+        retro_mult = 0.80 if self._heart_direction < 0.0 else 1.0
         hr_base = (float(p["hr_rest_hz"]) - (float(p["hr_sleep_drop_hz"]) if is_sleeping else 0.0)) * (q10_metab ** 0.55)
         hr_raw = (
             hr_base
@@ -3590,7 +3590,7 @@ class VisceraEndocrineCircadianEngine:
             + float(p["hr_circadian_gain_hz"]) * arousal_d
         ) * retro_mult * (1.0 - 0.72 * self._chill_coma_state)
         hr_lo = 0.25 if self._chill_coma_state > 0.10 else float(p["hr_min_hz"]) * 0.65
-        hr_target = _clamp(hr_raw, hr_lo, float(p["hr_max_hz"]) * 1.55)
+        hr_target = _clamp(hr_raw, hr_lo, float(p["hr_max_hz"]) * 1.12)
         self._heart_rate_hz = self._q_hr * self._heart_rate_hz + (1.0 - self._q_hr) * hr_target
         self._cardiac_phase_rad = (
             self._cardiac_phase_rad + 2.0 * math.pi * self._heart_rate_hz * dt_s

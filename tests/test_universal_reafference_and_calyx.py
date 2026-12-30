@@ -76,6 +76,7 @@ def test_universal_per_dn_reafference_credit_assignment_and_zero_drift() -> None
         step_ms=1,
         plasticity=True,
         enable_lal_dn_plasticity=True,
+        enable_opponent_z_wait=True,
         exploration_babble_ns=0.0,
         ou_noise_scale=0.0,
         ambient_world_noise=False,
@@ -116,24 +117,24 @@ def test_universal_per_dn_reafference_credit_assignment_and_zero_drift() -> None
     assert dm_b < 0.0, f"Expected unacted DN_B edges to depress via z_wait opposition, got {dm_b}"
     assert dm_a > dm_b + 1e-4
 
-    # Checkpoint exact 0.0 reload drift across all new reafference & babble tensors
+    # Real pickle-free .npz checkpoint exact 0.0 reload drift across all reafference flags & tensors
     pp.exploration_babble_ns = 0.25
     with tempfile.TemporaryDirectory() as td:
         ckpt = Path(td) / "reaff_ckpt.npz"
-        sd1 = pp.state_dict()
-        torch.save(sd1, ckpt)
-        sd2 = torch.load(ckpt, weights_only=True)
-        pp2 = FlyNet(
+        fly.save(ckpt)
+        fly2 = FlyNet(
             preset="lite_6k",
             body="vnc_motor",
             device="cpu",
             seed=99,
             step_ms=1,
             plasticity=True,
-        ).pan_plasticity
+        )
+        fly2.load(ckpt)
+        pp2 = fly2.pan_plasticity
         assert pp2 is not None
-        pp2.load_state_dict(sd2)
         assert pp2.enable_lal_dn_plasticity is True
+        assert pp2.enable_opponent_z_wait is True
         assert pp2.exploration_babble_ns == 0.25
         for key in ("lal_mult", "lal_z_act", "lal_reaff_post", "op_z_act", "op_reaff_mn", "an_reaff_lr"):
             assert float((getattr(pp2, key) - getattr(pp, key)).abs().max().item()) == 0.0, f"Drift in {key}"
@@ -148,6 +149,7 @@ def test_sensorimotor_session_multi_effector_19_channels_and_audio() -> None:
         step_ms=5,
         plasticity=True,
         enable_lal_dn_plasticity=True,
+        enable_opponent_z_wait=True,
         exploration_babble_ns=0.0,
         switch_cfg=ExternalSwitchConfig(on_threshold_uN=1.8, off_threshold_uN=0.9),
     )

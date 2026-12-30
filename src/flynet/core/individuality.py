@@ -1493,6 +1493,20 @@ def sync_tables_to_engine(
                 glia._g_tot.copy_(glia._g_ls + glia._g_ld)
         if hasattr(glia, "_inv_g_ld_norm"):
             glia._inv_g_ld_norm.copy_(1.0 / (glia._g_ld + 0.1))
+        if hasattr(glia, "params"):
+            gp = glia.params
+            if hasattr(glia, "_g_katp_max") and hasattr(glia, "_g_ls"):
+                glia._g_katp_max.copy_(glia._g_ls * float(gp["katp_g_rel_max"]))
+            if hasattr(glia, "_g_k_leak") and hasattr(glia, "_g_ls"):
+                glia._g_k_leak.copy_(glia._g_ls * float(gp["k_leak_fraction"]))
+            if hasattr(glia, "sleep_circuit_indices") and glia.sleep_circuit_indices.numel() > 0 and hasattr(glia, "_g_tot"):
+                g_tot_slp = glia._g_tot.index_select(0, glia.sleep_circuit_indices)
+                glia._sleep_g_sandman_max.copy_(g_tot_slp * float(gp["sandman_g_rel_max"]) * glia._slp_is_dfb_mask)
+                glia._sleep_i_pacemaker.copy_(g_tot_slp * float(gp["dfb_pacemaker_mV"]) * glia._slp_is_dfb_mask)
+            if hasattr(glia, "er5_indices") and glia.er5_indices.numel() > 0 and hasattr(glia, "_g_tot"):
+                glia._er5_g_tot.copy_(glia._g_tot.index_select(0, glia.er5_indices))
+            if hasattr(glia, "arousal_dn_indices") and glia.arousal_dn_indices.numel() > 0 and hasattr(glia, "_g_ls"):
+                glia._dn_g_damp_max.copy_(glia._g_ls.index_select(0, glia.arousal_dn_indices) * float(gp["arousal_damp_g_rel"]))
 
     # 6. Synchronize SubMsHHEphapticSolver fascicle dendritic leak buffer
     hh = hh_solver if hh_solver is not None else getattr(engine, "_hh_solver", None)

@@ -1166,7 +1166,6 @@ class MaleCNSEngine:
         self.kna_k3 = kna_ec50 * kna_ec50 * kna_ec50
         self.kna_nap_micro = float(self.params.get("kna_nap_micro_mM_per_pA", 0.14))
         self.na_influx_gain = float(self.params.get("na_influx_mM_per_pA_ms", 1.8e-5))
-        self.nmda_ca_frac = 0.11
 
         self.na_i_rest = float(self.params["na_i_rest_mM"])
         na_kh = float(self.params["na_i_k_half_mM"])
@@ -1946,10 +1945,12 @@ class MaleCNSEngine:
     # Core 1.0 ms Unipolar 3-Compartment Biophysical Stepper
     # -----------------------------------------------------------------------
     @torch.no_grad()
-    def reset_state(self, seed: int | None = None) -> None:
+    def reset_state(self, seed: int | None = None, *, reseed_rng: bool = True) -> None:
         if seed is not None:
             self.seed = int(seed)
-        self.gen.manual_seed(self.seed)
+            self.gen.manual_seed(self.seed)
+        elif reseed_rng:
+            self.gen.manual_seed(self.seed)
 
         self._v_d.copy_(self.e_l)
         self._v_s.copy_(self.e_l)
@@ -2841,7 +2842,7 @@ class MaleCNSEngine:
             "m_a", "h_a", "m_shab", "m_nap", "m_cat", "h_cat", "m_cal", "h_cal", "r_ih", "m_shk", "h_shk", "g_nar",
             "ca_i", "na_i", "cl_i", "k_ext_neuron_mM", "e_gaba_vec", "e_glucl_vec",
             "g_bk", "g_dsk", "g_kcnq", "ref",
-            "g_ach", "g_ach_fast", "g_ach_slow", "g_gaba", "g_glucl", "g_ort", "g_nmda",
+            "g_ach", "g_ach_fast", "g_ach_slow", "g_gaba", "g_glucl", "g_ort", "g_nmda", "nmda_unblock",
             "g_ach_ext", "g_gaba_ext", "g_glucl_ext",
             "r_gabab_on", "r_gabab", "r_mglura", "r_machra",
             "ge_bg", "gi_bg",

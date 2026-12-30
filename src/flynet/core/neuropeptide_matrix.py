@@ -177,10 +177,10 @@ PEPTIDE_CATALOG_32: Final[tuple[NeuropeptideSpec, ...]] = (
         role="Fat-body & gut nutrient signal stimulating IPC insulin release",
     ),
     NeuropeptideSpec(
-        peptide_id=20, name="CNMa", receptor="CNMaR", g_protein="G_i",
+        peptide_id=20, name="CNMa", receptor="CNMaR", g_protein="G_s",
         default_sign=1, tau_decay_s=16.0, tau_ca_dcv_ms=120.0,
         ca_thresh_hz=6.5, ca_k_half_hz=12.0, k_release_s=1.20, kd_receptor=0.35,
-        role="Essential amino-acid hunger sensor & wakefulness promotion",
+        role="Essential amino-acid hunger sensor & wakefulness promotion (G_s; Kim et al. Nature 2021)",
     ),
     NeuropeptideSpec(
         peptide_id=21, name="NTL", receptor="NTLR", g_protein="G_q",
@@ -189,7 +189,7 @@ PEPTIDE_CATALOG_32: Final[tuple[NeuropeptideSpec, ...]] = (
         role="Natalisin male courtship drive & sexual activity",
     ),
     NeuropeptideSpec(
-        peptide_id=22, name="Orcokinin", receptor="Orcokinin-R", g_protein="G_s/G_q",
+        peptide_id=22, name="Orcokinin", receptor="orphan (Orcokinin-R candidate)", g_protein="G_s/G_q",
         default_sign=1, tau_decay_s=20.0, tau_ca_dcv_ms=120.0,
         ca_thresh_hz=6.5, ca_k_half_hz=12.0, k_release_s=1.20, kd_receptor=0.35,
         role="Circadian & state-dependent locomotor arousal",
@@ -213,10 +213,10 @@ PEPTIDE_CATALOG_32: Final[tuple[NeuropeptideSpec, ...]] = (
         role="Ecdysis-triggering hormone behavioral sequence orchestration",
     ),
     NeuropeptideSpec(
-        peptide_id=26, name="amn", receptor="PACAP-R/rut", g_protein="G_s",
+        peptide_id=26, name="amn", receptor="orphan (cAMP/rut-coupled)", g_protein="G_s",
         default_sign=1, tau_decay_s=6.0, tau_ca_dcv_ms=95.0,
         ca_thresh_hz=4.5, ca_k_half_hz=9.0, k_release_s=1.40, kd_receptor=0.35,
-        role="amnesiac PACAP-like DPM G_s cAMP Mushroom Body memory consolidation",
+        role="amnesiac DPM G_s cAMP Mushroom Body memory consolidation (receptor orphan in Drosophila)",
     ),
     NeuropeptideSpec(
         peptide_id=27, name="dILP2", receptor="InR", g_protein="RTK_InR",
@@ -346,7 +346,7 @@ _PRIMARY_SRC_TYPES: Final[dict[str, tuple[str, ...]]] = {
     "MIP": ("PFNp_a", "PFNp_b", "PFNp_c", "PFNp_d", "PFNp_e", "PFNm_a", "PFNm_b", "PFGs", "DNg30", "FB2E", "FB2I_a", "FB2I_b"),
     "SIFa": ("DNc01", "DNc02", "EL", "FB4L", "PFL2", "hDeltaE"),
     "Tk": ("CRE021", "hDeltaD", "hDeltaE", "hDeltaF", "hDeltaG", "hDeltaH", "FB4O", "FB4P_b", "FB4Q_a", "FB4R", "AVLP727m"),
-    "DH44": ("DH44", "PFNd", "PFNv", "pC1b", "pC1c", "pC1x_b", "PEN_a(PEN1)", "PEN_b(PEN2)"),
+    "DH44": ("DH44",),
     "DH31": ("DNES2", "DNES3", "DN1pA", "DN1pB", "ER5", "ER4m", "FB4A_a", "FB4A_b", "vDeltaD", "vDeltaE"),
     "Crz": ("CRZ", "CRZ01", "CRZ02", "SLP444"),
     "Lk": ("LK", "DNg70", "SLP304b", "ENXXX226", "MNad03", "MNad07", "MNad20"),
@@ -357,18 +357,18 @@ _PRIMARY_SRC_TYPES: Final[dict[str, tuple[str, ...]]] = {
     "FMRFa": ("FMRFa_Tv", "DNg22", "LHPV6q1", "aMe13", "PEN_a(PEN1)", "PEN_b(PEN2)"),
     "DSK": ("DSKMP3", "DNp30", "DNp62"),
     "CCHa1": ("DN1a",),
-    "CCHa2": ("PI3", "DNES1"),
+    "CCHa2": ("PI3",),
     "CNMa": ("DN1pA", "DN1pB"),
     "NTL": ("AVLP594", "DNg30"),
     "Orcokinin": ("DNp27",),
     "ITP": ("ITP", "5thsLNv_LNd6", "LNd_b"),
     "Burs": ("DNg80", "DNpe048", "PRW068"),
-    "ETH": ("CAPA_a", "CAPA_b", "LK"),
+    "ETH": (),  # Peripheral tracheal Inka cells, not CNS CAPA/LK neurons
     "amn": ("DPM",),
     "dILP2": ("IPC",),
     "dILP3": ("IPC", "ISN"),
     "dILP5": ("IPC",),
-    "AKH": ("DNES1", "PI3"),
+    "AKH": ("DNES1",),
     "CAP2b_PK": ("Hugin-RG", "DNg26", "CB0878", "CB1024", "CB2748", "SMP741"),
 }
 
@@ -971,7 +971,7 @@ class NeuropeptideGPCRMatrix:
                 (idx_mn_per, +0.85),       # Enhances feeding drive
                 (idx_grn_sweet, +0.75),    # Gustatory prioritization
                 (pc1_or_fru, -0.70),       # Gates courtship vs feeding priority
-                (idx_sleep_hub, -0.60),    # Suppresses sleep during foraging
+                (idx_sleep_hub, +0.40),    # Promotes sleep (Park et al. 2014)
             ],
             "Tk": [
                 (idx_agg_lunge, +1.00),    # G_q TkR86C male agonistic lunge/wing-threat excitation (Asahina et al. Cell 2014)!
@@ -1027,7 +1027,7 @@ class NeuropeptideGPCRMatrix:
                 (idx_grn_sweet, -0.90),    # CCK-like satiety suppression
                 (idx_mn_per, -0.90),       # Feeding termination
                 (pc1_or_fru, -0.75),       # Social/aggression brake
-                (idx_dn_esc, +0.55),       # Escape threshold modulation
+                (idx_dn_esc, -0.45),       # Satiety/stress dampening of escape sensitivity
             ],
             "CCHa1": [
                 (idx_orn, +0.75),          # Olfactory sensitivity modulation
@@ -2279,8 +2279,8 @@ class NeuropeptideGPCRMatrix:
             if (not self._soc_cg_disabled) and self.device.type == "cuda" and hasattr(eng, "_ext_ge"):
                 if self._soc_cg is None or self._soc_cg_eng is not eng:
                     use_cg = self._capture_social_cuda_graph(eng)
-                    if use_cg:
-                        self._soc_in_gpu.copy_(sc, non_blocking=True)
+                    # Always restore live write_scale=1.0 values even if capture fell back to eager
+                    self._soc_in_gpu.copy_(sc, non_blocking=True)
                 else:
                     use_cg = True
 

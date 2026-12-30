@@ -662,7 +662,7 @@ def _compute_swc_cable_geometry(
                     dist_from_root_um[ch] = du + float(math.sqrt(float(np.dot(d_vec, d_vec))))
                     stack.append(ch)
 
-    # Break any unreachable cyclic nodes (rare corrupted SWCs)
+    # Break any unreachable cyclic nodes (rare corrupted SWCs) and rebuild children without cycle links
     if len(order_top) < m:
         for i in range(m):
             if not visited[i]:
@@ -670,6 +670,11 @@ def _compute_swc_cable_geometry(
                 par_arr[i] = -1
                 roots.append(i)
                 order_top.append(i)
+        children = [[] for _ in range(m)]
+        for i in range(m):
+            p_i = int(par_arr[i])
+            if p_i >= 0:
+                children[p_i].append(i)
 
     # 3. Compute topological Strahler order FIRST (bottom-up)
     strahler = np.ones(m, dtype=np.int16)
@@ -1010,9 +1015,13 @@ def reduce_swc_to_2level_branches(
 
     def _subtree_nodes(root_u: int) -> list[int]:
         out_n: list[int] = []
+        seen: set[int] = set()
         st = [root_u]
         while st:
             cur = st.pop()
+            if cur in seen:
+                continue
+            seen.add(cur)
             out_n.append(cur)
             st.extend(children[cur])
         return out_n
@@ -1202,9 +1211,13 @@ def reduce_swc_to_rall_branches(
 
     def _subtree_nodes(root_u: int) -> list[int]:
         out_n: list[int] = []
+        seen: set[int] = set()
         st = [root_u]
         while st:
             cur = st.pop()
+            if cur in seen:
+                continue
+            seen.add(cur)
             out_n.append(cur)
             st.extend(children[cur])
         return out_n
@@ -1988,7 +2001,10 @@ def load_dendrite_tables(
         tables = {k: npz[k] for k in npz.files}
 
     ver = int(tables["schema_version"][0]) if "schema_version" in tables else 1
-    if ver < DENDRITE_CACHE_SCHEMA_VERSION:
+    loaded_topo = str(tables["topology"][0]).lower() if "topology" in tables else str(topology).lower()
+    want_topo = str(topology).lower()
+    topo_mismatch = (ver >= DENDRITE_CACHE_SCHEMA_VERSION) and (loaded_topo != want_topo)
+    if ver < DENDRITE_CACHE_SCHEMA_VERSION or topo_mismatch:
         if auto_build and _raw_dendrite_build_inputs_available(d):
             build_dendrite_caches(
                 data_dir=d,
@@ -2000,6 +2016,10 @@ def load_dendrite_tables(
             )
             with np.load(str(p), allow_pickle=False) as npz:
                 tables = {k: npz[k] for k in npz.files}
+        elif topo_mismatch:
+            raise ValueError(
+                f"Dendrite cache topology mismatch for preset {preset!r}: cache has {loaded_topo!r}, requested {want_topo!r}"
+            )
         else:
             tables = _upgrade_v1_dendrite_tables(tables, topology=topology)
 

@@ -20,9 +20,9 @@ def _default_obs_to_sensory(obs: Any) -> SensoryInput:
     if isinstance(obs, Mapping):
         allowed = set(SensoryInput.__dataclass_fields__.keys())
         kwargs = {k: v for k, v in obs.items() if k in allowed}
-        if "vision" not in kwargs:
+        if kwargs.get("vision") is None:
             for key in ("rgb", "image", "pixels", "screen", "frame"):
-                if key in obs:
+                if key in obs and obs[key] is not None:
                     kwargs["vision"] = obs[key]
                     break
         return SensoryInput(**kwargs)
@@ -92,7 +92,7 @@ class FlyGymAdapter:
             updates: dict[str, Any] = {}
             for key in ("sugar", "water", "bitter", "heat_nociception"):
                 if key in rl_signals:
-                    updates[key] = float(getattr(sensory, key, 0.0)) + float(rl_signals[key])
+                    updates[key] = float(np.clip(float(getattr(sensory, key, 0.0)) + float(rl_signals[key]), 0.0, 1.0))
             if "temperature_c" in rl_signals:
                 updates["temperature_c"] = float(rl_signals["temperature_c"])
             if updates:
@@ -138,7 +138,7 @@ class FlyGymAdapter:
 
         # Deliver terminal step reinforcement if non-zero
         if abs(prev_reward) > 1e-9:
-            self.act(obs, reward=prev_reward)
+            _, last_res = self.act(obs, reward=prev_reward)
 
         if rest_after_s > 0.0:
             self.fly.rest(seconds=float(rest_after_s))

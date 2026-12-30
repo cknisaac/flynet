@@ -1087,14 +1087,15 @@ class HeadlessVNCMotorPort:
         club_in = np.abs(self._v_ft) / 6.0 + np.abs(self._dfdt_uN_s) / 4000.0
         club_p = club_in ** 1.1
         g[:, 4] = 2.20 * (club_p / (0.45 ** 1.1 + club_p))
+        thc_deg = np.degrees(self._q_thc_p) + 0.5 * np.abs(np.degrees(self._q_thc_y))
         cx_deg = np.degrees(self._q_cxtr)
         hp_cx_lim = np.clip((self._q_thc_p - 0.45) / 0.35, 0.0, 1.0)
         hp_tr_lim = np.clip((-self._q_cxtr - 0.55) / 0.35, 0.0, 1.0)
         self._hair_plate_6x2[:, 0] = hp_cx_lim
         self._hair_plate_6x2[:, 1] = hp_tr_lim
-        g[:, 5] = np.clip(1.75 / (1.0 + np.exp(-(np.abs(cx_deg) - 22.0) / 4.5)) + 0.25 * hp_cx_lim, 0.0, 1.75)
+        g[:, 5] = np.clip(1.50 / (1.0 + np.exp(-(thc_deg - 22.0) / 4.5)) + 0.25 * hp_cx_lim, 0.0, 1.75)
         # SNpp52 trochanteral hair plate fires on upward swing levation (-cx_deg > 20 deg)
-        g[:, 6] = np.clip(1.75 / (1.0 + np.exp(-(-cx_deg - 20.0) / 5.0)) + 0.25 * hp_tr_lim, 0.0, 1.75)
+        g[:, 6] = np.clip(1.50 / (1.0 + np.exp(-(-cx_deg - 20.0) / 5.0)) + 0.25 * hp_tr_lim, 0.0, 1.75)
         # Ch 7: 3-segment leg Campaniform Sensilla (TrCS, fCS, tiCS) + unloading-rate transient (K_cs = 2.8 uN)
         self._cs_peak_force_6 = np.maximum(raw_load, self._cs_peak_force_6 * math.exp(-self.dt_ms / 120.0))
         neg_dfdt = np.maximum(0.0, -self._dfdt_uN_s)
@@ -1244,7 +1245,7 @@ class HeadlessVNCMotorPort:
                 ti_ext_rate_slow_hz=float(self._ti_rate_ema[li, 1, 0]),
                 ti_ext_rate_fast_hz=float(self._ti_rate_ema[li, 1, 2]),
                 ground_force_uN=float(leg_power[li]),
-                cs_load=float(self.g_mech_6x10[li, 5]),
+                cs_load=float(self.g_mech_6x10[li, 7]),
                 feco_flex_activity=float(self.g_mech_6x10[li, 0] + self.g_mech_6x10[li, 1]),
                 muscle_fatigue=float(1.0 - np.mean(self.stp_r[li, 2:4, :])),
             )
@@ -1369,7 +1370,7 @@ class HeadlessVNCMotorPort:
         mn_spikes: Any | None = None,
         inject_proprioception: bool = True,
     ) -> MotorOutput:
-        if isinstance(spikes, np.ndarray) and spikes.ndim == 2:
+        if spikes is not None and getattr(spikes, "ndim", 0) == 2:
             out = self._last_output
             for t in range(spikes.shape[0]):
                 out = self.step_1ms(
@@ -2053,6 +2054,8 @@ class HeadlessVNCMotorPort:
             for k, v in zip(keys, vals):
                 if k in self._eff_rates_hz:
                     self._eff_rates_hz[k] = float(v)
+        for ch in self._custom_channels.values():
+            ch.rate_hz = 0.0
         if "custom_keys" in d and "custom_rates" in d:
             ckeys = [str(k) for k in np.asarray(d["custom_keys"]).ravel()]
             cvals = np.asarray(d["custom_rates"], dtype=np.float64).ravel()

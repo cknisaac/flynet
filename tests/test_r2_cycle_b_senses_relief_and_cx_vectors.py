@@ -119,6 +119,8 @@ def test_hopf_jo_symmetry_preserving_5ht_oa_vs_wingbeat_efferent_damping() -> No
     eng = MaleCNSEngine(preset="lite_6k", device="cpu", enable_ou_noise=False, enable_siz_homeostasis=False)
     aud = HopfStereoAristaPort(seed=42)
     aud.cfg.enable_thermal_noise = False
+    # Optional Culex/Anopheles-style peripheral auditory efferent comparison mode (Andrés et al. 2016)
+    aud.cfg.enable_mosquito_efferent_demo = True
 
     t = np.arange(16 * 35, dtype=np.float32) / 16000.0
     faint_song = (0.045 * np.sin(2.0 * np.pi * 210.0 * t)).reshape(35, 16)

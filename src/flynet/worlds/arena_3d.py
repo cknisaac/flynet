@@ -815,10 +815,13 @@ class FastPanoramicRaycaster:
             if vx - r_bound <= 0.10:
                 return [(0, h, 0, w)]
             x_near = vx - r_bound
-            x_min = (-vy - r_bound) / (x_near * self._tan_h)
-            x_max = (-vy + r_bound) / (x_near * self._tan_h)
-            y_min = (-vz - r_bound) / (x_near * self._tan_v)
-            y_max = (-vz + r_bound) / (x_near * self._tan_v)
+            x_far = vx + r_bound
+            nx_lo, nx_hi = (-vy - r_bound), (-vy + r_bound)
+            ny_lo, ny_hi = (-vz - r_bound), (-vz + r_bound)
+            x_min = nx_lo / ((x_near if nx_lo < 0.0 else x_far) * self._tan_h)
+            x_max = nx_hi / ((x_near if nx_hi > 0.0 else x_far) * self._tan_h)
+            y_min = ny_lo / ((x_near if ny_lo < 0.0 else x_far) * self._tan_v)
+            y_max = ny_hi / ((x_near if ny_hi > 0.0 else x_far) * self._tan_v)
             if x_max < -1.0 or x_min > 1.0 or y_max < -1.0 or y_min > 1.0:
                 return []
             c0 = max(0, int(math.floor(0.5 * (max(x_min, -1.0) + 1.0) * (w - 1))) - 1)
@@ -871,10 +874,13 @@ class FastPanoramicRaycaster:
             y_lo, y_hi = 1e9, -1e9
             for vx, vy, vz in ((v0x, v0y, v0z), (vmx, vmy, vmz), (v1x, v1y, v1z)):
                 xn = vx - radius
-                x_lo = min(x_lo, (-vy - radius) / (xn * self._tan_h))
-                x_hi = max(x_hi, (-vy + radius) / (xn * self._tan_h))
-                y_lo = min(y_lo, (-vz - radius) / (xn * self._tan_v))
-                y_hi = max(y_hi, (-vz + radius) / (xn * self._tan_v))
+                xf = vx + radius
+                nx_lo, nx_hi = (-vy - radius), (-vy + radius)
+                ny_lo, ny_hi = (-vz - radius), (-vz + radius)
+                x_lo = min(x_lo, nx_lo / ((xn if nx_lo < 0.0 else xf) * self._tan_h))
+                x_hi = max(x_hi, nx_hi / ((xn if nx_hi > 0.0 else xf) * self._tan_h))
+                y_lo = min(y_lo, ny_lo / ((xn if ny_lo < 0.0 else xf) * self._tan_v))
+                y_hi = max(y_hi, ny_hi / ((xn if ny_hi > 0.0 else xf) * self._tan_v))
             if x_hi < -1.0 or x_lo > 1.0 or y_hi < -1.0 or y_lo > 1.0:
                 return []
             c0 = max(0, int(math.floor(0.5 * (max(x_lo, -1.0) + 1.0) * (w - 1))) - 1)

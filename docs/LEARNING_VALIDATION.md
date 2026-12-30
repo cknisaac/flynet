@@ -128,7 +128,7 @@ Generated deterministically from `experiments/goal_6h/block2_fullscale_learning.
 
 ---
 
-## 6. Universal Cross-Game `mAChR-A` & Action-Receipt Reafference Upgrade (`v1.5.1`)
+## 6. Universal Cross-Game `mAChR-A` & Internal Spike-History Eligibility Upgrade (`v1.5.1`)
 
 Implemented universally across all games and any number of keys/effectors (zero hardcoded 4-lane pools; zero backprop or external ML readouts):
 
@@ -138,8 +138,8 @@ Implemented universally across all games and any number of keys/effectors (zero 
    - `Descending_Neuron` (`family_id=16`): `alpha_machra = 0.24` (was `0.00`)
    - `Head_Motor_Neuron` (`family_id=17`): `alpha_machra = 0.14` (was `0.00`)
    - Uses `MaleCNSEngine`'s existing `r_machra` dynamics so learned `MBON → LAL/SMP/VES/CRE/PS → DN` votes persist long enough to recruit descending spikes.
-2. **Universal Per-DN & Per-MN 2-Stage `85 ms` Action-Receipt Reafference (`src/flynet/core/pan_cns_plasticity.py`):**
-   - Expanded `Circuit 7` (`enable_lal_dn_plasticity=True` opt-in on `FlyNet(...)`, **OFF by default**) to all real excitatory `MBON/PFL/LAL/SMP/VES/CRE/PS/AVLP/PVLP/PLP/AOTU/VPN → DN` edges.
-   - Replaced flat pre×post trace with a 2-stage `85 ms` alpha action-receipt cascade (`lal_cmd_post → lal_reaff_post → lal_z_act` on every individual DN; matching `op_cmd_post`/`op_reaff_post`/`op_z_act` and `op_cmd_mn`/`op_reaff_mn` on VNC `Circuit 6`). Under **strictly 1-channel global reward**, acted synapses potentiate (`z_act`) while unacted synapses undergo opponent depression (`z_wait`, `lal_wait_opp_gain = 0.35`, `op_wait_opp_gain = 0.25`).
-   - Added hemisphere-local `AN_L/AN_R → DAN` corollary discharge (`an_reaff_lr`, `0.0` at rest; Zolin et al. 2021) and optional unrewarded exploratory DN babbling (`exploration_babble_ns = 0.0` default; strictly `0.0` when frozen or `ou_noise_scale = 0.0`).
-   - **Verification (`tests/test_universal_reafference_and_calyx.py`):** Competing two-DN credit assignment under 1-channel global reward (`+0.8`) selectively potentiated the acted `DN_A` pathway (`dm_a > 0`) while depressing the silent `DN_B` pathway (`dm_b < 0`), with exact `0.0` checkpoint reload drift across all new state tensors (`lal_mult`, `lal_z_act`, `lal_reaff_post`, `op_z_act`, `op_reaff_mn`, `an_reaff_lr`). End-to-end 4K song/multi-leg convergence still requires longer active training horizons with exploratory babbling + `fly.sleep()` consolidation.
+2. **Universal Per-DN & Per-MN 2-Stage `85 ms` Internal Spike-History / Efference Eligibility (`src/flynet/core/pan_cns_plasticity.py`):**
+   - Expanded `Circuit 7` (`enable_lal_dn_plasticity=True` opt-in on `FlyNet(...)`, **OFF by default**) to all real excitatory `MBON/PFL/LAL/SMP/VES/CRE/PS/AVLP/PVLP/PLP/AOTU/VPN → DN` edges, sampling both spiking and graded presynaptic release (`_sample_activity`).
+   - Replaced flat pre×post trace with a 2-stage `85 ms` internal postsynaptic spike-history alpha cascade (`lal_cmd_post → lal_reaff_post → lal_z_act` on every individual DN; matching `op_cmd_post`/`op_reaff_post`/`op_z_act` and `op_cmd_mn`/`op_reaff_mn` on VNC `Circuit 6`). Under **strictly 1-channel global reward**, acted synapses potentiate (`z_act`). Opponent depression of unacted synapses (`z_wait`, `lal_wait_opp_gain = 0.35`, `op_wait_opp_gain = 0.25`) is gated behind `enable_opponent_z_wait=True` (**default `False`** so dense polyphonic multi-cue streams do not suffer cross-lane depression).
+   - Added hemisphere-local `AN_L/AN_R → DAN` corollary discharge (`an_reaff_lr`, `0.0` at rest; Zolin et al. 2021; superclass filter fixed to include `"ascending_neuron"`) and optional unrewarded exploratory DN babbling (`exploration_babble_ns = 0.0` default; strictly `0.0` when frozen or `ou_noise_scale = 0.0`).
+   - **Verification (`tests/test_universal_reafference_and_calyx.py`):** Competing two-DN credit assignment under 1-channel global reward (`+0.8`) with `enable_opponent_z_wait=True` selectively potentiated the acted `DN_A` pathway (`dm_a > 0`) while depressing the silent `DN_B` pathway (`dm_b < 0`), with exact `0.0` real pickle-free `.npz` checkpoint reload drift across all state tensors (`lal_mult`, `lal_z_act`, `lal_reaff_post`, `op_z_act`, `op_reaff_mn`, `an_reaff_lr`). End-to-end 4K song/multi-leg convergence still requires longer active training horizons with exploratory babbling + `fly.sleep()` consolidation.

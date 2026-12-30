@@ -813,8 +813,8 @@ class VisionConfig:
     phi_max_hz: float = 5.0e5
     tau_lat_dark_ms: float = 16.0
     alpha_ca_lat: float = 0.90
-    tau_bump_ms: float = 6.0
-    tau_ref_ms: float = 80.0
+    tau_bump_ms: float = 8.5
+    tau_ref_ms: float = 85.0
     tau_ca_ms: float = 45.0
     g_qb_ns: float = 0.042
     k_ca_half: float = 0.65
@@ -1057,7 +1057,7 @@ class CompoundEyeVisionPort:
         self.u_threat_lp = torch.zeros((2, N_HEX_COLS), dtype=torch.float32, device=dev)
         self.u_lc6_slow = torch.zeros((2, N_HEX_COLS), dtype=torch.float32, device=dev)
         self._pc1_arousal_lp = torch.zeros((), dtype=torch.float32, device=dev)
-        self._last_tau_bump_t = torch.tensor(8.5, dtype=torch.float32, device=dev)
+        self._last_tau_bump_t = torch.tensor(float(self.cfg.tau_bump_ms), dtype=torch.float32, device=dev)
 
         # R1-R6 6-ommatidia superposition photoreceptors (2, 721, 6)
         sh6 = (2, N_HEX_COLS, 6)
@@ -1275,7 +1275,7 @@ class CompoundEyeVisionPort:
             getattr(self, k).copy_(snap)
         self.r_lpi_eq.copy_(self._r_lpi_eq_dark)
         self._refresh_chromatic_views()
-        self._last_tau_bump_t.fill_(8.5)
+        self._last_tau_bump_t.fill_(float(self.cfg.tau_bump_ms))
         self._gen.manual_seed(self.seed + 101)
 
     def state_dict_numpy(self) -> dict[str, np.ndarray]:
@@ -1322,7 +1322,11 @@ class CompoundEyeVisionPort:
                 self.v_dm9_y.copy_(self.v_dm9)
         if "is_yellow_col" in d:
             y_arr = np.asarray(d["is_yellow_col"], dtype=np.uint8).reshape(self.is_yellow_col.shape) != 0
-            self.is_yellow_col.copy_(torch.from_numpy(y_arr.copy()).to(device=self.device, dtype=torch.bool))
+            y_t = torch.from_numpy(y_arr.copy()).to(device=self.device, dtype=torch.bool)
+            if not torch.equal(y_t, self.is_yellow_col):
+                self._engine_cache_id = None
+                self._r18_cache = None
+            self.is_yellow_col.copy_(y_t)
             pale_m_t = (~self.is_yellow_col).to(dtype=torch.float32)
             self._pale_dm8_norm.copy_(torch.clamp(pale_m_t @ self.W_dm8.t(), min=1e-4))
         if "opp_chroma_eq" in d:
@@ -1334,7 +1338,7 @@ class CompoundEyeVisionPort:
         if "last_tau_bump_ms" in d:
             self._last_tau_bump_t.fill_(float(np.asarray(d["last_tau_bump_ms"]).reshape(-1)[0]))
         else:
-            self._last_tau_bump_t.fill_(8.5)
+            self._last_tau_bump_t.fill_(float(self.cfg.tau_bump_ms))
         if "rng_state" in d:
             rng_arr = np.asarray(d["rng_state"], dtype=np.uint8).reshape(-1).copy()
             rng_t = torch.from_numpy(rng_arr)
@@ -1671,11 +1675,13 @@ class CompoundEyeVisionPort:
         self.a_inac.add_((self.c_ca - self.a_inac) * (1.0 - math.exp(-dt / 380.0)))
         tau_lat = torch.clamp(cfg.tau_lat_dark_ms / (1.0 + cfg.alpha_ca_lat * self.c_ca), min=5.0, max=cfg.tau_lat_dark_ms)
         p_lat = 1.0 - torch.exp(-3.0 * dt / tau_lat)
-        # Ca2+ + inaC (eye-PKC) shortens quantum-bump duration ~5x (8.5 -> 1.7 ms) & NINAC speeds refractory recovery ~10x!
-        tau_bump = torch.clamp(8.5 / (1.0 + 1.1 * self.c_ca + 0.7 * self.a_inac), min=1.7, max=8.5)
+        # Ca2+ + inaC (eye-PKC) shortens quantum-bump duration ~5x (tau_bump_ms -> 0.2x) & NINAC speeds refractory recovery ~10x!
+        tau_bump0 = max(1.0, float(cfg.tau_bump_ms))
+        tau_ref0 = max(1.0, float(cfg.tau_ref_ms))
+        tau_bump = torch.clamp(tau_bump0 / (1.0 + 1.1 * self.c_ca + 0.7 * self.a_inac), min=0.2 * tau_bump0, max=tau_bump0)
         self._last_tau_bump_t.copy_(tau_bump.mean())
         p_bump = 1.0 - torch.exp(-dt / tau_bump)
-        tau_ref = torch.clamp(85.0 / (1.0 + 1.8 * self.c_ca + 1.4 * self.a_inac), min=8.5, max=85.0)
+        tau_ref = torch.clamp(tau_ref0 / (1.0 + 1.8 * self.c_ca + 1.4 * self.a_inac), min=0.1 * tau_ref0, max=tau_ref0)
         p_ref = 1.0 - torch.exp(-dt / tau_ref)
 
         f12 = self.q1 * p_lat
@@ -1760,9 +1766,11 @@ class CompoundEyeVisionPort:
         a_inac_ad = torch.cat([a_inac_om, self.a_inac_c[:, :, 4:6]], dim=-1)
         tau_lat_c = torch.clamp(cfg.tau_lat_dark_ms / (1.0 + cfg.alpha_ca_lat * c_ca_ad), min=5.0, max=cfg.tau_lat_dark_ms)
         p_lat_c = 1.0 - torch.exp(-3.0 * dt / tau_lat_c)
-        tau_bump_c = torch.clamp(8.5 / (1.0 + 1.1 * c_ca_ad + 0.7 * a_inac_ad), min=1.7, max=8.5)
+        tau_bump0_c = max(1.0, float(cfg.tau_bump_ms))
+        tau_ref0_c = max(1.0, float(cfg.tau_ref_ms))
+        tau_bump_c = torch.clamp(tau_bump0_c / (1.0 + 1.1 * c_ca_ad + 0.7 * a_inac_ad), min=0.2 * tau_bump0_c, max=tau_bump0_c)
         p_bump_c = 1.0 - torch.exp(-dt / tau_bump_c)
-        p_ref_c = 1.0 - torch.exp(-dt / torch.clamp(85.0 / (1.0 + 1.8 * c_ca_ad + 1.4 * a_inac_ad), min=8.5, max=85.0))
+        p_ref_c = 1.0 - torch.exp(-dt / torch.clamp(tau_ref0_c / (1.0 + 1.8 * c_ca_ad + 1.4 * a_inac_ad), min=0.1 * tau_ref0_c, max=tau_ref0_c))
 
         c12 = self.q1_c * p_lat_c
         c23 = self.q2_c * p_lat_c
@@ -2940,8 +2948,8 @@ class CompoundEyeVisionPort:
             dr_eye_neg = F.relu(-dr_t.mean(dim=1, keepdim=True))
 
             sp_on = F.relu(r_hist - r_surr - 0.036)
-            # Strong-surround small-spot edge contrast (zero on uniform screens and wide bright backgrounds, active on localized targets)
-            sp_spot = F.relu(r_hist - 1.45 * r_surr - 0.060)
+            # Strong-surround OFF-center dark-spot edge contrast for strictly OFF L2/L3 (Joesch et al. 2010)
+            sp_spot_off = F.relu(r_surr - 1.45 * r_hist - 0.060)
             tm_on = F.relu(dr_t - dr_eye_pos - 0.038)
             on_c = (1.65 * sp_on + 0.90 * tm_on).reshape(-1)
 
@@ -2988,16 +2996,16 @@ class CompoundEyeVisionPort:
                 o_fcol = cache["orphan_lam_fcol"]
                 on_l = on_c.index_select(0, o_fcol)
                 off_l = off_c.index_select(0, o_fcol)
-                spot_l = sp_spot.reshape(-1).index_select(0, o_fcol)
+                spot_off_l = sp_spot_off.reshape(-1).index_select(0, o_fcol)
                 tm_on_l = tm_on.reshape(-1).index_select(0, o_fcol)
                 w_miss = cache["lam_w_miss"]
 
                 ge_l1 = (init_mult * 0.30 * cache["lam_lawf_base"]) * torch.clamp(1.0 - 8.5 * on_l, 0.0, 1.0)
                 gi_l1 = (3.00 * self.cfg.orphan_lamina_ort_ns) * w_miss * on_l
 
-                ge_l23 = 5.20 * off_l + 5.50 * spot_l
+                ge_l23 = 5.20 * off_l + 5.50 * spot_off_l
                 gi_l23 = torch.clamp(
-                    0.12 + 0.65 * w_miss * tm_on_l - 0.12 * torch.clamp(6.0 * (off_l + spot_l), 0.0, 1.0),
+                    0.12 + 0.65 * w_miss * tm_on_l - 0.12 * torch.clamp(6.0 * (off_l + spot_off_l), 0.0, 1.0),
                     min=0.0,
                 )
 

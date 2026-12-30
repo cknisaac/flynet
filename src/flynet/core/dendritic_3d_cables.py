@@ -1858,6 +1858,11 @@ class MultiBranchDendriticTree:
                 f"MultiBranchDendriticTree branch count mismatch: "
                 f"state has {saved_b}, tree has {self.n_branches}"
             )
+        if (not is_legacy_4b) and "topology" in state and str(state["topology"]).lower() != str(self.topology).lower():
+            raise ValueError(
+                f"MultiBranchDendriticTree topology mismatch: "
+                f"state has {state['topology']!r}, tree has {self.topology!r}"
+            )
         if "enable_nmda" in state:
             self.enable_nmda = bool(state["enable_nmda"])
 

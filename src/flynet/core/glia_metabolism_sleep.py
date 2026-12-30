@@ -544,7 +544,6 @@ def _discover_sleep_circuit_indices(
             ct = cts[i]
             if ct.startswith(("ExR2", "ExR3")):
                 exr1_list.append(i)
-                dfb_list.append(i)
             elif ct.startswith("ER6"):
                 dfb_list.append(i)
                 er5_list.append(i)
@@ -1249,26 +1248,18 @@ class GliaMetabolismSleepEngine:
         a_eff = self._syncytium_adj_base * (1.0 - float(p["eg_barrier_eta"]) * eg_pair).clamp_min(0.05)
         l_eg = a_eff - torch.diag(a_eff.sum(dim=1))
 
-        # 2b. Astrocyte-like Glia (ALG): Michaelis-Menten Eaat1 (Glu) & Gat (GABA) clearance + spillover
-        glu_uptake = (
-            float(p["eaat1_vmax_ms"])
-            * f_alg
-            * eaat1_s
-            * pump_intact_reg
-            * sleep_mult_t
-            * (self.alg_glu_ext / (0.40 + self.alg_glu_ext))
-        )
-        gaba_uptake = (
-            float(p["gat_vmax_ms"])
-            * f_alg
-            * gat_s
-            * pump_intact_reg
-            * sleep_mult_t
-            * (self.alg_gaba_ext / (0.45 + self.alg_gaba_ext))
-        )
+        # 2b. Astrocyte-like Glia (ALG): unconditionally positive exponential-split Michaelis-Menten Eaat1/Gat clearance + spillover
         d_nt_dt = float(p["d_nt_diff_ms"]) * dt_ms
-        d_glu = (float(p["k_rel_glu_ms"]) * glu_reg - glu_uptake) * dt_ms + d_nt_dt * torch.mv(l_eg, self.alg_glu_ext)
-        d_gaba = (float(p["k_rel_gaba_ms"]) * gaba_reg - gaba_uptake) * dt_ms + d_nt_dt * torch.mv(l_eg, self.alg_gaba_ext)
+        k_glu_clear = float(p["eaat1_vmax_ms"]) * f_alg * eaat1_s * pump_intact_reg * sleep_mult_t / (0.40 + self.alg_glu_ext)
+        k_gaba_clear = float(p["gat_vmax_ms"]) * f_alg * gat_s * pump_intact_reg * sleep_mult_t / (0.45 + self.alg_gaba_ext)
+        glu_prev = self.alg_glu_ext.clone()
+        gaba_prev = self.alg_gaba_ext.clone()
+        self.alg_glu_ext.mul_(torch.exp(-k_glu_clear * dt_ms))
+        self.alg_gaba_ext.mul_(torch.exp(-k_gaba_clear * dt_ms))
+        glu_uptake = (glu_prev - self.alg_glu_ext) / dt_ms
+        gaba_uptake = (gaba_prev - self.alg_gaba_ext) / dt_ms
+        d_glu = (float(p["k_rel_glu_ms"]) * glu_reg) * dt_ms + d_nt_dt * torch.mv(l_eg, self.alg_glu_ext)
+        d_gaba = (float(p["k_rel_gaba_ms"]) * gaba_reg) * dt_ms + d_nt_dt * torch.mv(l_eg, self.alg_gaba_ext)
         self.alg_glu_ext.add_(d_glu).clamp_(0.0, 8.0)
         self.alg_gaba_ext.add_(d_gaba).clamp_(0.0, 8.0)
 
@@ -1880,10 +1871,9 @@ class GliaMetabolismSleepEngine:
         if (not self._cg_disabled) and self.device.type == "cuda":
             if self._cg_pre is None or self._cg_eng is not eng:
                 use_cg = self._capture_cuda_graphs(eng)
-                if use_cg:
-                    # Restore live write_scale=1.0 values after capture
-                    self._glia_pre_in_gpu.copy_(pre_c, non_blocking=True)
-                    self._glia_post_in_gpu.copy_(post_c, non_blocking=True)
+                # Always restore live write_scale=1.0 values even if capture fell back to eager
+                self._glia_pre_in_gpu.copy_(pre_c, non_blocking=True)
+                self._glia_post_in_gpu.copy_(post_c, non_blocking=True)
             else:
                 use_cg = True
 

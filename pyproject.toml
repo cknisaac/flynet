@@ -46,3 +46,6 @@ flynet-setup = "flynet.data.loader:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]

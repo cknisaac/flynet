@@ -52,6 +52,7 @@ class SensorimotorSession:
         step_ms: int = 5,
         plasticity: bool = True,
         enable_lal_dn_plasticity: bool = True,
+        enable_opponent_z_wait: bool = False,
         exploration_babble_ns: float = 0.0,
         switch_cfg: ExternalSwitchConfig | None = None,
     ) -> None:
@@ -64,14 +65,15 @@ class SensorimotorSession:
             step_ms=step_ms,
             plasticity=plasticity,
             enable_lal_dn_plasticity=enable_lal_dn_plasticity,
+            enable_opponent_z_wait=enable_opponent_z_wait,
             exploration_babble_ns=exploration_babble_ns,
         )
         self.step_ms = int(step_ms)
         self.switch_cfg = switch_cfg
         self._sw_state: dict[str, bool] = {l: False for l in LEG_NAMES_6}
 
-    def reset(self) -> None:
-        self.fly.reset()
+    def reset(self, *, reset_plasticity_weights: bool = False) -> None:
+        self.fly.reset(reset_plasticity_weights=reset_plasticity_weights)
         self._sw_state = {l: False for l in LEG_NAMES_6}
 
     def step(
@@ -150,8 +152,13 @@ class GymSensorimotorEnv:
         self.frame_shape = frame_shape
         self.last_obs: SensorimotorSnapshot | None = None
 
-    def reset(self, *, seed: int | None = None) -> tuple[dict[str, float], dict[str, Any]]:
-        self.session.reset()
+    def reset(
+        self,
+        *,
+        seed: int | None = None,
+        reset_plasticity_weights: bool = False,
+    ) -> tuple[dict[str, float], dict[str, Any]]:
+        self.session.reset(reset_plasticity_weights=reset_plasticity_weights)
         snap = self.session.step(np.zeros(self.frame_shape, dtype=np.uint8))
         self.last_obs = snap
         return {l: lp.ti_flex_force_uN for l, lp in snap.leg_physiology.items()}, {"sim_time_ms": snap.sim_time_ms}

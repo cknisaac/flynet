@@ -528,7 +528,7 @@ class DirectDNNeuralInterfacePort:
         mn_spikes: Any | None = None,
         inject_proprioception: bool = False,
     ) -> MotorOutput:
-        if isinstance(spikes, np.ndarray) and spikes.ndim == 2:
+        if spikes is not None and getattr(spikes, "ndim", 0) == 2:
             out = self._last_output
             for t in range(spikes.shape[0]):
                 out = self.step_1ms(spikes[t])
@@ -612,6 +612,8 @@ class DirectDNNeuralInterfacePort:
             self._ant_angles_rad.fill(0.0)
             self._ant_theta_slow.fill(0.0)
             self._ant_theta_fast.fill(0.0)
+        for ch in self._custom_channels.values():
+            ch.rate_hz = 0.0
         if "custom_keys" in d and "custom_rates" in d:
             ckeys = [str(k) for k in np.asarray(d["custom_keys"]).ravel()]
             cvals = np.asarray(d["custom_rates"], dtype=np.float64).ravel()

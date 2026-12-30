@@ -16,7 +16,7 @@ Implements `WorldAndNaturalRLPort` (v2.0):
        with Zhang et al. (*Nat. Commun.* 2019) morphometric `A > B` asymmetry (`w_A = 1.80 > w_B = 1.00`),
        sharing the exact Couto et al. (2005) / Task et al. (2022) `OLFACTORY_SENSILLA_MAP` with
        `SubMsHHEphapticSolver` (`at1` `DA1` solitary!).
-     - Built-in dictionary of **42 biological odorant profiles** (`DoOR 2.0` + deorphanized `Ir`/`Amt`/
+     - Built-in dictionary of **44 biological odorant profiles** (`DoOR 2.0` + deorphanized `Ir`/`Amt`/
        pheromone ligands) covering **100% (`53/53`)** of MaleCNS olfactory glomeruli.
   2. **5-Organ 8-Chemical Somatotopic Gustation, Contact Pheromones (`ppk23/ppk25`) & Modality-Partitioned RL**:
      - Routes 8 chemical tastants (`sugar, water, salt_mM` biphasic, `bitter`, `sour_acid`,
@@ -130,7 +130,7 @@ GLOM_SPONTANEOUS_HZ: dict[str, float] = {
     "DP1l": 6.0, "DP1m": 7.5, "VC5": 5.5,
 }
 
-# 42 Literature-Verified Biological Odorant Profiles (DoOR 2.0 Münch & Galizia 2016; Hallem & Carlson 2006;
+# 44 Literature-Verified Biological Odorant Profiles (DoOR 2.0 Münch & Galizia 2016; Hallem & Carlson 2006;
 # Silbering et al. 2011; Ronderos et al. 2014; Dweck et al. 2015; Vulpe et al. 2021; Task et al. 2022)
 # Covers 100% (53 / 53) of MaleCNS olfactory glomeruli!
 BIOLOGICAL_ODOR_PROFILES: dict[str, dict[str, float]] = {
@@ -1506,9 +1506,6 @@ class WorldAndNaturalRLPort:
         else:
             self._tactile_adapt *= math.exp(-1.0 / c.tactile_tau_adapt_ms)
 
-        if head_dust > 1e-4 and len(b["bm_eye_head"]) > 0:
-            engine.add_external_conductance(b["bm_eye_head"], g_exc_nS=float(c.tactile_g_exc_max_ns * min(1.0, head_dust)))
-
         return {
             "g_vp1d_dry_nS": g_vp1d,
             "g_vp1l_moist_nS": g_vp1l,
@@ -1622,7 +1619,13 @@ class WorldAndNaturalRLPort:
         if td > 1e-4 and b["bm_notum"].size > 0:
             engine.add_external_conductance(b["bm_notum"], g_exc_nS=float(c.tactile_g_exc_max_ns * td))
         if wd > 1e-4 and b["bm_wing_margin"].size > 0:
-            engine.add_external_conductance(b["bm_wing_margin"], g_exc_nS=float(c.tactile_g_exc_max_ns * wd))
+            wing_bm = (
+                np.setdiff1d(b["bm_wing_margin"], b["grn_wing"], assume_unique=True)
+                if b["grn_wing"].size > 0
+                else b["bm_wing_margin"]
+            )
+            if wing_bm.size > 0:
+                engine.add_external_conductance(wing_bm, g_exc_nS=float(c.tactile_g_exc_max_ns * wd))
 
         # Escape DNs (DNp01/02/04/11) are driven strictly via mechanosensory/visual -> DN CSR pathways.
         g_esc = 0.0

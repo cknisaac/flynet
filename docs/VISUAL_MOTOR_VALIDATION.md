@@ -56,7 +56,7 @@ Generated deterministically by `python experiments/phase3_visual_motor/run_visua
 
 ---
 
-## 3. 6-Hour Goal Run — Block 2 Fix: `fast_75k` Accessory Calyx VPN Disinhibition
+## 4. 6-Hour Goal Run — Block 2 Fix: `fast_75k` Accessory Calyx VPN Disinhibition
 
 - **Root Cause Found:** In `flynet_malecns_em_vpn_29ch_v2.npz`, `aMe12` (`n=6`, top `KCg-d` input) had `W_opt_pos = 0` and `W_opt_neg = [('Dm9', 0.985), ('R8p', 0.471), ('R7p', 0.129)]`; `aMe26`, `MeVP41`, and `LoVP42` were similarly dominated by hyperpolarizing `Dm8a/Dm8b/Dm9` (`opt_sign = -1.0`). Previously `vision.py` discarded negative deflections (`cd_now < r_cd_eq`).
 - **Biophysical Fix (`src/flynet/inputs/vision.py`):** Added `cd_drop_col = F.relu(r_cd_eq - cd_now - db)` scaled by `W_cd_neg` **scoped strictly to `is_calyx_vpn`** (zero KC bypasses, zero perturbation to `MeTu`/`LC4`/`LPLC2`).
@@ -70,16 +70,16 @@ Generated deterministically by `python experiments/phase3_visual_motor/run_visua
 
 ---
 
-## 4. `full_malecns` Route A Optic-Lobe Selectivity Fixes (Zero VPN/KC Bypasses)
+## 5. `full_malecns` Route A Optic-Lobe Selectivity Fixes (Zero VPN/KC Bypasses)
 
-### 4.1 Root Causes Identified & Peripheral Biological Fixes
+### 5.1 Root Causes Identified & Peripheral Biological Fixes
 1. **1-to-1 Columnar `L1 -> M1/M5` 3D-Dendrite Split (`src/flynet/core/dendritic_3d_cables.py`):**
-   - Under `enable_3d_dendrites=True`, single-column lamina monopolar `L1` axons were previously hashed onto only `1` of `8` branches (`25%` coverage), saturating that tuft at `E_Cl` while leaving `75%` of `Tm3`/`Mi1` branches un-inhibited (`Tm3 = -36.6 mV` on `blank_frame(16)`).
+   - Under `enable_3d_dendrites=True`, single-column lamina monopolar `L1` axons were previously hashed onto only `1` of `4` proximal shafts (`P0..P3`, `25%` coverage in `4P+4D`), saturating that tuft at `E_Cl` while leaving `75%` of proximal shafts un-inhibited (`Tm3 = -36.6 mV` on `blank_frame(16)`).
    - Splitting strictly `L1` inhibitory synapses (`m_l1_col_inh`) evenly across proximal shafts `P0..P_{k_p-1}` (leaving multi-columnar `Li`/`LPi` and `T4/T5` 3-zone serial routing untouched) brought blank `Tm3` straight down to `-50.9 mV`, matching point-dendrite baseline (`-50.8 mV`), with zero impact on `lite_6k`/`fast_75k` and `< 1,200 MB` VRAM.
 2. **Intra-Eye `Lai/Am` Surround + Flash-Blanked Temporal Weber Contrast (`src/flynet/inputs/vision.py`):**
-   - Replaced signed eye-mean subtraction (which turned the static inner disc of `receding_disc` into a spurious OFF transient) with unilateral `F.relu(±dr_t.mean())` flash blanking, a strong-surround localized small-spot contrast term (`sp_spot = F.relu(r_hist - 1.45 * r_surr - 0.060)`, `0.0` on blank/receding), pure OFF `L2/L3` drive (`ge_l23 = 5.20 * off_l + 5.50 * spot_l`), and connectome-density-normalized `Lawf1/2 -> L1` resting tone (`ge_l1 = init_mult * 0.30 * lam_lawf_base`). Zero Route B changes; zero new dynamic state tensors (`0.0` checkpoint drift).
+   - Replaced signed eye-mean subtraction (which turned the static inner disc of `receding_disc` into a spurious OFF transient) with unilateral `F.relu(±dr_t.mean())` flash blanking, a strong-surround localized dark-spot contrast term (`sp_spot_off = F.relu(r_surr - 1.45 * r_hist - 0.060)`, `0.0` on blank/uniform frames; updated in the two-pass biological audit from the earlier ON-center `sp_spot` term so strictly OFF `L2/L3` only fire to dark decrements), pure OFF `L2/L3` drive (`ge_l23 = 5.20 * off_l + 5.50 * spot_off_l`), and connectome-density-normalized `Lawf1/2 -> L1` resting tone (`ge_l1 = init_mult * 0.30 * lam_lawf_base`). Zero Route B changes; zero new dynamic state tensors (`0.0` checkpoint drift).
 
-### 4.2 Before / After `full_malecns` Phase 3 Validation (Retinal Pixels Only, CUDA)
+### 5.2 Before / After `full_malecns` Phase 3 Validation (Retinal Pixels Only, CUDA)
 
 Artifact: [`experiments/results/phase3_visual_motor/visual_motor_validation.json`](../experiments/results/phase3_visual_motor/visual_motor_validation.json) (re-evaluated via `experiments/phase3_visual_motor/run_visual_motor_validation.py --presets full_malecns`).
 

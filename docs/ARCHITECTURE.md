@@ -19,9 +19,9 @@ flowchart LR
         G["5-Organ Taste / Pheromones / Natural RL & 3-State Opto + Pharmacology"]
     end
 
-    subgraph BRAIN["MaleCNS v1.0 Brain (SCHEMA v4, Individuality + Sex Overlay)"]
+    subgraph BRAIN["MaleCNS v1.0 Brain (SCHEMA v5, Individuality + Sex Overlay)"]
         OL["Graded & Spiking Optic Lobe (93,493 cells, 4-Layer LPi GluCla, LC11/15/18, HS/VS EC)"]
-        MB["5-Zone MB (4,064 KCs, 51,085 KC->MBON, MVP2 Gating, FBN RPE, LTM/ARM Triage) + LH"]
+        MB["15-Comp MB (4,064 KCs, 51,085 KC->MBON, MVP2 Gating, FBN RPE, LTM/ARM Triage) + LH"]
         CX["CX 4-Cue Compass -> PFNd/v-hDeltaB, FC2 Homing, PFL2/PFL3 -> LAL010 -> DNa02/03"]
         PHYS["3-Comp Viscera, SEZ CPG, EE/Toll-IMD/Nemuri/JH-20E, 4-Glia/ER5 Sleep, 3D Spatial NM"]
     end
@@ -56,15 +56,15 @@ flowchart LR
 
 ---
 
-## 2. Single-Animal `MaleCNS v1.0` Connectome (`SCHEMA v4`)
+## 2. Single-Animal `MaleCNS v1.0` Connectome (`SCHEMA v5`)
 
-`FlyNet` builds directly on the intact single-specimen **`Janelia MaleCNS v1.0`** connectome (`CACHE_SCHEMA_VERSION = 4`), eliminating cross-specimen neck stitching while recovering critical weak synapses and exact cell-by-cell E/I balance:
+`FlyNet` builds directly on the intact single-specimen **`Janelia MaleCNS v1.0`** connectome (`CACHE_SCHEMA_VERSION = 5`), eliminating cross-specimen neck stitching while recovering critical weak synapses and exact cell-by-cell E/I balance (see §12 for `v1.5.1` delta details):
 
-| Anatomical / Compiler Metric | `full_malecns` (`SCHEMA v4`) |
+| Anatomical / Compiler Metric | `full_malecns` (`SCHEMA v5`) |
 | :--- | ---: |
 | Total traced neurons | `164,587` (`92,399` graded / `72,534` spiking) |
-| Chemical CSR entries (`w_tri_nnz`, `P5+` weak-edge rescue) | `7,733,297` |
-| Dedicated photoreceptor `Ort` companion CSR (`w_ort_nnz`, `τ = 1.6 ms`) | `64,813` |
+| Chemical CSR entries (`w_tri_nnz`, `P5+` weak-edge rescue) | `6,901,264` |
+| Dedicated photoreceptor `Ort` companion CSR (`w_ort_nnz`, `τ = 1.6 ms`) | `64,804` |
 | Plastic `KC → MBON` edges (`km_plastic_edges`) | `51,085` |
 | Axo-axonic `KC → DAN` edges (`w_kc_dan_nnz`) | `64,183` |
 | `DAN → KC` / `DAN → MBON` / `DAN ↔ DAN` edges | `21,598` / `2,215` / `212` |
@@ -72,14 +72,14 @@ flowchart LR
 | Intact `DN` / `AN` / Sensory Ascending (`DN → VNC` edges) | `1,314` / `1,846` / `533` (`104,950` edges, mean `3.739 ms`) |
 | Per-cell, per-NT E/I conductance conservation (`ei_conservation_log_mae`) | `0.0278` (`~10×` lower E/I error vs uniform scaling) |
 | Median polyadic presynaptic fanout (`median_poly_fanout`) | `6.90` postsynaptic sites per T-bar |
-| Expanded `ShakB` gap junctions (dendritic ohmic / SIZ ohmic / rectifying) | `52,618` / `110` / `403` |
+| Expanded `ShakB` gap junctions (dendritic ohmic / SIZ ohmic / rectifying) | `49,448` / `140` / `7` |
 
 ### `P5+` Weak-Edge Rescue & Per-Cell / Per-NT Conductance Conservation
-- Rather than truncating all low-count edges globally, `SCHEMA v4` applies a **`P5+` weak-edge rescue policy** preserving functionally critical sparse projections (notably `51,085` `KC → MBON` and `64,183` `KC → DAN` Mushroom Body pathways) while bounding `w_tri_nnz` to `7.73M`.
+- Rather than truncating all low-count edges globally, `SCHEMA v5` applies a **`P5+` weak-edge rescue policy** preserving functionally critical sparse projections (notably `51,085` `KC → MBON` and `64,183` `KC → DAN` Mushroom Body pathways) while bounding `w_tri_nnz` to `6.90M`.
 - Unresolved sub-threshold synapse weight is restored via asymmetric per-neuron, per-neurotransmitter multipliers `kappa_cons_{exc, gaba, glucl}` clamped to `[1.0, 2.5]`, conserving each cell's true E/I conductance ratio (`ei_conservation_log_mae = 0.028`).
 
 ### Expanded `ShakB` Electrical Gap-Junction Atlas
-- Includes `1,296` VNC leg motor-neuron electrical pairs, desynchronizing `DLMn` flight motor-neuron pairs (Hürkey et al., *Nature* 2023), optic-lobe wide-field `VS`/`HS`/`DCH`/`VCH`/`V1` networks, `T4`/`T5` local motion layers, Central Complex `EPG`/`Δ7` ring coupling, and Giant Fiber `DNp01 → TTMn/PSI` rectifying `ShakB(N+16)/ShakB(L)` junctions.
+- Includes desynchronizing `DLMn` flight motor-neuron pairs (Hürkey et al., *Nature* 2023), optic-lobe wide-field `VS`/`HS`/`DCH`/`VCH`/`V1` networks, `T4`/`T5` local motion layers, Central Complex `EPG`/`Δ7` ring coupling, and Giant Fiber `DNp01 → TTMn/PSI` rectifying `ShakB(N+16)/ShakB(L)` junctions (synthetic `1,296` VNC leg MN electrical pairs removed in `v1.5.1`).
 - Executed via compact COO edge buffers (`_gap_d_row`, `_gap_d_col`, `_gap_d_val`) with `index_add_` (`~9.65×` faster on CUDA than `164k × 164k` cuSPARSE SpMV while matching CSR within `<= 1e-3`).
 
 ---
@@ -93,7 +93,7 @@ flowchart LR
 | :--- | ---: | :--- |
 | **Fast `nAChR`** (`Dα1–4/Dβ1–3`) | `2.0 ms` | Fast depolarizing `Na+/K+` (`0 mV`), dominant on Giant Fiber & rapid sensory relays |
 | **Slow `Ca2+`-permeable `nAChR`** (`Dα5–7`) | `8.5 ms` | Prolonged cholinergic envelope (`0 mV`) with fractional postsynaptic `Ca2+` influx (`ca_frac_ach`) |
-| **Photoreceptor `Ort` (`HisCl1`)** | `1.6 ms` | Dedicated companion CSR (`w_ort_gpu`, `64,813` edges on `full_malecns`), decoupled from `7.5 ms` `Rdl` and spared by picrotoxin |
+| **Photoreceptor `Ort` (`HisCl1`)** | `1.6 ms` | Dedicated companion CSR (`w_ort_gpu`, `64,804` edges on `full_malecns`), decoupled from `7.5 ms` `Rdl` and spared by picrotoxin |
 | **`Rdl` `GABA_A`** | `7.5 ms` | Fast shunting/hyperpolarizing `Cl-` conductance (live `KCC`-regulated `E_Cl ≈ -70 mV`) |
 | **`GluClα`** | `12.0 ms` | Inhibitory insect CNS glutamate-gated `Cl-` channel (`E_Cl ≈ -74 mV`, lower picrotoxin affinity `IC50 = 40 µM`) |
 
@@ -261,7 +261,7 @@ When using `body="mujoco_treadmill"` or `body="mujoco_terrain"` (`mujoco_body.py
 ## 11. Additive `schema_version = 2` Checkpoints & Win32-Safe GPU Acceleration
 
 ### Additive `schema_version = 2` `.npz` Checkpoint Contract (`0.0` Drift)
-- `FlyNet.save(path, compressed=False)` writes strictly numeric/UTF-8 NumPy arrays guaranteed to load under `np.load(..., allow_pickle=False)` with `meta__schema_version = 2`, `meta__flynet_version = "1.5.0"`, and `meta__sex` (`"male"` or `"female"`).
+- `FlyNet.save(path, compressed=False)` writes strictly numeric/UTF-8 NumPy arrays guaranteed to load under `np.load(..., allow_pickle=False)` with `meta__schema_version = 2`, `meta__flynet_version = "1.5.1"`, and `meta__sex` (`"male"` or `"female"`).
 - **Complete State Coverage & Additive `v1.4.0` / `v1.5.0` Extensions**:
   - Preserves all core namespaces (`meta__*`, `eng_t__*` / `eng_ext__*` / `eng_rng__*`, `dend_m/t__*`, dynamic-only `mb_m/b__*`, `pan_m/p__*`, `glia_m/t__*`, `visc_m/t__*`, `pep_m/t__*`, `pharm__*`, `hh_m/t__*`, all 5 input ports `in_*`, and `out_body__`).
   - **`ind__*` (`108 B` Cross-Seed Individuality)**: Stores `ind__seed`, `ind__cfg_version`, and `ind__cfg__*`; on `fly.load(...)`, any seed/config mismatch deterministically regenerates the exact individualized connectome/biophysics and refreshes derived engine/glia/peptide caches *before* restoring dynamic tensors.

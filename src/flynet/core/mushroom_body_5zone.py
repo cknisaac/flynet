@@ -532,7 +532,7 @@ DAN_COMPARTMENT_WEIGHTS: Final[dict[str, tuple[tuple[int, float], ...]]] = {
     "PPL104": ((7, 1.0),),                 # alpha'3
     "PPL105": ((6, 0.5), (11, 0.5)),       # alpha'2 / alpha2 (identical L/R)
     "PPL106": ((12, 1.0),),                # alpha3
-    "PPL107": ((8, 0.5), (5, 0.5)),        # beta'1 / alpha'1
+    "PPL107": (),                          # non-canonical DAN (zero beta'1/alpha'1 bleed; Li 2020)
     "PPL108": ((0, 0.5), (1, 0.5)),        # gamma1 / gamma2
     "PPL201": (),                          # calyx / LH (no lobe compartment bleed)
     "PPL202": (),                          # calyx / LH
@@ -586,8 +586,9 @@ DDAT_KM_BY_REGION: Final[tuple[float, float, float]] = (0.25, 0.23, 0.24)
 # Adult D. melanogaster MB FSCV dDAT clearance Vmax: 0.12-0.19 uM/s (mean 0.15 uM/s; Shin, Copeland & Venton, Anal. Chem. 2020)
 DDAT_VMAX_BY_REGION: Final[tuple[float, float, float]] = (0.18, 0.12, 0.15)
 
+# Adult D. melanogaster MB Nos RNA-Seq (Aso et al., eLife 2019): PAM07/08/12 lack strong NOS expression.
 NOS_STRONG_DANS: Final[frozenset[str]] = frozenset({
-    "PAM01", "PAM02", "PAM07", "PAM08", "PAM12", "PAM15", "PPL101", "PPL103",
+    "PAM01", "PAM02", "PAM15", "PPL101", "PPL103",
 })
 NOS_MODERATE_DANS: Final[frozenset[str]] = frozenset({
     "PAM05", "PAM06", "PAM13", "PAM14", "PPL102",
@@ -1931,12 +1932,11 @@ class MushroomBody5Zone(nn.Module):
         self.recall_gate_mbon.copy_(k_surp / (k_surp + da_surp))
 
         # 6. Pagani et al. (Cell 2009) Nuclear Csw/SHP2 -> pERK -> CREB -> Orb2A Spacing Effect
-        #    Strictly local per-KC compartmental DA (zero global nuclear DA broadcast!).
-        cam_max_kc = self.kc_zone_cam.max(dim=1).values
-        rcam_kc = cam_max_kc / (cam_max_kc + 0.35)
-        da_trial_kc = self.c_da_kc.max(dim=1).values
-        d1_kc = (da_trial_kc * da_trial_kc) / (da_trial_kc * da_trial_kc + float(p["ec50_d1_uM"]) ** 2)
-        i_trial_kc = rcam_kc * d1_kc  # Active CS+US coincidence load per KC
+        #    Strictly per-compartment KC Ca2+ * D1 DA coincidence (zero cross-compartment broadcast!).
+        rcam_15 = self.kc_zone_cam / (self.kc_zone_cam + 0.35)
+        da_sq = self.c_da_kc * self.c_da_kc
+        d1_15 = da_sq / (da_sq + float(p["ec50_d1_uM"]) ** 2)
+        i_trial_kc = (rcam_15 * d1_15).max(dim=1).values  # Active same-compartment CS+US coincidence load per KC
         # Waking CS+US tags participating KCs for Stage-3 8 Hz sleep replay reactivation (Dag et al. eLife 2019; Tainton-Heap 2021)
         if int(sleep_stage) == 3:
             pass
@@ -2003,13 +2003,13 @@ class MushroomBody5Zone(nn.Module):
         self.kc_orb2a_seed.copy_(torch.maximum(self.kc_orb2a_seed * self.q_creb, orb2a_target))
 
         # Live MP1 (PPL101) activity-gated consolidation switch (zero hardcoded 0.15 Hz wall-clock sine injection!)
-        mean_spaced_t = (spaced_raw * self.kc_is_orb2_f).max() if self.n_kc > 0 else cam_max_kc.new_zeros(())
+        mean_spaced_t = (spaced_raw * self.kc_is_orb2_f).max() if self.n_kc > 0 else self.kc_zone_cam.new_zeros(())
         if self.n_dan > 0:
             mp1_cnt = self.dan_mp1_mask.sum().clamp_min(1.0)
             mp1_hz_t = (self.dan_rate_hz * self.dan_mp1_mask).sum() / mp1_cnt
             mp1_act_t = torch.clamp((mp1_hz_t - 4.0) / 14.0, 0.0, 1.0)
         else:
-            mp1_act_t = cam_max_kc.new_zeros(())
+            mp1_act_t = self.kc_zone_cam.new_zeros(())
         self._mp1_osc_gate_t.copy_(mean_spaced_t * mp1_act_t * g_metab)
 
         # NOS+ DAN -> NO -> sGC -> cGMP
