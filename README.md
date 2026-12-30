@@ -4,7 +4,7 @@
 
 You can plug **any sensory input** (camera frames, game screens, stereo audio, smells, wind, temperature, humidity, touch, and natural sugar or bitter feedback) into **any motor output** (walking on a virtual floating ball, roaming freely or flying in 3D, raw leg movement, custom brain outputs, or a `Gymnasium` environment) — with **zero external AI decoders, zero backpropagation, and zero hardcoded shortcuts**. Instead, the fly senses the world and learns by reshaping real connections inside its own nervous system!
 
-> Looking for a downstream experiment built on top of FlyNet? Check out **[FlyNet - Mania](https://github.com/cknisaac/flynetmania)** (where the fly plays *osu!mania 4K*).
+> Looking for a downstream experiment built on top of FlyNet? Check out **[FlyNet - Mania](https://github.com/cknisaac/flynetmania)** (where the fly plays *osu!mania 4K*) - still a wip! :)
 
 This project was done in collaboration with a close friend Neon^.
 
