@@ -125,3 +125,21 @@ Generated deterministically from `experiments/goal_6h/block2_fullscale_learning.
 1. **Cross-scale double dissociation verified:** All 3 presets (`lite_6k`, `fast_75k`, `full_malecns`) run in `2.2–3.3 GB` VRAM on RTX 3080 and exhibit clean `FoxP` KO vs `KC→MBON` dissociation with zero `3-IY` or frozen drift.
 2. **Spaced (`0.35 s`) vs Massed sleep effect (`d = -5.23`):** Over a short `0.35 s` sleep bout, `DEEP_PES` SHY multiplicative downscaling (`apply_shy_sleep_downscaling`) gently renormalizes weak un-consolidated wake potentiation toward `1.0` *before* multi-minute `Orb2` prion stabilization dominates.
 3. **Site 3 (`Circuit 7`) moves cleanly but requires longer horizons:** `lal_mult` moved consistently (`d = +2.33` vs 0) strictly via local pre×post eligibility × endogenous `PAM − PPL1`, but over a `~270 ms` horizon `mean |Δm| < 1e-6`, leaving `Task 5` (`-0.010 µN`) and `Task 9` (`-0.061 µN`) unchanged — confirming that arbitrary two-stimulus → two-leg operant routing requires much longer active exploration horizons where unilateral DNs fire differentially rather than artificial shortcuts.
+
+---
+
+## 6. Universal Cross-Game `mAChR-A` & Action-Receipt Reafference Upgrade (`v1.5.1`)
+
+Implemented universally across all games and any number of keys/effectors (zero hardcoded 4-lane pools; zero backprop or external ML readouts):
+
+1. **Restored `mAChR-A` Slow Metabotropic Excitation (`τ = 250 ms`, `src/flynet/core/flycellatlas_biophysics.py`):**
+   - `Central_Excitatory_Relay` (`family_id=12`): `alpha_machra = 0.22` (was `0.10`)
+   - `CX_Compass_Steering` (`family_id=14`): `alpha_machra = 0.16` (was `0.00`)
+   - `Descending_Neuron` (`family_id=16`): `alpha_machra = 0.24` (was `0.00`)
+   - `Head_Motor_Neuron` (`family_id=17`): `alpha_machra = 0.14` (was `0.00`)
+   - Uses `MaleCNSEngine`'s existing `r_machra` dynamics so learned `MBON → LAL/SMP/VES/CRE/PS → DN` votes persist long enough to recruit descending spikes.
+2. **Universal Per-DN & Per-MN 2-Stage `85 ms` Action-Receipt Reafference (`src/flynet/core/pan_cns_plasticity.py`):**
+   - Expanded `Circuit 7` (`enable_lal_dn_plasticity=True` opt-in on `FlyNet(...)`, **OFF by default**) to all real excitatory `MBON/PFL/LAL/SMP/VES/CRE/PS/AVLP/PVLP/PLP/AOTU/VPN → DN` edges.
+   - Replaced flat pre×post trace with a 2-stage `85 ms` alpha action-receipt cascade (`lal_cmd_post → lal_reaff_post → lal_z_act` on every individual DN; matching `op_cmd_post`/`op_reaff_post`/`op_z_act` and `op_cmd_mn`/`op_reaff_mn` on VNC `Circuit 6`). Under **strictly 1-channel global reward**, acted synapses potentiate (`z_act`) while unacted synapses undergo opponent depression (`z_wait`, `lal_wait_opp_gain = 0.35`, `op_wait_opp_gain = 0.25`).
+   - Added hemisphere-local `AN_L/AN_R → DAN` corollary discharge (`an_reaff_lr`, `0.0` at rest; Zolin et al. 2021) and optional unrewarded exploratory DN babbling (`exploration_babble_ns = 0.0` default; strictly `0.0` when frozen or `ou_noise_scale = 0.0`).
+   - **Verification (`tests/test_universal_reafference_and_calyx.py`):** Competing two-DN credit assignment under 1-channel global reward (`+0.8`) selectively potentiated the acted `DN_A` pathway (`dm_a > 0`) while depressing the silent `DN_B` pathway (`dm_b < 0`), with exact `0.0` checkpoint reload drift across all new state tensors (`lal_mult`, `lal_z_act`, `lal_reaff_post`, `op_z_act`, `op_reaff_mn`, `an_reaff_lr`). End-to-end 4K song/multi-leg convergence still requires longer active training horizons with exploratory babbling + `fly.sleep()` consolidation.

@@ -280,7 +280,7 @@ FLYCELLATLAS_FAMILIES: Final[tuple[CellFamilyBiophysics, ...]] = (
         is_spiking=True, is_graded=False,
         grade_v_half_mV=0.0, grade_k_slope_mV=1.0, grade_gain=0.0,
         gbar_nap_nS=0.04, gbar_cat_nS=0.08, gbar_cal_nS=0.12, gbar_ih_nS=0.10, ipump_max_pA=3.5,
-        alpha_gabab=0.34, alpha_mglura=0.18, alpha_machra=0.10, f_eglu=0.0, alpha_nmda=0.25,
+        alpha_gabab=0.34, alpha_mglura=0.18, alpha_machra=0.22, f_eglu=0.0, alpha_nmda=0.25,
         para_isoform_id=2, f_ach_slow=0.28, ca_frac_ach=0.06,
     ),
     CellFamilyBiophysics(
@@ -308,7 +308,7 @@ FLYCELLATLAS_FAMILIES: Final[tuple[CellFamilyBiophysics, ...]] = (
         grade_v_half_mV=0.0, grade_k_slope_mV=1.0, grade_gain=0.0,
         # Enriched Ca-alpha1T (Cav3) + DmIh for rebound & PFNa 180-deg Ca2+ spike inversion (Ishida 2025 Cell)
         gbar_nap_nS=0.06, gbar_cat_nS=0.42, gbar_cal_nS=0.16, gbar_ih_nS=0.20, ipump_max_pA=3.8,
-        alpha_gabab=0.32, alpha_mglura=0.20, f_eglu=0.0, alpha_nmda=0.35,
+        alpha_gabab=0.32, alpha_mglura=0.20, alpha_machra=0.16, f_eglu=0.0, alpha_nmda=0.35,
         para_isoform_id=4, f_ach_slow=0.35, ca_frac_ach=0.08,
     ),
     CellFamilyBiophysics(
@@ -335,7 +335,7 @@ FLYCELLATLAS_FAMILIES: Final[tuple[CellFamilyBiophysics, ...]] = (
         is_spiking=True, is_graded=False,
         grade_v_half_mV=0.0, grade_k_slope_mV=1.0, grade_gain=0.0,
         gbar_nap_nS=0.07, gbar_cat_nS=0.14, gbar_cal_nS=0.28, gbar_ih_nS=0.16, ipump_max_pA=6.5,
-        alpha_gabab=0.26, alpha_mglura=0.18, f_eglu=0.0, alpha_nmda=0.28,
+        alpha_gabab=0.26, alpha_mglura=0.18, alpha_machra=0.24, f_eglu=0.0, alpha_nmda=0.28,
         para_isoform_id=2, f_ach_slow=0.25, ca_frac_ach=0.07,
     ),
     CellFamilyBiophysics(
@@ -348,7 +348,7 @@ FLYCELLATLAS_FAMILIES: Final[tuple[CellFamilyBiophysics, ...]] = (
         is_spiking=True, is_graded=False,
         grade_v_half_mV=0.0, grade_k_slope_mV=1.0, grade_gain=0.0,
         gbar_nap_nS=0.09, gbar_cat_nS=0.12, gbar_cal_nS=0.32, gbar_ih_nS=0.15, ipump_max_pA=7.5,
-        alpha_gabab=0.25, alpha_mglura=0.20, f_eglu=0.0, alpha_nmda=0.22,
+        alpha_gabab=0.25, alpha_mglura=0.20, alpha_machra=0.14, f_eglu=0.0, alpha_nmda=0.22,
         para_isoform_id=4, f_ach_slow=0.25, ca_frac_ach=0.06,
     ),
     # --- Ventral Nerve Cord Families (18..23; Azevedo et al. 2020 Henneman Law) ---

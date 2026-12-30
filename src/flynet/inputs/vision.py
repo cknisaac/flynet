@@ -2226,6 +2226,8 @@ class CompoundEyeVisionPort:
         orphan_chr_ch = np.zeros(0, dtype=np.int64)
         orphan_chr_is_glu = np.zeros(0, dtype=bool)
         orphan_chr_is_dm9 = np.zeros(0, dtype=bool)
+        chr_w_miss = np.zeros(0, dtype=np.float32)
+        n_orphan_chr_strict = 0
         if engine is not None and hasattr(engine, "tables_np"):
             t = engine.tables_np
             n = int(engine.num_neurons)
@@ -2287,6 +2289,7 @@ class CompoundEyeVisionPort:
                     r78_arr = np.where(np.isin(tp, ["R7p", "R7y", "R7d", "R8p", "R8y", "R8d", "R7", "R8", "R7_unclear", "R8_unclear"]))[0]
                 r78_set = set(int(x) for x in r78_arr.tolist())
                 chr_orphans: list[int] = []
+                chr_weights: list[float] = []
                 for ci in chr_cand:
                     row_ort = n + int(ci)
                     r78_w = 0.0
@@ -2294,9 +2297,13 @@ class CompoundEyeVisionPort:
                         if (int(cols[pos]) % n) in r78_set:
                             r78_w += float(vals[pos])
                     if r78_w < 0.25:
-                        chr_orphans.append(int(ci))
+                        n_orphan_chr_strict += 1
+                    chr_orphans.append(int(ci))
+                    chr_weights.append(r78_w)
                 if chr_orphans:
                     orphan_chr_idx = np.asarray(chr_orphans, dtype=np.int64)
+                    chr_w_arr = np.asarray(chr_weights, dtype=np.float32)
+                    chr_w_miss = np.clip(1.0 - chr_w_arr / 3.2, 0.25, 1.0).astype(np.float32)
                     c_sid, c_x, c_y = _map_retinotopy_to_hex_xy(
                         t["hex1"][orphan_chr_idx],
                         t["hex2"][orphan_chr_idx],
@@ -2343,6 +2350,8 @@ class CompoundEyeVisionPort:
             "orphan_chr_ch": torch.as_tensor(orphan_chr_ch, dtype=torch.long, device=self.device),
             "orphan_chr_is_glu": torch.as_tensor(orphan_chr_is_glu, dtype=torch.bool, device=self.device),
             "orphan_chr_is_dm9": torch.as_tensor(orphan_chr_is_dm9, dtype=torch.bool, device=self.device),
+            "chr_w_miss": torch.as_tensor(chr_w_miss, dtype=torch.float32, device=self.device),
+            "n_orphan_chr_strict": int(n_orphan_chr_strict),
         }
 
     def _build_vpn_binding(self, ret: dict[str, Any], indices: np.ndarray, engine: Any = None) -> None:
@@ -2955,10 +2964,11 @@ class CompoundEyeVisionPort:
             g_k_out = torch.where(ch == 0, g_k_16[fcol], torch.zeros_like(fcol, dtype=torch.float32))
             for code_i in range(1, 7):
                 m_c = ch == code_i
-                g_exc = torch.where(m_c, 4.5 * c6_on[fcol, code_i - 1], g_exc)
-                g_k_out = torch.where(m_c, g_k_c6[fcol, code_i - 1], g_k_out)
+                g_exc = torch.where(m_c, 24.0 * c6_on[fcol, code_i - 1], g_exc)
+                g_k_out = torch.where(m_c, 0.20 * g_k_c6[fcol, code_i - 1], g_k_out)
 
-            g_exc = torch.clamp(g_exc * sc * sg, 0.0, 4.5)
+            g_exc_cap = torch.where(ch == 0, torch.full_like(g_exc, 4.5), torch.full_like(g_exc, 18.0))
+            g_exc = torch.minimum(torch.clamp(g_exc * sc * sg, min=0.0), g_exc_cap)
             # HBeyelet sustained Rh6 circadian drive (unattenuated by photoreceptor Shaker/Shab; zero sync!)
             if cache["has_hb"]:
                 hb_g = 1.85 * self.hb_irrad_lp.index_select(0, cache["side_id"])
@@ -3023,13 +3033,14 @@ class CompoundEyeVisionPort:
                 oc_ch = cache["orphan_chr_ch"]
                 oc_on = c6_on_6[oc_fcol, oc_ch]
                 oc_off = c6_off_6[oc_fcol, oc_ch]
+                w_miss_c = cache["chr_w_miss"]
                 oc_gi = torch.where(
                     cache["orphan_chr_is_dm9"],
-                    0.30 + 18.0 * oc_on,
+                    (0.22 + 40.0 * oc_on) * w_miss_c,
                     torch.where(
                         cache["orphan_chr_is_glu"],
-                        4.50 * oc_on,
-                        torch.clamp(init_mult * 0.28 - 0.26 * torch.clamp(6.0 * (oc_on + oc_off), 0.0, 1.0), min=0.0),
+                        5.00 * oc_on * w_miss_c,
+                        w_miss_c * torch.clamp(init_mult * 0.28 - 0.26 * torch.clamp(6.0 * (oc_on + oc_off), 0.0, 1.0), min=0.0),
                     ),
                 )
                 engine.add_external_conductance(oc_idx, g_inh_nS=torch.clamp(oc_gi, 0.0, 12.0))
@@ -3040,7 +3051,7 @@ class CompoundEyeVisionPort:
                 "routing_mode": "full_malecns_r18_hybrid",
                 "n_targets": int(cache["indices"].numel()),
                 "n_orphan_lamina_rescued": int(cache.get("n_orphan_lam_strict", o_idx.numel())),
-                "n_orphan_chromatic_rescued": int(oc_idx.numel()),
+                "n_orphan_chromatic_rescued": int(cache.get("n_orphan_chr_strict", oc_idx.numel())),
                 "mean_g_exc_nS": float(g_exc.mean().item()) if g_exc.numel() else 0.0,
                 "max_g_exc_nS": float(g_exc.max().item()) if g_exc.numel() else 0.0,
                 "mean_g_inh_nS": float(o_gi_mean_t.item()),

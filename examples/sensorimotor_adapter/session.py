@@ -35,6 +35,7 @@ class SensorimotorSnapshot:
     leg_physiology: dict[str, LegPhysiology]
     telemetry: NeuralTelemetry
     external_switches: dict[str, bool] = field(default_factory=dict)
+    effector_channels: dict[str, float] = field(default_factory=dict)
 
 
 class SensorimotorSession:
@@ -50,6 +51,8 @@ class SensorimotorSession:
         individual_seed: int | None = None,
         step_ms: int = 5,
         plasticity: bool = True,
+        enable_lal_dn_plasticity: bool = True,
+        exploration_babble_ns: float = 0.0,
         switch_cfg: ExternalSwitchConfig | None = None,
     ) -> None:
         self.fly = FlyNet(
@@ -60,6 +63,8 @@ class SensorimotorSession:
             individual_seed=individual_seed,
             step_ms=step_ms,
             plasticity=plasticity,
+            enable_lal_dn_plasticity=enable_lal_dn_plasticity,
+            exploration_babble_ns=exploration_babble_ns,
         )
         self.step_ms = int(step_ms)
         self.switch_cfg = switch_cfg
@@ -73,6 +78,7 @@ class SensorimotorSession:
         self,
         rgb_frame: np.ndarray | None = None,
         *,
+        audio: np.ndarray | None = None,
         sugar: float = 0.0,
         bitter: float = 0.0,
         heat_nociception: float = 0.0,
@@ -81,18 +87,30 @@ class SensorimotorSession:
         res = self.fly.step(
             step_ms=self.step_ms,
             vision=rgb_frame,
+            audio=audio,
             sugar=sugar,
             bitter=bitter,
             heat_nociception=heat_nociception,
             odor=odor,
         )
         ext_sw: dict[str, bool] = {}
+        effectors: dict[str, float] = {}
+        for lname in LEG_NAMES_6:
+            lp = res.motor.leg_physiology.get(lname)
+            effectors[f"leg_flex_{lname}"] = float(lp.ti_flex_force_uN) if lp is not None else 0.0
+            effectors[f"leg_ext_{lname}"] = float(lp.ti_ext_force_uN) if lp is not None else 0.0
+        effectors["wing_left"] = float(res.motor.wing_left)
+        effectors["wing_right"] = float(res.motor.wing_right)
+        effectors["proboscis"] = float(res.motor.proboscis_extension)
+        effectors["escape_jump"] = float(res.motor.escape_jump)
+        effectors["freeze_halt"] = float(res.motor.freeze_halt)
+        effectors["groom"] = float(res.motor.groom)
+        effectors["turn"] = float(res.motor.turn)
         if self.switch_cfg is not None:
             on_t = self.switch_cfg.on_threshold_uN
             off_t = self.switch_cfg.off_threshold_uN
             for lname in LEG_NAMES_6:
-                lp = res.motor.leg_physiology.get(lname)
-                f_val = float(lp.ti_flex_force_uN) if lp is not None else 0.0
+                f_val = effectors[f"leg_flex_{lname}"]
                 if not self._sw_state[lname] and f_val >= on_t:
                     self._sw_state[lname] = True
                 elif self._sw_state[lname] and f_val <= off_t:
@@ -103,6 +121,7 @@ class SensorimotorSession:
             leg_physiology=dict(res.motor.leg_physiology),
             telemetry=res.telemetry,
             external_switches=ext_sw,
+            effector_channels=effectors,
         )
 
     def rest(self, seconds: float = 1.0) -> NeuralTelemetry:

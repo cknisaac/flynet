@@ -400,6 +400,8 @@ class FlyNet:
         individuality_config: IndividualityConfig | Mapping[str, Any] | None = None,
         enable_spatial_neuromod: bool | None = None,
         spatial_neuromod_config: SpatialNeuromodConfig | Mapping[str, Any] | None = None,
+        enable_lal_dn_plasticity: bool = False,
+        exploration_babble_ns: float = 0.0,
         seed: int | None = None,
         data_dir: Path | str | None = None,
     ) -> None:
@@ -472,6 +474,9 @@ class FlyNet:
             if self.config.enable_pan_cns_plasticity
             else None
         )
+        if self.pan_plasticity is not None:
+            self.pan_plasticity.enable_lal_dn_plasticity = bool(enable_lal_dn_plasticity)
+            self.pan_plasticity.exploration_babble_ns = max(0.0, float(exploration_babble_ns))
         self.freeze_plasticity(not self.config.plasticity)
 
         # 3. 16-Region 4-Subtype Glia/[K+]_o/ATP/Sleep + 2-Level 8-Branch 3D Dendrites + Viscera/Circadian + 32 Peptides

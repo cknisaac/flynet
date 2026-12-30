@@ -162,12 +162,18 @@ PAN_CNS_PLASTICITY_DEFAULTS: Final[dict[str, float]] = {
     "op_vth_max_mv": 4.0,
     "op_k_decay_s": 0.0005,
     # 7. Site 3 (OPTIONAL, OFF by default; anatomically inferred hypothesis):
-    #    `MBON/PFL/LAL/SMP -> DN` 3-factor neuromodulatory plasticity (local pre*post trace * PAM-PPL1 valence)
+    #    `MBON/PFL/LAL/SMP/VES/CRE/PS/VPN -> DN` 3-factor neuromodulatory plasticity with
+    #    universal per-DN 2-stage action-receipt reafference (`z_act` vs `z_wait`, tau=85 ms).
+    "reaff_tau_ms": 85.0,
+    "reaff_elig_tau_ms": 140.0,
     "lal_w_min": 0.50,
     "lal_w_max": 2.20,
-    "lal_k_syn_s": 1.25,
+    "lal_k_syn_s": 2.40,
     "lal_rate_half_hz": 18.0,
     "lal_k_decay_s": 0.0005,
+    "lal_wait_opp_gain": 0.35,
+    "op_wait_opp_gain": 0.25,
+    "explore_babble_tau_ms": 45.0,
     # Synaptic Homeostasis Hypothesis (SHY) slow-wave sleep renormalization
     "k_shy_sleep_s": 0.12,
     # Shared GPCR half-activation constant (aligned to MaleCNSEngine `gpcr_k_half = 0.35`!)
@@ -297,21 +303,38 @@ class PanCNSPlasticity:
         self.ka_mult = torch.ones(self.n_ka_edges, dtype=dtype, device=dev)
 
         # 6. VNC `aPKC`/`FoxP` operant motor self-learning (`DN -> VNC_IN/MN_6leg` + MN intrinsic `v_th`)
+        #    with universal per-MN/per-post 2-stage 85 ms action-receipt reafference (`z_act` vs `z_wait`).
         self.enable_operant_vnc: bool = True
         self.foxp_knockout: bool = False
         self._q_op_elig = q_ms(params["op_tau_elig_ms"])
+        self._q_reaff = q_ms(params["reaff_tau_ms"])
+        self._q_reaff_elig = q_ms(params["reaff_elig_tau_ms"])
+        self._q_babble = q_ms(params["explore_babble_tau_ms"])
         self.op_e_pre = torch.zeros(self.n_op_pre, dtype=dtype, device=dev)
         self.op_e_post = torch.zeros(self.n_op_post, dtype=dtype, device=dev)
         self.op_e_mn = torch.zeros(self.op_mn_global_i.numel(), dtype=dtype, device=dev)
+        self.op_cmd_post = torch.zeros(self.n_op_post, dtype=dtype, device=dev)
+        self.op_reaff_post = torch.zeros(self.n_op_post, dtype=dtype, device=dev)
+        self.op_z_act = torch.zeros(self.n_op_edges, dtype=dtype, device=dev)
+        self.op_cmd_mn = torch.zeros(self.op_mn_global_i.numel(), dtype=dtype, device=dev)
+        self.op_reaff_mn = torch.zeros(self.op_mn_global_i.numel(), dtype=dtype, device=dev)
         self.op_mult = torch.ones(self.n_op_edges, dtype=dtype, device=dev)
         self.op_vth_offset = torch.zeros(self.op_mn_global_i.numel(), dtype=dtype, device=dev)
         self._last_op_valence: float = 0.0
 
-        # 7. Site 3 (OPTIONAL, OFF by default; anatomically inferred hypothesis): `MBON/PFL/LAL/SMP -> DN`
+        # 7. Site 3 (OPTIONAL, OFF by default; anatomically inferred hypothesis):
+        #    `MBON/PFL/LAL/SMP/VES/CRE/PS/VPN -> DN` with universal per-DN 85 ms action-receipt reafference,
+        #    hemisphere AN_L/AN_R -> DAN corollary discharge, and optional endogenous exploratory babbling.
         self.enable_lal_dn_plasticity: bool = False
+        self.exploration_babble_ns: float = 0.0
         self.lal_e_pre = torch.zeros(self.n_lal_pre, dtype=dtype, device=dev)
         self.lal_e_post = torch.zeros(self.n_lal_post, dtype=dtype, device=dev)
+        self.lal_cmd_post = torch.zeros(self.n_lal_post, dtype=dtype, device=dev)
+        self.lal_reaff_post = torch.zeros(self.n_lal_post, dtype=dtype, device=dev)
+        self.lal_z_act = torch.zeros(self.n_lal_edges, dtype=dtype, device=dev)
+        self.lal_babble_ou = torch.zeros(self.n_lal_post, dtype=dtype, device=dev)
         self.lal_mult = torch.ones(self.n_lal_edges, dtype=dtype, device=dev)
+        self.an_reaff_lr = torch.zeros(2, dtype=dtype, device=dev)
         self._last_lal_valence: float = 0.0
 
         # Home-vector allocentric path-integration trace across `hDeltaB` / `FC2` columns
@@ -913,11 +936,11 @@ class PanCNSPlasticity:
         self.op_mn_global_i = torch.from_numpy(np.sort(np.unique(mn_np)).astype(np.int64)).to(device=dev, dtype=torch.long) if len(mn_np) > 0 else torch.zeros(0, dtype=torch.long, device=dev)
 
         # --- Circuit 7 (Site 3, OPTIONAL, OFF by default; anatomically inferred hypothesis):
-        #     `MBON/PFL/LAL/SMP -> DN` excitatory 3-factor neuromodulatory plasticity ---
+        #     `MBON/PFL/LAL/SMP/VES/CRE/PS/VPN -> DN` excitatory 3-factor neuromodulatory plasticity ---
         lal_pre_mask = np.array(
             [
-                ct.upper().startswith(("MBON", "PFL", "LAL", "SMP"))
-                or sc in ("lal_neuron", "smp_neuron")
+                ct.upper().startswith(("MBON", "PFL", "LAL", "SMP", "VES", "CRE", "PS", "AVLP", "PVLP", "PLP", "AOTU"))
+                or sc in ("lal_neuron", "smp_neuron", "visual_projection")
                 for ct, sc in zip(cts, scs)
             ],
             dtype=bool,
@@ -931,6 +954,15 @@ class PanCNSPlasticity:
         self.n_lal_pre = int(self.lal_pre_global.numel())
         self.n_lal_post = int(self.lal_post_global.numel())
         self.lal_orig_w = w_vals.index_select(0, self.lal_csr_pos).detach().clone().clamp_min_(0.0) if self.n_lal_edges else torch.zeros(0, dtype=torch.float32, device=dev)
+
+        # Hemisphere-local ascending-neuron (AN_L/AN_R) -> MB DAN corollary-discharge pools (Zolin et al. 2021)
+        sds_arr = np.asarray(t.get("sides", np.array([""] * n))).astype(str)
+        an_mask = np.array([sc == "ascending" for sc in scs], dtype=bool)
+        dan_mask = np.array([ct.upper().startswith(("PAM", "PPL1")) for ct in cts], dtype=bool)
+        self.an_l_idx = torch.from_numpy(np.where(an_mask & (sds_arr == "L"))[0].astype(np.int64)).to(device=dev, dtype=torch.long)
+        self.an_r_idx = torch.from_numpy(np.where(an_mask & (sds_arr == "R"))[0].astype(np.int64)).to(device=dev, dtype=torch.long)
+        self.dan_l_idx = torch.from_numpy(np.where(dan_mask & (sds_arr == "L"))[0].astype(np.int64)).to(device=dev, dtype=torch.long)
+        self.dan_r_idx = torch.from_numpy(np.where(dan_mask & (sds_arr == "R"))[0].astype(np.int64)).to(device=dev, dtype=torch.long)
 
     @property
     def frozen(self) -> bool:
@@ -1127,8 +1159,18 @@ class PanCNSPlasticity:
         self.op_e_pre.zero_()
         self.op_e_post.zero_()
         self.op_e_mn.zero_()
+        self.op_cmd_post.zero_()
+        self.op_reaff_post.zero_()
+        self.op_z_act.zero_()
+        self.op_cmd_mn.zero_()
+        self.op_reaff_mn.zero_()
         self.lal_e_pre.zero_()
         self.lal_e_post.zero_()
+        self.lal_cmd_post.zero_()
+        self.lal_reaff_post.zero_()
+        self.lal_z_act.zero_()
+        self.lal_babble_ou.zero_()
+        self.an_reaff_lr.zero_()
         self.home_vec_xy.zero_()
         self.pfl_rates_3.zero_()
         self.pi_food_state.zero_()
@@ -1422,14 +1464,72 @@ class PanCNSPlasticity:
             self.fbe_r_post.mul_(self._q_fb_trace).add_(self._sample_activity(sp_1d, gr_1d, self.fbe_post_global), alpha=(1.0 - self._q_fb_trace) * rs)
         if self.n_ka_edges > 0:
             self.ka_r_pre.mul_(self._q_fb_trace).add_(sp_1d.index_select(0, self.ka_pre_global), alpha=(1.0 - self._q_fb_trace) * rs)
+        # Optional endogenous exploratory motor babbling across DNs (strictly 0.0 when disabled or deterministic!)
+        if (
+            self.exploration_babble_ns > 0.0
+            and (not self._frozen)
+            and self.n_lal_post > 0
+            and bool(getattr(eng, "enable_ou_noise", False))
+            and float(getattr(eng, "ou_noise_scale", 0.0)) > 0.0
+        ):
+            sig_b = math.sqrt(max(0.0, 1.0 - self._q_babble * self._q_babble))
+            z_b = torch.randn(self.n_lal_post, dtype=torch.float32, generator=self.cx_rng).to(self.device)
+            self.lal_babble_ou.mul_(self._q_babble).add_(z_b, alpha=sig_b)
+            g_bab = torch.relu(self.lal_babble_ou - 1.55) * float(self.exploration_babble_ns)
+            eng.add_external_conductance(self.lal_post_global, g_exc_nS=g_bab)
+
+        # Hemisphere-local AN_L/AN_R -> DAN corollary-discharge trace (strictly 0.0 at rest!)
+        if self.an_l_idx.numel() > 0 or self.an_r_idx.numel() > 0:
+            r_an_l = sp_1d.index_select(0, self.an_l_idx).mean() * rs if self.an_l_idx.numel() > 0 else self._zero_scalar
+            r_an_r = sp_1d.index_select(0, self.an_r_idx).mean() * rs if self.an_r_idx.numel() > 0 else self._zero_scalar
+            self.an_reaff_lr[0] = self._q_reaff * self.an_reaff_lr[0] + (1.0 - self._q_reaff) * (r_an_l / (r_an_l + 15.0))
+            self.an_reaff_lr[1] = self._q_reaff * self.an_reaff_lr[1] + (1.0 - self._q_reaff) * (r_an_r / (r_an_r + 15.0))
+            if self.dan_l_idx.numel() > 0 and float(self.an_reaff_lr[0].item()) > 1e-4:
+                eng.add_external_conductance(self.dan_l_idx, g_exc_nS=0.18 * self.an_reaff_lr[0])
+            if self.dan_r_idx.numel() > 0 and float(self.an_reaff_lr[1].item()) > 1e-4:
+                eng.add_external_conductance(self.dan_r_idx, g_exc_nS=0.18 * self.an_reaff_lr[1])
+
         if self.n_op_edges > 0:
-            self.op_e_pre.mul_(self._q_op_elig).add_(self._sample_activity(sp_1d, gr_1d, self.op_pre_global), alpha=(1.0 - self._q_op_elig) * rs)
-            self.op_e_post.mul_(self._q_op_elig).add_(self._sample_activity(sp_1d, gr_1d, self.op_post_global), alpha=(1.0 - self._q_op_elig) * rs)
+            sp_op_pre = self._sample_activity(sp_1d, gr_1d, self.op_pre_global)
+            sp_op_post = self._sample_activity(sp_1d, gr_1d, self.op_post_global)
+            self.op_e_pre.mul_(self._q_op_elig).add_(sp_op_pre, alpha=(1.0 - self._q_op_elig) * rs)
+            self.op_e_post.mul_(self._q_op_elig).add_(sp_op_post, alpha=(1.0 - self._q_op_elig) * rs)
+            # 2-stage 85 ms action-receipt alpha cascade (per-post target, zero hardcoded key count)
+            self.op_reaff_post.mul_(self._q_reaff).add_(self.op_cmd_post, alpha=1.0 - self._q_reaff)
+            sp_op_cl = sp_op_post.clamp(0.0, 1.0)
+            self.op_cmd_post.copy_(torch.maximum(self.op_cmd_post * self._q_reaff, sp_op_cl))
+            sw_op = torch.maximum(sp_op_cl, ((self.op_cmd_post - 0.55) / 0.45).clamp(0.0, 1.0))
+            up_op_r = self.op_e_pre / (self.op_e_pre + p["op_rate_half_hz"])
+            self.op_z_act.mul_(self._q_reaff_elig)
+            self.op_z_act.copy_(
+                torch.maximum(
+                    self.op_z_act,
+                    up_op_r.index_select(0, self.op_edge_pre) * sw_op.index_select(0, self.op_edge_post),
+                )
+            )
         if self.op_mn_global_i.numel() > 0:
-            self.op_e_mn.mul_(self._q_op_elig).add_(sp_1d.index_select(0, self.op_mn_global_i), alpha=(1.0 - self._q_op_elig) * rs)
+            sp_mn = sp_1d.index_select(0, self.op_mn_global_i)
+            self.op_e_mn.mul_(self._q_op_elig).add_(sp_mn, alpha=(1.0 - self._q_op_elig) * rs)
+            self.op_reaff_mn.mul_(self._q_reaff).add_(self.op_cmd_mn, alpha=1.0 - self._q_reaff)
+            self.op_cmd_mn.copy_(torch.maximum(self.op_cmd_mn * self._q_reaff, sp_mn.clamp(0.0, 1.0)))
         if self.n_lal_edges > 0 and self.enable_lal_dn_plasticity:
-            self.lal_e_pre.mul_(self._q_op_elig).add_(sp_1d.index_select(0, self.lal_pre_global), alpha=(1.0 - self._q_op_elig) * rs)
-            self.lal_e_post.mul_(self._q_op_elig).add_(sp_1d.index_select(0, self.lal_post_global), alpha=(1.0 - self._q_op_elig) * rs)
+            sp_lp = sp_1d.index_select(0, self.lal_pre_global)
+            sp_ld = sp_1d.index_select(0, self.lal_post_global)
+            self.lal_e_pre.mul_(self._q_reaff_elig).add_(sp_lp, alpha=(1.0 - self._q_reaff_elig) * rs)
+            self.lal_e_post.mul_(self._q_reaff_elig).add_(sp_ld, alpha=(1.0 - self._q_reaff_elig) * rs)
+            # 2-stage 85 ms per-DN action-receipt alpha cascade (works for ANY number of DNs / keys)
+            self.lal_reaff_post.mul_(self._q_reaff).add_(self.lal_cmd_post, alpha=1.0 - self._q_reaff)
+            sp_ld_cl = sp_ld.clamp(0.0, 1.0)
+            self.lal_cmd_post.copy_(torch.maximum(self.lal_cmd_post * self._q_reaff, sp_ld_cl))
+            sw_ld = torch.maximum(sp_ld_cl, ((self.lal_cmd_post - 0.55) / 0.45).clamp(0.0, 1.0))
+            up_l_r = self.lal_e_pre / (self.lal_e_pre + p["lal_rate_half_hz"])
+            self.lal_z_act.mul_(self._q_reaff_elig)
+            self.lal_z_act.copy_(
+                torch.maximum(
+                    self.lal_z_act,
+                    up_l_r.index_select(0, self.lal_edge_pre) * sw_ld.index_select(0, self.lal_edge_post),
+                )
+            )
 
         self._step_count += 1
         do_update = (not self._frozen) and (self._step_count % self.update_interval_ms == 0)
@@ -1642,40 +1742,63 @@ class PanCNSPlasticity:
             self.ka_mult.add_(p["ka_k_rec_s"] * (1.0 - self.ka_mult) * dt_s).clamp_(kmin, kmax)
 
         # 6. VNC `aPKC`/`FoxP` Operant Motor Self-Learning (3-factor `DN -> VNC_IN/MN` + MN intrinsic `v_th`).
-        #    Strictly causal: uses ONLY decaying activity eligibility traces and endogenous PAM/PPL1 valence
-        #    (ZERO target action, target limb, desired timing, or explicit RPE signal!).
+        #    Combines slow 600 ms tonic trace with universal per-target 85 ms action-receipt reafference (`z_act` vs `z_wait`).
         r_op = r_val
         self._last_op_valence = r_op
         if self.enable_operant_vnc and (not self.foxp_knockout):
             op_half = p["op_rate_half_hz"]
             omin, omax = p["op_w_min"], p["op_w_max"]
             vlim = p["op_vth_max_mv"]
+            w_opp_op = p["op_wait_opp_gain"]
             if abs(r_op) > 0.03:
                 if self.n_op_edges > 0:
                     up = self.op_e_pre / (self.op_e_pre + op_half)
                     uo = self.op_e_post / (self.op_e_post + op_half)
-                    elig = up.index_select(0, self.op_edge_pre) * uo.index_select(0, self.op_edge_post)
-                    hr_op = (omax - self.op_mult) if r_op > 0.0 else (self.op_mult - omin)
-                    self.op_mult.add_(p["op_k_syn_s"] * r_op * elig * hr_op.clamp_min(0.0) * dt_s).clamp_(omin, omax)
+                    reaff_op = (self.op_reaff_post / 0.18).clamp(0.0, 1.0).index_select(0, self.op_edge_post)
+                    acted_op = (reaff_op >= 0.12).to(dtype=self.op_mult.dtype)
+                    elig_slow = up.index_select(0, self.op_edge_pre) * uo.index_select(0, self.op_edge_post)
+                    z_act_op = self.op_z_act * reaff_op * acted_op
+                    z_wait_op = up.index_select(0, self.op_edge_pre) * (1.0 - acted_op)
+                    elig_pos = torch.maximum(elig_slow, z_act_op)
+                    if r_op > 0.0:
+                        dm_op = p["op_k_syn_s"] * r_op * (
+                            elig_pos * (omax - self.op_mult).clamp_min(0.0)
+                            - w_opp_op * z_wait_op * (self.op_mult - omin).clamp_min(0.0)
+                        ) * dt_s
+                    else:
+                        dm_op = p["op_k_syn_s"] * r_op * elig_pos * (self.op_mult - omin).clamp_min(0.0) * dt_s
+                    self.op_mult.add_(dm_op).clamp_(omin, omax)
                 if self.op_mn_global_i.numel() > 0:
                     u_mn = self.op_e_mn / (self.op_e_mn + op_half)
+                    r_mn = (self.op_reaff_mn / 0.18).clamp(0.0, 1.0)
+                    u_mn_eff = torch.maximum(u_mn, r_mn * (r_mn >= 0.12).to(dtype=u_mn.dtype))
                     # Reward lowers v_th of recently active MNs; punishment raises v_th (bounded +-4 mV)
-                    self.op_vth_offset.add_(-p["op_k_vth_mv_s"] * r_op * u_mn * dt_s).clamp_(-vlim, vlim)
+                    self.op_vth_offset.add_(-p["op_k_vth_mv_s"] * r_op * u_mn_eff * dt_s).clamp_(-vlim, vlim)
             if self.n_op_edges > 0 and p["op_k_decay_s"] > 0.0:
                 self.op_mult.add_(p["op_k_decay_s"] * (1.0 - self.op_mult) * dt_s).clamp_(omin, omax)
 
         # 7. Site 3 (OPTIONAL, OFF by default; anatomically inferred hypothesis):
-        #    `MBON/PFL/LAL/SMP -> DN` 3-factor neuromodulatory plasticity (zero target action/backprop!).
+        #    `MBON/PFL/LAL/SMP/VES/CRE/PS/VPN -> DN` 3-factor neuromodulatory plasticity with
+        #    universal per-DN 85 ms action-receipt reafference (`z_act` vs `z_wait`, zero target action/backprop!).
         self._last_lal_valence = r_val
         if self.enable_lal_dn_plasticity and self.n_lal_edges > 0:
             lmin, lmax = p["lal_w_min"], p["lal_w_max"]
             lhalf = p["lal_rate_half_hz"]
+            w_opp_l = p["lal_wait_opp_gain"]
             if abs(r_val) > 0.03:
                 up_l = self.lal_e_pre / (self.lal_e_pre + lhalf)
-                uo_l = self.lal_e_post / (self.lal_e_post + lhalf)
-                elig_l = up_l.index_select(0, self.lal_edge_pre) * uo_l.index_select(0, self.lal_edge_post)
-                hr_l = (lmax - self.lal_mult) if r_val > 0.0 else (self.lal_mult - lmin)
-                self.lal_mult.add_(p["lal_k_syn_s"] * r_val * elig_l * hr_l.clamp_min(0.0) * dt_s).clamp_(lmin, lmax)
+                reaff_e = (self.lal_reaff_post / 0.18).clamp(0.0, 1.0).index_select(0, self.lal_edge_post)
+                acted = (reaff_e >= 0.12).to(dtype=self.lal_mult.dtype)
+                z_act_e = self.lal_z_act * reaff_e * acted
+                z_wait_e = up_l.index_select(0, self.lal_edge_pre) * (1.0 - acted)
+                if r_val > 0.0:
+                    dm_l = p["lal_k_syn_s"] * r_val * (
+                        z_act_e * (lmax - self.lal_mult).clamp_min(0.0)
+                        - w_opp_l * z_wait_e * (self.lal_mult - lmin).clamp_min(0.0)
+                    ) * dt_s
+                else:
+                    dm_l = p["lal_k_syn_s"] * r_val * z_act_e * (self.lal_mult - lmin).clamp_min(0.0) * dt_s
+                self.lal_mult.add_(dm_l).clamp_(lmin, lmax)
             if p["lal_k_decay_s"] > 0.0:
                 self.lal_mult.add_(p["lal_k_decay_s"] * (1.0 - self.lal_mult) * dt_s).clamp_(lmin, lmax)
 
@@ -1804,11 +1927,21 @@ class PanCNSPlasticity:
             "op_e_pre": self.op_e_pre.detach().cpu().clone(),
             "op_e_post": self.op_e_post.detach().cpu().clone(),
             "op_e_mn": self.op_e_mn.detach().cpu().clone(),
+            "op_cmd_post": self.op_cmd_post.detach().cpu().clone(),
+            "op_reaff_post": self.op_reaff_post.detach().cpu().clone(),
+            "op_z_act": self.op_z_act.detach().cpu().clone(),
+            "op_cmd_mn": self.op_cmd_mn.detach().cpu().clone(),
+            "op_reaff_mn": self.op_reaff_mn.detach().cpu().clone(),
             "op_mult": self.op_mult.detach().cpu().clone(),
             "op_vth_offset": self.op_vth_offset.detach().cpu().clone(),
             "lal_e_pre": self.lal_e_pre.detach().cpu().clone(),
             "lal_e_post": self.lal_e_post.detach().cpu().clone(),
+            "lal_cmd_post": self.lal_cmd_post.detach().cpu().clone(),
+            "lal_reaff_post": self.lal_reaff_post.detach().cpu().clone(),
+            "lal_z_act": self.lal_z_act.detach().cpu().clone(),
+            "lal_babble_ou": self.lal_babble_ou.detach().cpu().clone(),
             "lal_mult": self.lal_mult.detach().cpu().clone(),
+            "an_reaff_lr": self.an_reaff_lr.detach().cpu().clone(),
             "home_vec_xy": self.home_vec_xy.detach().cpu().clone(),
             "pfl_rates_3": self.pfl_rates_3.detach().cpu().clone(),
             "pi_food_state": self.pi_food_state.detach().cpu().clone(),
@@ -1837,6 +1970,7 @@ class PanCNSPlasticity:
                 dtype=torch.int64,
             ),
             "meta_last_lal_valence": torch.tensor([self._last_lal_valence], dtype=torch.float64),
+            "meta_exploration_babble_ns": torch.tensor([self.exploration_babble_ns], dtype=torch.float64),
         }
 
     @torch.no_grad()
@@ -1863,6 +1997,11 @@ class PanCNSPlasticity:
         self.op_e_pre.zero_()
         self.op_e_post.zero_()
         self.op_e_mn.zero_()
+        self.op_cmd_post.zero_()
+        self.op_reaff_post.zero_()
+        self.op_z_act.zero_()
+        self.op_cmd_mn.zero_()
+        self.op_reaff_mn.zero_()
         self.op_mult.fill_(1.0)
         self.op_vth_offset.zero_()
         self.enable_operant_vnc = True
@@ -1870,8 +2009,14 @@ class PanCNSPlasticity:
         self._last_op_valence = 0.0
         self.lal_e_pre.zero_()
         self.lal_e_post.zero_()
+        self.lal_cmd_post.zero_()
+        self.lal_reaff_post.zero_()
+        self.lal_z_act.zero_()
+        self.lal_babble_ou.zero_()
         self.lal_mult.fill_(1.0)
+        self.an_reaff_lr.zero_()
         self.enable_lal_dn_plasticity = False
+        self.exploration_babble_ns = 0.0
         self._last_lal_valence = 0.0
         self.cx_rng.manual_seed(self._cx_seed)
         self._last_cx_gate_t = None
@@ -1884,8 +2029,10 @@ class PanCNSPlasticity:
             "fbi_r_pre", "fbi_r_post", "fbi_mult",
             "fbe_r_pre", "fbe_r_post", "fbe_mult",
             "ka_r_pre", "ka_mult",
-            "op_e_pre", "op_e_post", "op_e_mn", "op_mult", "op_vth_offset",
-            "lal_e_pre", "lal_e_post", "lal_mult",
+            "op_e_pre", "op_e_post", "op_e_mn", "op_cmd_post", "op_reaff_post", "op_z_act",
+            "op_cmd_mn", "op_reaff_mn", "op_mult", "op_vth_offset",
+            "lal_e_pre", "lal_e_post", "lal_cmd_post", "lal_reaff_post", "lal_z_act",
+            "lal_babble_ou", "lal_mult", "an_reaff_lr",
             "home_vec_xy", "pfl_rates_3", "pi_food_state",
         )
         for name in tensor_names:
@@ -1931,6 +2078,8 @@ class PanCNSPlasticity:
                 self.enable_lal_dn_plasticity = bool(lf[1] != 0)
         if "meta_last_lal_valence" in state:
             self._last_lal_valence = float(state["meta_last_lal_valence"].detach().cpu().reshape(-1)[0].item())
+        if "meta_exploration_babble_ns" in state:
+            self.exploration_babble_ns = float(state["meta_exploration_babble_ns"].detach().cpu().reshape(-1)[0].item())
 
         self._push_weights_to_engine(self._engine)
         self._refresh_metrics(updated=False)
