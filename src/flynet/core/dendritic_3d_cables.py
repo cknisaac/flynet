@@ -59,6 +59,7 @@ if sys.platform == "win32":
             except Exception:
                 pass
 
+from flynet.core.flycellatlas_biophysics import compute_dnr1_dnr2_mask
 from flynet.data.dendrite_builder import (
     BRANCH_NAMES,
     DEFAULT_TOPOLOGY,
@@ -854,29 +855,48 @@ class MultiBranchDendriticTree:
                 col_parts.append(indices[mp_e])
                 val_parts.append(mp_share * data[mp_e])
 
-        # Block 3 (rows 3*B*N .. 4*B*N): Strictly Glutamate-Gated dNR1/dNR2 NMDA -> distal tufts D_p!
-        # Excitatory glutamatergic synapses ONLY (never GluCla inhibitory synapses like Delta7->EPG, ALLN->ALPN, MBON->MBON),
-        # divided by (tau_nmda / tau_ach) for exact charge conservation.
+        # Block 3 (rows 3*B*N .. 4*B*N): Glutamate-Gated dNR1/dNR2 NMDA -> distal tufts D_p!
+        # Dual-source authentic adult Drosophila split:
+        #   - Source A (Block 0 excitatory glutamate, e.g. Dm8 -> Tm5c): scaled by 1 / (f_eglu * tau_ratio)
+        #   - Source B (Block 2 central GluCla + dNR1/dNR2 co-expression on KC, DAN, associative CX, pC1, DN;
+        #     never strictly GluCla-inhibitory targets like EPG, MBON, ALPN, ALLN, Mi1, Tm3, L5, T4/T5, ORN,
+        #     nor VNC motor/reciprocal-inhibition pools): scaled by 1 / (scale_glucl * tau_ratio) while keeping Block 2 GluCla intact!
         f_eglu_np = t.get("f_eglu", np.zeros(n, dtype=np.float32)).astype(np.float32)
-        use_blk0 = f_eglu_np[post_idx] > 1e-3
-        m_glu_nmda = (
+        scale_glucl_np = t.get("scale_glucl", np.ones(n, dtype=np.float32)).astype(np.float32)
+        dnr12_mask = compute_dnr1_dnr2_mask(tp)
+        alpha_nmda_eff = np.where(dnr12_mask, alpha_nmda, 0.0).astype(np.float32)
+        m_glu_b0 = (
             m_single
             & is_glu_pre[pre_idx]
-            & (alpha_nmda[post_idx] > 1e-4)
+            & (alpha_nmda_eff[post_idx] > 1e-4)
             & (nt_block == 0)
-            & use_blk0
+            & (f_eglu_np[post_idx] > 1e-3)
         )
+        m_glu_b2 = (
+            m_single
+            & is_glu_pre[pre_idx]
+            & (alpha_nmda_eff[post_idx] > 1e-4)
+            & (nt_block == 2)
+            & (f_eglu_np[post_idx] <= 1e-3)
+        )
+        m_glu_nmda = m_glu_b0 | m_glu_b2
         gn_e = np.where(m_glu_nmda)[0]
         if len(gn_e) > 0:
-            fe_post = np.maximum(f_eglu_np[post_idx[gn_e]], 0.20)
             tau_ratio = float(self.params["tau_nmda_ms"]) / max(1e-6, float(engine.params["tau_ach_ms"]))
-            gn_scale = (alpha_nmda[post_idx[gn_e]] / (fe_post * tau_ratio)).astype(np.float32)
+            gn_blk = nt_block[gn_e]
+            gn_post = post_idx[gn_e]
+            gn_denom = np.where(
+                gn_blk == 0,
+                np.maximum(f_eglu_np[gn_post], 0.20),
+                np.maximum(scale_glucl_np[gn_post], 0.50),
+            )
+            gn_scale = (alpha_nmda_eff[gn_post] / (gn_denom * tau_ratio)).astype(np.float32)
             # Route NMDA strictly to distal tuft D_p corresponding to edge_b
             if not self.is_2p6d:
                 gn_b = np.where(edge_b[gn_e] < 4, edge_b[gn_e] + 4, edge_b[gn_e]).astype(np.int32)
             else:
                 gn_b = np.where(edge_b[gn_e] < 2, np.where(edge_b[gn_e] == 0, 2, 5), edge_b[gn_e]).astype(np.int32)
-            gn_rows = (3 * n + post_idx[gn_e]) * b + gn_b
+            gn_rows = (3 * n + gn_post) * b + gn_b
             gn_cols = indices[gn_e]
             row_parts.append(gn_rows)
             col_parts.append(gn_cols)

@@ -29,7 +29,7 @@ class OpsinKinetics:
     """Biophysical activation, deactivation, spectral, and photocycle parameters of an optogenetic tool."""
 
     name: str
-    mode: Literal["exc", "inh", "kir"]
+    mode: Literal["exc", "inh", "kir", "syn_block"]
     tau_on_ms: float
     tau_off_ms: float
     g_max_ns: float
@@ -243,10 +243,10 @@ OPSIN_LIBRARY: dict[str, OpsinKinetics] = {
     ),
     "Shibire": OpsinKinetics(
         name="Shibire",
-        mode="inh",
+        mode="syn_block",
         tau_on_ms=3.0,
         tau_off_ms=15.0,
-        g_max_ns=48.0,
+        g_max_ns=0.0,
         ec50_mw_mm2=0.20,
         hill_n=1.0,
         hyperpol_current_pA=0.0,
@@ -1024,8 +1024,18 @@ class VirtualOptogeneticsRig:
                     dt_ms=1.0,
                 )
             else:
-                # Non-photogated tools: TrpA1, Kir2.1, Shibire
-                if ch.light_on and ch.intensity_mw_mm2 > 0.0:
+                # Non-photogated tools: TrpA1, Kir2.1, Shibire (shi^ts1 dynamin presynaptic vesicle block)
+                if spec.mode == "syn_block":
+                    eff_temp_c = body_temp_c + self._optical_heating_delta_c
+                    temp_gate = 1.0 / (1.0 + math.exp(-max(-30.0, min(30.0, (eff_temp_c - 29.0) / 0.8))))
+                    int_gate = 0.0
+                    if ch.light_on and ch.intensity_mw_mm2 > 0.0:
+                        i_n = ch.intensity_mw_mm2 ** spec.hill_n
+                        ec_n = spec.ec50_mw_mm2 ** spec.hill_n
+                        int_gate = i_n / (i_n + ec_n)
+                    s_inf = max(int_gate, temp_gate) if ch.light_on else 0.0
+                    tau = max((spec.tau_on_ms if s_inf > ch.open_state else spec.tau_off_ms) / q_t, 0.2)
+                elif ch.light_on and ch.intensity_mw_mm2 > 0.0:
                     if spec.mode == "kir":
                         s_inf = min(1.0, ch.intensity_mw_mm2 / max(spec.ec50_mw_mm2, 1e-6))
                     else:
@@ -1043,30 +1053,40 @@ class VirtualOptogeneticsRig:
                 ch.closed_state = max(0.0, 1.0 - ch.open_state)
 
             if len(idx) > 0 and ch.open_state > 1e-5:
-                g_val = spec.g_max_ns * ch.open_state
-                if has_ohmic:
-                    e_rev_arg = self._resolve_channel_erev(engine, ch, spec, idx)
-                    is_cl = bool(spec.use_dynamic_e_cl)
-                    try:
-                        engine.add_external_ohmic_conductance(idx, g_val, e_rev_arg, is_cl=is_cl)
-                    except TypeError:
-                        engine.add_external_ohmic_conductance(idx, g_val, e_rev_arg)
-                    if spec.mode == "exc":
-                        total_g_exc += g_val
+                if spec.mode == "syn_block":
+                    # shi^ts1 blocks dynamin-dependent presynaptic vesicle release while sparing somatic/axonal APs
+                    if hasattr(engine, "add_external_presyn_block") and callable(
+                        getattr(engine, "add_external_presyn_block")
+                    ):
+                        engine.add_external_presyn_block(idx, ch.open_state)
                     else:
-                        total_g_inh += g_val
+                        engine.add_external_conductance(idx, g_inh_nS=48.0 * ch.open_state)
+                        total_g_inh += 48.0 * ch.open_state
                 else:
-                    if spec.mode == "exc":
-                        engine.add_external_conductance(idx, g_exc_nS=g_val)
-                        total_g_exc += g_val
+                    g_val = spec.g_max_ns * ch.open_state
+                    if has_ohmic:
+                        e_rev_arg = self._resolve_channel_erev(engine, ch, spec, idx)
+                        is_cl = bool(spec.use_dynamic_e_cl)
+                        try:
+                            engine.add_external_ohmic_conductance(idx, g_val, e_rev_arg, is_cl=is_cl)
+                        except TypeError:
+                            engine.add_external_ohmic_conductance(idx, g_val, e_rev_arg)
+                        if spec.mode == "exc":
+                            total_g_exc += g_val
+                        else:
+                            total_g_inh += g_val
                     else:
-                        engine.add_external_conductance(idx, g_inh_nS=g_val)
-                        total_g_inh += g_val
+                        if spec.mode == "exc":
+                            engine.add_external_conductance(idx, g_exc_nS=g_val)
+                            total_g_exc += g_val
+                        else:
+                            engine.add_external_conductance(idx, g_inh_nS=g_val)
+                            total_g_inh += g_val
 
-                if spec.hyperpol_current_pA != 0.0:
-                    i_hyp = spec.hyperpol_current_pA * ch.open_state
-                    engine.add_external_current_pA(idx, i_hyp)
-                    total_cur_pA += i_hyp
+                    if spec.hyperpol_current_pA != 0.0:
+                        i_hyp = spec.hyperpol_current_pA * ch.open_state
+                        engine.add_external_current_pA(idx, i_hyp)
+                        total_cur_pA += i_hyp
 
             # Keep channel alive while indefinite, light scheduled, tail open, or dark-recovering
             if (

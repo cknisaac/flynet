@@ -582,9 +582,11 @@ MBON_5ZONE_SPECS: Final[dict[str, tuple[int, int, int, bool, float, float, float
     "MBON35":      (1,  1, 1, False, 35.0, 0.000, 0.35),  # g2
 }
 
-DDAT_KM_BY_REGION: Final[tuple[float, float, float]] = (0.25, 0.23, 0.24)
-# Adult D. melanogaster MB FSCV dDAT clearance Vmax: 0.12-0.19 uM/s (mean 0.15 uM/s; Shin, Copeland & Venton, Anal. Chem. 2020)
-DDAT_VMAX_BY_REGION: Final[tuple[float, float, float]] = (0.18, 0.12, 0.15)
+# Adult D. melanogaster MB FSCV dDAT Michaelis-Menten parameters:
+#   - Km = 1.3 +/- 0.6 uM (Vickrey & Venton, Anal. Chem. 2011; intact adult CNS)
+#   - Vmax = 0.8 +/- 0.3 uM/s (reproduces Shin, Copeland & Venton 2020 0.12-0.19 uM/s velocity at 0.2-0.3 uM [DA])
+DDAT_KM_BY_REGION: Final[tuple[float, float, float]] = (1.35, 1.25, 1.30)
+DDAT_VMAX_BY_REGION: Final[tuple[float, float, float]] = (0.86, 0.60, 0.74)
 
 # Adult D. melanogaster MB Nos RNA-Seq (Aso et al., eLife 2019): PAM07/08/12 lack strong NOS expression.
 NOS_STRONG_DANS: Final[frozenset[str]] = frozenset({
@@ -616,7 +618,7 @@ MB5ZONE_DEFAULTS: Final[dict[str, float]] = {
     "tau_da_rec_ms": 115.0,
     "gamma_da_uM": 0.95,
     "alpha_dan_kc_loc": 0.30,
-    "ddat_k_diff_s": 0.60,
+    "ddat_k_diff_s": 0.45,
     "kc_dan_axo_fac": 0.85,
     "kc_dan_axo_local": 0.008,
     # DAN <-> DAN & DAN -> APL Dop2R inhibition

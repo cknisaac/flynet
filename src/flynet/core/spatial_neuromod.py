@@ -198,11 +198,13 @@ class SpatialNeuromodConfig:
     ecs_alpha_no: float = 1.00
     ecs_alpha_pep: float = 0.20
 
-    # Regional dDAT (DA) Michaelis-Menten parameters (adult D. melanogaster MB FSCV: 0.12-0.19 uM/s, mean 0.15 uM/s; Shin, Copeland & Venton, Anal. Chem. 2020)
-    da_km_uM: float = 0.24
-    da_vmax_mb_uM_s: float = 0.15
-    da_vmax_brain_uM_s: float = 0.45
-    da_vmax_vnc_uM_s: float = 0.14
+    # Regional dDAT (DA) Michaelis-Menten parameters:
+    #   - Km = 1.3 uM (adult D. melanogaster intact CNS FSCV; Vickrey & Venton, Anal. Chem. 2011)
+    #   - Vmax jointly scaled to preserve Vmax/Km (0.623 / 1.877 / 0.585 s^-1) & reproduce Shin 2020 0.12-0.19 uM/s at 0.2-0.3 uM [DA]
+    da_km_uM: float = 1.30
+    da_vmax_mb_uM_s: float = 0.81
+    da_vmax_brain_uM_s: float = 2.44
+    da_vmax_vnc_uM_s: float = 0.76
 
     # Regional dSERT (5-HT) Michaelis-Menten parameters (Borue 2009; Xiao & Venton 2015)
     s5ht_km_uM: float = 0.35

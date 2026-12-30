@@ -355,3 +355,124 @@ def test_v152_throughput_and_edge_case_polish() -> None:
     assert g1 < 0.35 * g0
     fly_hh.close()
 
+
+def test_wild_type_red_rh6_and_em_vpn_edge_signs() -> None:
+    from flynet.inputs.vision import (
+        CompoundEyeVisionPort,
+        OPTIC_CHANNEL_TYPES_29,
+        VisionConfig,
+    )
+
+    vp_red = CompoundEyeVisionPort(
+        device="cpu",
+        cfg=VisionConfig(eye_pigment="wild_type_red", stochastic_photons=False),
+        seed=7,
+    )
+    vp_white = CompoundEyeVisionPort(
+        device="cpu",
+        cfg=VisionConfig(eye_pigment="white", stochastic_photons=False),
+        seed=7,
+    )
+    with pytest.raises(ValueError):
+        VisionConfig(eye_pigment="violet")  # type: ignore[arg-type]
+
+    # Exact neutral-gray invariance (sum == 1.00 for both pigment modes)
+    g = torch.full((2, 4), 0.42, dtype=torch.float32)
+    z = torch.zeros_like(g)
+    rh6_red_g = vp_red._rgb_uv_to_opsins(g, g, g, z)[4]
+    rh6_wht_g = vp_white._rgb_uv_to_opsins(g, g, g, z)[4]
+    assert float((rh6_red_g - rh6_wht_g).abs().max().item()) < 1e-6
+
+    # Pure red (>600 nm) Rh6 sensitivity is >4x stronger in wild-type red eyes (Sharkey et al. 2020)
+    r_only = torch.ones((2, 4), dtype=torch.float32)
+    rh6_red_r = float(vp_red._rgb_uv_to_opsins(r_only, z, z, z)[4].mean().item())
+    rh6_wht_r = float(vp_white._rgb_uv_to_opsins(r_only, z, z, z)[4].mean().item())
+    assert rh6_red_r > 4.0 * rh6_wht_r
+
+    # Rebuilt EM-VPN v3 cache carries target-specific R8->aMe12 (+) and Dm9->aMe12 (-) signs
+    npz_p = Path(__file__).resolve().parents[1] / "data" / "malecns_v1" / "flynet_malecns_em_vpn_29ch_v2.npz"
+    if npz_p.is_file():
+        with np.load(npz_p, allow_pickle=False) as zn:
+            assert int(zn["schema_version"][0]) == 3
+            ch = list(OPTIC_CHANNEL_TYPES_29)
+            assert "R8p" in ch and "R8y" in ch and "Dm9" in ch
+
+
+def test_central_dnr1_dnr2_nmda_mask_active_and_glucl_spared() -> None:
+    from flynet.core.flycellatlas_biophysics import compute_dnr1_dnr2_mask
+
+    eng = MaleCNSEngine(preset="lite_6k", device="cpu", enable_ou_noise=False, seed=42)
+    assert eng._has_nmda_csr is True
+    n = eng.num_neurons
+    crow = eng.w_nmda_gpu.crow_indices().detach().cpu().numpy()
+    row_deg = np.diff(crow)
+    assert int(row_deg.sum()) > 1000
+
+    dnr_mask = compute_dnr1_dnr2_mask(eng.cell_types)
+    # Every nonzero row of w_nmda_gpu must belong strictly to an authentic dNR1/dNR2-positive cell type
+    assert int(row_deg[~dnr_mask].sum()) == 0
+    # Strictly GluCla-inhibitory targets (EPG, MBON) and VNC leg MNs must have 0 NMDA rows
+    for pure_q in ("EPG", "MBON", "MN_6leg"):
+        p_idx = eng.resolve_indices(pure_q)
+        if len(p_idx) > 0:
+            assert int(row_deg[p_idx].sum()) == 0, f"{pure_q} must not receive central dNR1/dNR2 NMDA"
+    # Central associative hubs (KC / DN) must receive nonzero dNR1/dNR2 NMDA
+    kc_idx = eng.resolve_indices("KC")
+    dn_idx = eng.resolve_indices("DN")
+    assert int(row_deg[kc_idx].sum()) + int(row_deg[dn_idx].sum()) > 0
+
+
+def test_ddat_km_1p3uM_joint_vmax_calibration() -> None:
+    from flynet.core.mushroom_body_5zone import DDAT_KM_BY_REGION, DDAT_VMAX_BY_REGION
+    from flynet.core.spatial_neuromod import SpatialNeuromodConfig
+
+    assert all(1.1 <= km <= 1.5 for km in DDAT_KM_BY_REGION)
+    assert all(0.45 <= vm <= 1.1 for vm in DDAT_VMAX_BY_REGION)
+    cfg = SpatialNeuromodConfig()
+    assert cfg.da_km_uM == pytest.approx(1.30)
+    # Verify Vmax/Km ratio preserved (~0.62 s^-1 in MB, ~1.88 s^-1 in brain, ~0.58 s^-1 in VNC)
+    assert cfg.da_vmax_mb_uM_s / cfg.da_km_uM == pytest.approx(0.15 / 0.24, rel=0.02)
+    assert cfg.da_vmax_brain_uM_s / cfg.da_km_uM == pytest.approx(0.45 / 0.24, rel=0.02)
+    assert cfg.da_vmax_vnc_uM_s / cfg.da_km_uM == pytest.approx(0.14 / 0.24, rel=0.02)
+
+
+def test_fti_apodeme_virtual_work_identity_and_shibire_presyn_block() -> None:
+    from flynet.inputs.optogenetics import OPSIN_LIBRARY, OptogeneticsPort
+    from flynet.outputs.vnc_motor import fti_apodeme_lever_kinematics
+
+    # 1. Virtual-work derivative identity: d(q_ft_eff)/dq_ft == r_ft_scale(q_ft) everywhere
+    qs = np.linspace(-1.45, 1.45, 291, dtype=np.float64)
+    r_sc, q_eff = fti_apodeme_lever_kinematics(qs)
+    dq = qs[1] - qs[0]
+    dq_eff_num = np.gradient(q_eff, dq)
+    smooth = np.abs(np.abs(qs) - 1.2) > 1.5 * dq
+    assert float(np.max(np.abs(dq_eff_num[smooth][2:-2] - r_sc[smooth][2:-2]))) < 1e-4
+    assert float(np.max(np.abs(dq_eff_num[2:-2] - r_sc[2:-2]))) < 2e-3
+    r0, q0 = fti_apodeme_lever_kinematics(np.array([0.0]))
+    assert float(r0[0]) == pytest.approx(1.0)
+    assert float(q0[0]) == pytest.approx(0.0)
+
+    # 2. Shibire (shi^ts1) is presynaptic vesicle block (g_max_ns == 0.0):
+    #    stimulated neuron still fires somatic/axonal APs while outgoing sp_stack release drops >90%!
+    assert OPSIN_LIBRARY["Shibire"].mode == "syn_block"
+    assert OPSIN_LIBRARY["Shibire"].g_max_ns == pytest.approx(0.0)
+
+    eng = MaleCNSEngine(preset="lite_6k", device="cpu", enable_ou_noise=False, seed=42)
+    dn0 = int(eng.resolve_indices("DNa02")[0])
+    opto = OptogeneticsPort()
+    opto.silence(dn0, opsin="Shibire", intensity_mw_mm2=2.0, duration_ms=50.0)
+    eng.reset_state(seed=42)
+    sp_fired = 0
+    rel_sum = 0.0
+    for k in range(45):
+        opto.step_1ms(eng)
+        eng.add_external_current_pA(dn0, 120.0, site="siz")
+        sp = eng.step_1ms()
+        if k >= 15:
+            sp_fired += int(sp[dn0].item() > 0.5)
+            if float(sp[dn0].item()) > 0.5:
+                rel_sum += float(eng.sp_stack[dn0, 0].item())
+    assert sp_fired >= 3, f"Shibire must spare somatic/axonal AP initiation, got {sp_fired} spikes"
+    assert (rel_sum / max(sp_fired, 1)) < 0.15, f"Shibire must block >85% vesicular release, got {rel_sum/sp_fired:.3f}"
+
+

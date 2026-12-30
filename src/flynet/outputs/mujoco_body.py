@@ -62,6 +62,7 @@ from flynet.outputs.vnc_motor import (
     PREMOTOR_IN_NAMES_7,
     _filter_pure_leg_cs_indices,
     _partition_vnc_indices_per_leg,
+    fti_apodeme_lever_kinematics,
     hill_force_length,
     hill_force_velocity,
     hill_passive_pe,
@@ -276,8 +277,14 @@ DEFAULT_MUJOCO_CFG: dict[str, float] = {
     "enable_gaze_haltere": 1.0,    # 5 ms haltere Coriolis inverse-dynamics feedforward neck reflex (unbound / disabled-only)
     "enable_gaze_ocelli": 1.0,     # 5 ms world-frame ocellar horizon roll/pitch neck reflex (unbound / disabled-only)
     "enable_gaze_optomotor": 1.0,  # 15 ms visual optomotor leaky gaze-hold neck feedback (unbound / disabled-only)
-    "ttm_jump_peak_uN_per_t2": 340.0,  # T2 leg extensor/depressor takeoff torque amplitude (no thorax xfrc cheat)
+    "ttm_jump_peak_uN_per_t2": 340.0,  # T2 leg extensor/depressor takeoff force amplitude [uN] (no thorax xfrc cheat)
+    # Numerical joint armature multiplier (1.0 regularizes 0.5 ms implicitfast sub-ug segments; dial down for <=0.1 ms runs)
+    "armature_scale": 1.0,
 }
+
+# Explicit TTM jump force [uN] -> joint torque [uN*mm] effective moment arms (separate units!)
+_TTM_JUMP_CXTR_MOMENT_MM: float = 0.85
+_TTM_JUMP_FT_MOMENT_MM: float = 0.65
 
 # ---------------------------------------------------------------------------
 # Canonical 3-Tier Muscle Parameters (Imported from vnc_motor.LEG_MUSCLE_PARAMS)
@@ -662,6 +669,8 @@ def build_male_fly_mjcf_xml(
     ft_k, ft_b = _PASSIVE_CUTICLE["ft_k"], _PASSIVE_CUTICLE["ft_b"]
     ta_k, ta_b = _PASSIVE_CUTICLE["ta_k"], _PASSIVE_CUTICLE["ta_b"]
 
+    # Per-leg segment scaling (T1: 0.88, T2: 1.00, T3: 1.16) applied consistently to MJCF stiffness & damping
+    arm_sc = max(0.01, float(p.get("armature_scale", 1.0)))
     for idx, (leg_name, seg_type, _side_sign, (sx, sy, sz), yaw_deg, rgba) in enumerate(LEG_LAYOUT):
         lens = SEGMENT_LENGTHS_MM[seg_type]
         gs = _LEG_GEOM_SPEC[seg_type]
@@ -707,20 +716,20 @@ def build_male_fly_mjcf_xml(
       <body name="coxa_{leg_name}" pos="{sx:.4f} {sy:.4f} {sz:.4f}" euler="0 0 {yaw_deg:.1f}">
         <inertial pos="{0.5 * cx_x:.4f} 0 {0.5 * cx_z:.4f}" mass="{m_cx:.8e}" diaginertia="{icx[0]:.4e} {icx[1]:.4e} {icx[2]:.4e}"/>
         <joint name="thc_yaw_{leg_name}" type="hinge" axis="0 0 1" limited="true" range="-42.0 42.0"
-               stiffness="{thc_yk * leg_sc:.3f}" damping="{thc_yb * leg_sc:.4f}" armature="4.5e-5" solreflimit="0.002 1.0" solimplimit="0.97 0.998 0.001"/>
+               stiffness="{thc_yk * leg_sc:.3f}" damping="{thc_yb * leg_sc:.4f}" armature="{4.5e-5 * arm_sc:.6e}" solreflimit="0.002 1.0" solimplimit="0.97 0.998 0.001"/>
         <joint name="thc_pitch_{leg_name}" type="hinge" axis="0 1 0" limited="true" range="-35.0 45.0"
-               stiffness="{thc_pk * leg_sc:.3f}" damping="{thc_pb * leg_sc:.4f}" armature="5.0e-5" solreflimit="0.002 1.0" solimplimit="0.97 0.998 0.001"/>
+               stiffness="{thc_pk * leg_sc:.3f}" damping="{thc_pb * leg_sc:.4f}" armature="{5.0e-5 * arm_sc:.6e}" solreflimit="0.002 1.0" solimplimit="0.97 0.998 0.001"/>
         <joint name="thc_roll_{leg_name}" type="hinge" axis="1 0 0" limited="true" range="-25.0 25.0"
-               stiffness="{thc_rk * leg_sc:.3f}" damping="{thc_rb * leg_sc:.4f}" armature="5.0e-5" solreflimit="0.002 1.0" solimplimit="0.97 0.998 0.001"/>
+               stiffness="{thc_rk * leg_sc:.3f}" damping="{thc_rb * leg_sc:.4f}" armature="{5.0e-5 * arm_sc:.6e}" solreflimit="0.002 1.0" solimplimit="0.97 0.998 0.001"/>
         <geom name="coxa_geom_{leg_name}" type="capsule" fromto="0 0 0 {cx_x:.4f} 0 {cx_z:.4f}" size="{gs['r_coxa']:.4f}"
               density="0" contype="0" conaffinity="0" rgba="0.30 0.19 0.11 1"/>
         <body name="femur_{leg_name}" pos="{cx_x:.4f} 0 {cx_z:.4f}">
           <inertial pos="{0.5 * fe_x:.4f} 0 {0.5 * fe_z:.4f}" mass="{m_fe:.8e}" diaginertia="{ife[0]:.4e} {ife[1]:.4e} {ife[2]:.4e}"/>
           <joint name="coxa_pitch_{leg_name}" type="hinge" axis="0 1 0" limited="true" range="-55.0 65.0"
-                 springref="{cx_ref_deg:.2f}" stiffness="{cx_k * leg_sc:.3f}" damping="{cx_b * leg_sc:.4f}" armature="4.0e-5"
+                 springref="{cx_ref_deg:.2f}" stiffness="{cx_k * leg_sc:.3f}" damping="{cx_b * leg_sc:.4f}" armature="{4.0e-5 * arm_sc:.6e}"
                  solreflimit="0.002 1.0" solimplimit="0.97 0.998 0.001"/>
           <joint name="cxtr_roll_{leg_name}" type="hinge" axis="1 0 0" limited="true" range="-30.0 30.0"
-                 stiffness="{cxtr_rk * leg_sc:.3f}" damping="{cxtr_rb * leg_sc:.4f}" armature="5.0e-5"
+                 stiffness="{cxtr_rk * leg_sc:.3f}" damping="{cxtr_rb * leg_sc:.4f}" armature="{5.0e-5 * arm_sc:.6e}"
                  solreflimit="0.002 1.0" solimplimit="0.97 0.998 0.001"/>
           <geom name="femur_geom_{leg_name}" type="capsule" fromto="0 0 0 {fe_x:.4f} 0 {fe_z:.4f}" size="{gs['r_femur']:.4f}"
                 density="0" contype="0" conaffinity="0" rgba="0.54 0.35 0.16 1"/>
@@ -729,14 +738,14 @@ def build_male_fly_mjcf_xml(
           <body name="tibia_{leg_name}" pos="{fe_x:.4f} 0 {fe_z:.4f}">
             <inertial pos="{0.5 * ti_x:.4f} 0 {0.5 * ti_z:.4f}" mass="{m_ti:.8e}" diaginertia="{iti[0]:.4e} {iti[1]:.4e} {iti[2]:.4e}"/>
             <joint name="femur_tibia_{leg_name}" type="hinge" axis="0 1 0" limited="true" range="-75.0 75.0"
-                   springref="0.0" stiffness="{ft_k * leg_sc:.3f}" damping="{ft_b * leg_sc:.4f}" armature="3.0e-5"
+                   springref="0.0" stiffness="{ft_k * leg_sc:.3f}" damping="{ft_b * leg_sc:.4f}" armature="{3.0e-5 * arm_sc:.6e}"
                    solreflimit="0.002 1.0" solimplimit="0.97 0.998 0.001"/>
             <geom name="tibia_geom_{leg_name}" type="capsule" fromto="0 0 0 {ti_x:.4f} 0 {ti_z:.4f}" size="{gs['r_tibia']:.4f}"
                   density="0" contype="0" conaffinity="0" rgba="0.64 0.43 0.20 1"/>
             <body name="tarsus_{leg_name}" pos="{ti_x:.4f} 0 {ti_z:.4f}">
               <inertial pos="{0.5 * ta_x:.4f} 0 {0.5 * ta_z:.4f}" mass="{m_ta:.8e}" diaginertia="{ita[0]:.4e} {ita[1]:.4e} {ita[2]:.4e}"/>
               <joint name="tibia_tarsus_{leg_name}" type="hinge" axis="0 1 0" limited="true" range="-60.0 60.0"
-                     springref="0.0" stiffness="{ta_k * leg_sc:.3f}" damping="{ta_b * leg_sc:.4f}" armature="2.0e-5"
+                     springref="0.0" stiffness="{ta_k * leg_sc:.3f}" damping="{ta_b * leg_sc:.4f}" armature="{2.0e-5 * arm_sc:.6e}"
                      solreflimit="0.002 1.0" solimplimit="0.97 0.998 0.001"/>
               <geom name="tarsus_geom_{leg_name}" type="capsule" fromto="0 0 0 {ta_x:.4f} 0 {ta_z:.4f}" size="{gs['r_tarsus']:.4f}"
                     density="0" contype="0" conaffinity="0" rgba="0.72 0.50 0.25 1"/>
@@ -2392,8 +2401,11 @@ class MuJoCoFlyBodyPort:
         q_ta = self.data.qpos[self._ta_q]
         v_ta = self.data.qvel[self._ta_v]
 
+        # Angle-dependent femur-tibia apodeme lever arm r_ft(theta) paired by exact virtual work:
+        #   tau_ft = r_apo * r_ft(q_ft) * F_apo  <=>  dl_ft = -r_apo * int(r_ft(u) du), v_fib_ft = r_apo * r_ft(q_ft) * qdot_ft / l0
+        r_ft_scale, q_ft_eff = fti_apodeme_lever_kinematics(q_ft)
         q_m = np.stack(
-            [q_cxtr, -q_cxtr, q_ft, -q_ft, q_ta, -q_ta, -q_thc_y, q_thc_y, q_thc_p, q_thc_r, -q_thc_r, q_cxr],
+            [q_cxtr, -q_cxtr, q_ft_eff, -q_ft_eff, q_ta, -q_ta, -q_thc_y, q_thc_y, q_thc_p, q_thc_r, -q_thc_r, q_cxr],
             axis=1,
         )
         v_raw = np.stack(
@@ -2402,7 +2414,8 @@ class MuJoCoFlyBodyPort:
         )
         a_se = 1.0 - math.exp(-1.0 / _NMJ_PARAMS["tau_se_vel_ms"])
         self._v_short_filt += a_se * (v_raw - self._v_short_filt)
-        v_short = self._v_short_filt
+        v_short = self._v_short_filt.copy()
+        v_short[:, 2:4] *= r_ft_scale[:, None]
 
         # Per-muscle normalized fiber length l/l0 & shortening speed v_fib (l0/s), with bi-articular coupling
         dl_mm = -_APODEME_LEVER_MM[None, :] * q_m
@@ -2412,7 +2425,7 @@ class MuJoCoFlyBodyPort:
 
         v_fib = (_APODEME_LEVER_MM[None, :] * v_short) / _MUSCLE_L0_MM[None, :]
         v_fib[:, 2] += (_BIART_TI_FLEX_CXTR_MM * v_short[:, 0]) / _MUSCLE_L0_MM[2]
-        v_fib[:, 4] += (_BIART_LTM_FTI_MM * v_short[:, 2]) / _MUSCLE_L0_MM[4]
+        v_fib[:, 4] += (_BIART_LTM_FTI_MM * self._v_short_filt[:, 2]) / _MUSCLE_L0_MM[4]
         v_norm = v_fib[:, :, None] / self._vmax_l0_s[None, None, :]
 
         f_len = hill_force_length(l_norm)[:, :, None]
@@ -2421,8 +2434,6 @@ class MuJoCoFlyBodyPort:
         self._hill_l_norm[:] = l_norm
         self._hill_f_vel[:] = f_vel
 
-        # Angle-dependent femur-tibia apodeme lever arm r_ft(theta) in [0.50, 1.00]
-        r_ft_scale = np.clip(0.55 + 0.45 * np.cos(np.clip(q_ft, -1.2, 1.2)), 0.50, 1.00)
         act_weighted = (self.activation * self._tier_w[None, None, :] * f_len * f_vel).sum(axis=2) + f_pe
         self.muscle_torque_uNmm[:] = act_weighted * _MUSCLE_MAX_TORQUE_UNMM[None, :]
         self.muscle_torque_uNmm[:, 2:4] *= r_ft_scale[:, None]
@@ -2460,9 +2471,9 @@ class MuJoCoFlyBodyPort:
         tau_thc_yaw = self._retract_yaw_sign * (t_m[:, 7] - t_m[:, 6])
         tau_thc_pitch = t_m[:, 8]
         tau_thc_roll = self._side_sign * (t_m[:, 9] - t_m[:, 10])
-        tau_cxtr = (t_m[:, 0] - t_m[:, 1]) + self._biart_tau_cxtr + 0.85 * self._jump_leg_uN
+        tau_cxtr = (t_m[:, 0] - t_m[:, 1]) + self._biart_tau_cxtr + _TTM_JUMP_CXTR_MOMENT_MM * self._jump_leg_uN
         tau_cxtr_roll = self._side_sign * t_m[:, 11]
-        tau_ft = (t_m[:, 2] - t_m[:, 3]) + self._biart_tau_ft - 0.65 * self._jump_leg_uN
+        tau_ft = (t_m[:, 2] - t_m[:, 3]) + self._biart_tau_ft - _TTM_JUMP_FT_MOMENT_MM * self._jump_leg_uN
         tau_ta = t_m[:, 4] - t_m[:, 5]
 
         return tau_thc_yaw, tau_thc_pitch, tau_thc_roll, tau_cxtr, tau_cxtr_roll, tau_ft, tau_ta

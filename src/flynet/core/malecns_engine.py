@@ -54,7 +54,7 @@ if sys.platform == "win32":
             except Exception:
                 pass
 
-from flynet.core.flycellatlas_biophysics import ENGINE_BIOPHYSICS_DEFAULTS
+from flynet.core.flycellatlas_biophysics import ENGINE_BIOPHYSICS_DEFAULTS, compute_dnr1_dnr2_mask
 from flynet.core.individuality import (
     IndividualityConfig,
     IndividualityReport,
@@ -1065,55 +1065,11 @@ class MaleCNSEngine:
         # nAChR-gated tonic premotor cholinergic drive onto slow Ti_flex / Ti_ext MNs (defaults 0.0 for v1.5 .npz)
         self.g_tonic_ach = _col("g_tonic_ach", 0.0)
 
-        # Trunk-mode NMDA CSR matching MultiBranchDendriticTree (excitatory Glu Block 0 ONLY, charge-conserved!)
-        tau_nmda_ms = float(self.params.get("tau_nmda_ms", 35.0))
-        tau_ach_ms = max(1e-6, float(self.params.get("tau_ach_ms", 2.5)))
+        # Trunk-mode dual-source NMDA CSR matching MultiBranchDendriticTree (Block 0 Tm5c + Block 2 authentic dNR1/dNR2)
         self.nmda_mg_coeff = float(self.params.get("nmda_mg_coeff", 1.12))
         self.nmda_mg_zdelta = float(self.params.get("nmda_mg_zdelta", 1.58))
         self.nmda_ca_frac = float(self.params.get("nmda_ca_frac", 0.11))
-        self._g_nmda_cap = float(self.params.get("nmda_cap_rel", 2.2)) * (self.g_ld + self.g_c)
-        f_eglu_np = t.get("f_eglu", np.zeros(n, dtype=np.float32)).astype(np.float32)
-        alpha_nmda_np = t.get("alpha_nmda", np.zeros(n, dtype=np.float32)).astype(np.float32)
-        is_glu_pre_np = t.get("is_glu_pre", (t["nt_code"] == 3).astype(np.uint8)).astype(bool)
-        indptr_b0 = t["w_tri_indptr"][: n + 1]
-        nnz_b0 = int(indptr_b0[-1])
-        if nnz_b0 > 0:
-            b0_rows = np.repeat(np.arange(n, dtype=np.int32), np.diff(indptr_b0))
-            b0_cols = t["w_tri_indices"][:nnz_b0].astype(np.int32)
-            b0_vals = t["w_tri_data"][:nnz_b0].astype(np.float32)
-            b0_pre = b0_cols % n
-            m_nmda_b0 = is_glu_pre_np[b0_pre] & (f_eglu_np[b0_rows] > 1e-3) & (alpha_nmda_np[b0_rows] > 1e-4)
-        else:
-            b0_rows = np.zeros(0, dtype=np.int32)
-            b0_cols = np.zeros(0, dtype=np.int32)
-            b0_vals = np.zeros(0, dtype=np.float32)
-            m_nmda_b0 = np.zeros(0, dtype=bool)
-        if np.any(m_nmda_b0):
-            from scipy import sparse as _sp
-            nr = b0_rows[m_nmda_b0]
-            nc_col = b0_cols[m_nmda_b0]
-            fe_p = np.maximum(f_eglu_np[nr], 0.20)
-            nv = (b0_vals[m_nmda_b0] * alpha_nmda_np[nr] / (fe_p * (tau_nmda_ms / tau_ach_ms))).astype(np.float32)
-            w_nmda_csr = _sp.csr_matrix((nv, (nr, nc_col)), shape=(n, d_bins * n), dtype=np.float32)
-            w_nmda_csr.sort_indices()
-            w_nmda_csr.sum_duplicates()
-            self.w_nmda_gpu = torch.sparse_csr_tensor(
-                torch.from_numpy(w_nmda_csr.indptr.astype(np.int32)).to(device=dev, dtype=torch.int32),
-                torch.from_numpy(w_nmda_csr.indices.astype(np.int32)).to(device=dev, dtype=torch.int32),
-                torch.from_numpy(w_nmda_csr.data.astype(np.float32)).to(device=dev, dtype=torch.float32),
-                size=(n, d_bins * n),
-                device=dev,
-            )
-            self._has_nmda_csr = True
-        else:
-            self.w_nmda_gpu = torch.sparse_csr_tensor(
-                torch.zeros(n + 1, dtype=torch.int32, device=dev),
-                torch.zeros(0, dtype=torch.int32, device=dev),
-                torch.zeros(0, dtype=torch.float32, device=dev),
-                size=(n, d_bins * n),
-                device=dev,
-            )
-            self._has_nmda_csr = False
+        self._rebuild_nmda_csr(t)
 
         self.g_ld_el = self.g_ld * self.e_l
         self.g_ld_el_trunk = self.g_ld_trunk * self.e_l
@@ -1388,6 +1344,82 @@ class MaleCNSEngine:
         self._q_def_state: float = math.exp(-self.dt_ms / 25.0)
         self._q_dn_lat_girk: float = math.exp(-self.dt_ms / 22.0)
 
+    def _rebuild_nmda_csr(self, t: Mapping[str, Any]) -> None:
+        """Build/refresh trunk-mode dual-source `w_nmda_gpu` CSR and `_g_nmda_cap` from table dict `t`."""
+        n = self.num_neurons
+        d_bins = self.n_delay_bins
+        dev = self.device
+        tau_nmda_ms = float(self.params.get("tau_nmda_ms", 35.0))
+        tau_ach_ms = max(1e-6, float(self.params.get("tau_ach_ms", 2.5)))
+        self._g_nmda_cap = float(self.params.get("nmda_cap_rel", 2.2)) * (self.g_ld + self.g_c)
+        f_eglu_np = t.get("f_eglu", np.zeros(n, dtype=np.float32)).astype(np.float32)
+        scale_glucl_np = t.get("scale_glucl", np.ones(n, dtype=np.float32)).astype(np.float32)
+        alpha_nmda_raw = t.get("alpha_nmda", np.zeros(n, dtype=np.float32)).astype(np.float32)
+        dnr12_mask = compute_dnr1_dnr2_mask(self.cell_types)
+        alpha_nmda_np = np.where(dnr12_mask, alpha_nmda_raw, 0.0).astype(np.float32)
+        is_glu_pre_np = t.get("is_glu_pre", (t["nt_code"] == 3).astype(np.uint8)).astype(bool)
+        tau_ratio_nmda = tau_nmda_ms / tau_ach_ms
+        nmda_r_parts: list[np.ndarray] = []
+        nmda_c_parts: list[np.ndarray] = []
+        nmda_v_parts: list[np.ndarray] = []
+        # Source A: Block 0 excitatory glutamate (e.g. Dm8 -> Tm5c)
+        indptr_b0 = t["w_tri_indptr"][: n + 1]
+        nnz_b0 = int(indptr_b0[-1])
+        if nnz_b0 > 0:
+            b0_rows = np.repeat(np.arange(n, dtype=np.int32), np.diff(indptr_b0))
+            b0_cols = t["w_tri_indices"][:nnz_b0].astype(np.int32)
+            b0_vals = t["w_tri_data"][:nnz_b0].astype(np.float32)
+            b0_pre = b0_cols % n
+            m_nmda_b0 = is_glu_pre_np[b0_pre] & (f_eglu_np[b0_rows] > 1e-3) & (alpha_nmda_np[b0_rows] > 1e-4)
+            if np.any(m_nmda_b0):
+                nr0 = b0_rows[m_nmda_b0]
+                fe_p = np.maximum(f_eglu_np[nr0], 0.20)
+                nmda_r_parts.append(nr0)
+                nmda_c_parts.append(b0_cols[m_nmda_b0])
+                nmda_v_parts.append((b0_vals[m_nmda_b0] * alpha_nmda_np[nr0] / (fe_p * tau_ratio_nmda)).astype(np.float32))
+        # Source B: Block 2 central GluCla + dNR1/dNR2 co-expression (KC, DAN, associative CX, pC1, DN)
+        # Keep Block 2 GluCla intact; do NOT inflate by 1/0.20 f_eglu floor.
+        indptr_b2 = t["w_tri_indptr"][2 * n : 3 * n + 1]
+        b2_off = int(indptr_b2[0])
+        b2_end = int(indptr_b2[-1])
+        if b2_end > b2_off:
+            b2_rows = np.repeat(np.arange(n, dtype=np.int32), np.diff(indptr_b2))
+            b2_cols = t["w_tri_indices"][b2_off:b2_end].astype(np.int32)
+            b2_vals = t["w_tri_data"][b2_off:b2_end].astype(np.float32)
+            b2_pre = b2_cols % n
+            m_nmda_b2 = is_glu_pre_np[b2_pre] & (f_eglu_np[b2_rows] <= 1e-3) & (alpha_nmda_np[b2_rows] > 1e-4)
+            if np.any(m_nmda_b2):
+                nr2 = b2_rows[m_nmda_b2]
+                sg_p = np.maximum(scale_glucl_np[nr2], 0.50)
+                nmda_r_parts.append(nr2)
+                nmda_c_parts.append(b2_cols[m_nmda_b2])
+                nmda_v_parts.append((b2_vals[m_nmda_b2] * alpha_nmda_np[nr2] / (sg_p * tau_ratio_nmda)).astype(np.float32))
+        if nmda_r_parts:
+            from scipy import sparse as _sp
+            nr = np.concatenate(nmda_r_parts)
+            nc_col = np.concatenate(nmda_c_parts)
+            nv = np.concatenate(nmda_v_parts)
+            w_nmda_csr = _sp.csr_matrix((nv, (nr, nc_col)), shape=(n, d_bins * n), dtype=np.float32)
+            w_nmda_csr.sort_indices()
+            w_nmda_csr.sum_duplicates()
+            self.w_nmda_gpu = torch.sparse_csr_tensor(
+                torch.from_numpy(w_nmda_csr.indptr.astype(np.int32)).to(device=dev, dtype=torch.int32),
+                torch.from_numpy(w_nmda_csr.indices.astype(np.int32)).to(device=dev, dtype=torch.int32),
+                torch.from_numpy(w_nmda_csr.data.astype(np.float32)).to(device=dev, dtype=torch.float32),
+                size=(n, d_bins * n),
+                device=dev,
+            )
+            self._has_nmda_csr = True
+        else:
+            self.w_nmda_gpu = torch.sparse_csr_tensor(
+                torch.zeros(n + 1, dtype=torch.int32, device=dev),
+                torch.zeros(0, dtype=torch.int32, device=dev),
+                torch.zeros(0, dtype=torch.float32, device=dev),
+                size=(n, d_bins * n),
+                device=dev,
+            )
+            self._has_nmda_csr = False
+
     def _recompute_kinetic_decays(self) -> None:
         """Compute all exponential decay scalars/vectors scaled by ectotherm `q10_kin`."""
         dt_eff = self.dt_ms * self.q10_kin
@@ -1566,6 +1598,9 @@ class MaleCNSEngine:
         self._ext_i_opto_rev = torch.zeros((n, 1), dtype=torch.float32, device=dev)
         self._ext_g_opto_cl = torch.zeros((n, 1), dtype=torch.float32, device=dev)
         self._has_ext_opto = False
+        # Presynaptic vesicular transmission block staging (Shibire shi^ts1; spares somatic/axonal APs)
+        self._ext_presyn_avail = torch.ones((n, 1), dtype=torch.float32, device=dev)
+        self._has_ext_presyn_block = False
 
         # MultiBranchDendriticTree Schur-complement staging buffers
         self._tree_active_this_step = False
@@ -1872,6 +1907,26 @@ class MaleCNSEngine:
         self._has_ext_opto = True
 
     @torch.no_grad()
+    def add_external_presyn_block(
+        self,
+        indices: Any,
+        block_frac: float | np.ndarray | torch.Tensor,
+    ) -> None:
+        """Stage presynaptic vesicular release blockade `block_frac in [0, 1]` (e.g. `shi^ts1` dynamin block).
+
+        Leaves somatic/axonal spike initiation intact (`last_spikes` still fires) while gating
+        outgoing chemical neurotransmitter release `a_eff` into `sp_stack[:n]`.
+        """
+        idx_t = self._to_index_tensor(indices)
+        k = int(idx_t.numel())
+        if k == 0:
+            return
+        avail = (1.0 - self._to_val_tensor(block_frac, k).clamp(0.0, 1.0)).unsqueeze(1)
+        prev = self._ext_presyn_avail.index_select(0, idx_t)
+        self._ext_presyn_avail.index_copy_(0, idx_t, torch.minimum(prev, avail))
+        self._has_ext_presyn_block = True
+
+    @torch.no_grad()
     def add_global_current_pA(
         self,
         i_col: torch.Tensor,
@@ -2015,6 +2070,9 @@ class MaleCNSEngine:
         self._ext_i_opto_rev.zero_()
         self._ext_g_opto_cl.zero_()
         self._has_ext_opto = False
+        if self._has_ext_presyn_block:
+            self._ext_presyn_avail.fill_(1.0)
+            self._has_ext_presyn_block = False
         self._ge_mod.zero_()
         self._gk_extra.zero_()
         self._gk_extra_ext.zero_()
@@ -2183,6 +2241,8 @@ class MaleCNSEngine:
             kc_gld = self.g_ld.index_select(0, self.kc_i).clamp_min(0.05)
             denom_axo.index_add_(0, self.kc_i, 1.40 * (self.gk_machrb / kc_gld))
         self._axo_presyn_gate.copy_(torch.reciprocal(denom_axo))
+        if self._has_ext_presyn_block:
+            self._axo_presyn_gate.mul_(self._ext_presyn_avail)
         self._feco_hook_efference_shunt.zero_()
 
     @torch.no_grad()
@@ -2798,6 +2858,9 @@ class MaleCNSEngine:
             self._ext_i_opto_rev.zero_()
             self._ext_g_opto_cl.zero_()
             self._has_ext_opto = False
+        if self._has_ext_presyn_block:
+            self._ext_presyn_avail.fill_(1.0)
+            self._has_ext_presyn_block = False
         if self._has_gk_ext:
             self._gk_extra_ext.zero_()
             self._has_gk_ext = False

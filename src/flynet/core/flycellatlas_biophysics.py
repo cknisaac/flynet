@@ -19,7 +19,7 @@ Grounded in single-cell RNA-seq / TAPIN-seq ion-channel and receptor expression 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Final
+from typing import Final, Sequence
 
 import numpy as np
 
@@ -627,6 +627,46 @@ ENGINE_BIOPHYSICS_DEFAULTS: Final[dict[str, float]] = {
 }
 
 
+DNR1_DNR2_POSITIVE_PREFIXES: Final[tuple[str, ...]] = (
+    "KC", "PAM", "PPL1", "ER", "PFL", "PFN", "FC", "hDelta", "vDelta", "pC1", "P1", "DN",
+)
+
+PURE_GLUCL_PREFIXES: Final[tuple[str, ...]] = (
+    "Mi1", "Tm3", "L5", "T4", "T5", "EPG", "ORN", "MBON", "adPN", "lPN", "vPN", "lLN", "vLN",
+)
+
+
+def compute_pure_glucl_mask(cell_types: Sequence[str] | np.ndarray) -> np.ndarray:
+    """Boolean mask of strictly GluCla-inhibitory postsynaptic cell types (zero dNR1/dNR2 or kainate)."""
+    return np.array(
+        [
+            t.startswith(PURE_GLUCL_PREFIXES)
+            or t.endswith(("_adPN", "_lPN", "_vPN", "_lvPN"))
+            or ("_adPN" in t)
+            or ("_lPN" in t)
+            or ("_lvPN" in t)
+            for t in (str(x) for x in cell_types)
+        ],
+        dtype=bool,
+    )
+
+
+def compute_dnr1_dnr2_mask(cell_types: Sequence[str] | np.ndarray) -> np.ndarray:
+    """Boolean mask of authentic adult Drosophila dNR1/dNR2 (Nmdar1/Nmdar2)-positive targets.
+
+    Includes Tm5c (excitatory kainate Block 0) and central associative/integrative populations
+    (KC, PAM/PPL1 DANs, associative CX ER/PFL/PFN/FC/hDelta/vDelta, pC1/P1, command DNs),
+    excluding strictly GluCla-inhibitory targets (EPG, MBON, ALPN, ALLN, Mi1, Tm3, L5, T4/T5, ORN)
+    and VNC motor/premotor reciprocal-inhibition pools.
+    """
+    tp_s = [str(x) for x in cell_types]
+    is_pos = np.array(
+        [(t == "Tm5c") or t.startswith(DNR1_DNR2_POSITIVE_PREFIXES) for t in tp_s],
+        dtype=bool,
+    )
+    return is_pos & (~compute_pure_glucl_mask(tp_s))
+
+
 def assign_flycellatlas_families(
     superclasses: np.ndarray,
     cell_types: np.ndarray,
@@ -821,19 +861,12 @@ def build_biophysical_vectors(
         scale_glucl[is_tm5c] = 0.10
 
     # 3) Strictly GluCla-inhibitory postsynaptic targets (Mi1, Tm3, L5, T4/T5, EPG, ALPNs *_adPN/*_lPN/*_vPN, ALLN, MBON, ORN)
-    is_pure_glucl = np.array(
-        [
-            t.startswith(("Mi1", "Tm3", "L5", "T4", "T5", "EPG", "ORN", "MBON", "adPN", "lPN", "vPN", "lLN", "vLN"))
-            or t.endswith(("_adPN", "_lPN", "_vPN", "_lvPN"))
-            or ("_adPN" in t)
-            or ("_lPN" in t)
-            or ("_lvPN" in t)
-            for t in tp_arr
-        ],
-        dtype=bool,
-    )
+    is_pure_glucl = compute_pure_glucl_mask(tp_arr)
     if np.any(is_pure_glucl):
         f_eglu[is_pure_glucl] = 0.0
+    # Restrict functional dNR1/dNR2 NMDA strictly to authentic central associative/integrative targets + Tm5c
+    is_dnr12_pos = compute_dnr1_dnr2_mask(tp_arr)
+    alpha_nmda[~is_dnr12_pos] = 0.0
 
     # 3b) Persistent social/compass plateau hubs (pC1/P1 & EPG/hDelta Dmca1D L-type dendritic bistability; Deutsch 2020; Kadas 2017)
     is_pc1 = np.array([t.startswith(("pC1", "P1")) for t in tp_arr], dtype=bool)
@@ -983,6 +1016,7 @@ def build_biophysical_vectors(
         "alpha_mglura": alpha_mglura,
         "alpha_machra": alpha_machra,
         "f_eglu": f_eglu,
+        "is_pure_glucl": is_pure_glucl,
         "alpha_nmda": alpha_nmda,
         "f_ach_slow": f_ach_slow,
         "ca_frac_ach": ca_frac_ach,

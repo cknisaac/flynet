@@ -169,6 +169,21 @@ _MUSCLE_L0_MM = np.array(
 )
 _BIART_TI_FLEX_CXTR_MM = 0.010
 _BIART_LTM_FTI_MM = 0.018
+_FTI_APODEME_R_EDGE = 0.55 + 0.45 * math.cos(1.2)
+
+
+def fti_apodeme_lever_kinematics(q_ft: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Exact virtual-work pair `(r_ft_scale, q_ft_eff)` for femur-tibia apodeme lever arm `r_ft(q_ft)`.
+
+    `r_ft_scale(q) = clip(0.55 + 0.45 * cos(clip(q, -1.2, 1.2)), 0.50, 1.00)`
+    `q_ft_eff(q)   = integral_0^q r_ft_scale(u) du` so `d(dl_mm)/dq_ft == -r_apo * r_ft_scale(q_ft)`
+    identically everywhere, with `q_ft_eff(0) == 0.0` and `r_ft_scale(0) == 1.0`.
+    """
+    q_arr = np.asarray(q_ft, dtype=np.float64)
+    q_cl = np.clip(q_arr, -1.2, 1.2)
+    r_ft_scale = np.clip(0.55 + 0.45 * np.cos(q_cl), 0.50, 1.00)
+    q_ft_eff = 0.55 * q_cl + 0.45 * np.sin(q_cl) + _FTI_APODEME_R_EDGE * (q_arr - q_cl)
+    return r_ft_scale, q_ft_eff
 _HILL_VMAX_L0_S = NMJ_PARAMS["vmax_l0_s"].copy()
 _HILL_K_AF0 = float(NMJ_PARAMS["hill_a_f0"])
 _HILL_F_ECC = float(NMJ_PARAMS["hill_f_ecc"])
@@ -936,12 +951,13 @@ class HeadlessVNCMotorPort:
         qcr = self._q_cxr if q_cxr is None else np.asarray(q_cxr, dtype=np.float64).reshape(6)
         vcr = self._v_cxr if v_cxr is None else np.asarray(v_cxr, dtype=np.float64).reshape(6)
 
+        r_ft_scale, qf_eff = fti_apodeme_lever_kinematics(qf)
         q_m = np.stack(
-            [qc, -qc, qf, -qf, qt, -qt, -qty, qty, qtp, qtr, -qtr, qcr],
+            [qc, -qc, qf_eff, -qf_eff, qt, -qt, -qty, qty, qtp, qtr, -qtr, qcr],
             axis=1,
         )
         v_m = np.stack(
-            [vc, -vc, vf, -vf, vt, -vt, -vty, vty, vtp, vtr, -vtr, vcr],
+            [vc, -vc, vf * r_ft_scale, -vf * r_ft_scale, vt, -vt, -vty, vty, vtp, vtr, -vtr, vcr],
             axis=1,
         )
 

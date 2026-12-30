@@ -135,7 +135,7 @@ OPTIC_CHROMATIC_DRA_TYPES: tuple[str, ...] = (
 OPTIC_CHANNEL_TYPES_29: tuple[str, ...] = OPTIC_CHANNEL_TYPES_14 + OPTIC_CHROMATIC_DRA_TYPES
 N_OPTIC_CHROMATIC_DRA_CHANNELS: int = len(OPTIC_CHROMATIC_DRA_TYPES)  # 15
 N_OPTIC_CHANNELS_EM: int = len(OPTIC_CHANNEL_TYPES_29)                 # 29
-_EM_VPN_CACHE_SCHEMA_VERSION: int = 2
+_EM_VPN_CACHE_SCHEMA_VERSION: int = 3
 _EM_VPN_MAP_MEM_CACHE: dict[str, dict[str, Any]] = {}
 
 
@@ -251,6 +251,8 @@ def _load_or_build_malecns_em_vpn_14ch(data_dir: Path | None = None) -> dict[str
         opt_tp = tp_all[opt_rows]
         opt_fw = fw_all[opt_rows]
         opt_sd = sd_all[opt_rows]
+        opt_sc = sc_all[opt_rows]
+        vpn_tp = tp_all[vpn_rows]
         opt_sign = np.array([nt_sign_map.get(int(b), 1.0) for b in opt_bids], dtype=np.float32)
         for i in range(n_opt):
             t_nm = opt_tp[i]
@@ -267,8 +269,18 @@ def _load_or_build_malecns_em_vpn_14ch(data_dir: Path | None = None) -> dict[str
             ):
                 opt_sign[i] = 1.0
 
+        # Edge-specific target-segregated signs unified with loader.py:2089-2106:
+        #   - Dm8a/Dm8b -> Tm5c is excitatory (Clumsy/DKaiR1D; Karuppudurai 2014)
+        #   - Dm9 -> ol_sensory (R7/R8) is excitatory feedback (Heath 2020)
+        #   - Dm9 -> aMe12 and other non-sensory medulla/VPN targets remain GluCla inhibitory (-1.0)
+        oo_pre_tp = opt_tp[oo_pre]
+        oo_edge_sign = opt_sign[oo_pre].copy()
+        is_dm8_tm5c_oo = ((oo_pre_tp == "Dm8a") | (oo_pre_tp == "Dm8b")) & (opt_tp[oo_post] == "Tm5c")
+        is_dm9_sens_oo = (oo_pre_tp == "Dm9") & (opt_sc[oo_post] == "ol_sensory")
+        oo_edge_sign[is_dm8_tm5c_oo | is_dm9_sens_oo] = 1.0
+
         W_oo_abs = sparse.csr_matrix((oo_w, (oo_post, oo_pre)), shape=(n_opt, n_opt), dtype=np.float32)
-        W_oo_signed = sparse.csr_matrix((oo_w * opt_sign[oo_pre], (oo_post, oo_pre)), shape=(n_opt, n_opt), dtype=np.float32)
+        W_oo_signed = sparse.csr_matrix((oo_w * oo_edge_sign, (oo_post, oo_pre)), shape=(n_opt, n_opt), dtype=np.float32)
         deg = np.asarray(W_oo_abs.sum(axis=1)).ravel()
         inv_d = np.where(deg > 0, 1.0 / np.maximum(deg, 1.0), 0.0).astype(np.float32)
         P_oo_abs = (sparse.diags(inv_d) @ W_oo_abs).tocsr()
@@ -299,8 +311,16 @@ def _load_or_build_malecns_em_vpn_14ch(data_dir: Path | None = None) -> dict[str
         ok_vo = (vo_pre >= 0) & (vo_post >= 0)
         vo_pre, vo_post, vo_w = vo_pre[ok_vo], vo_post[ok_vo], vo_w[ok_vo]
 
+        # Edge-specific R8 -> circadian/aMe12 cholinergic excitation (Xiao et al. Nature 2023; loader.py:2101-2105)
+        # while Dm9 -> aMe12 stays GluCla inhibitory (-1.0) to preserve accessory-calyx disinhibition.
+        _circ_prefixes = ("aMe", "AMA", "s-LNv", "l-LNv", "LNd", "LPN", "DN1", "DN2", "DN3", "MeVP")
+        is_circ_vpn = np.array([str(tp_s).startswith(_circ_prefixes) for tp_s in vpn_tp], dtype=bool)
+        vo_edge_sign = opt_sign[vo_pre].copy()
+        is_r8_circ_vo = np.isin(opt_tp[vo_pre], ["R8p", "R8y", "R8d"]) & is_circ_vpn[vo_post]
+        vo_edge_sign[is_r8_circ_vo] = 1.0
+
         W_vo_abs = sparse.csr_matrix((vo_w, (vo_post, vo_pre)), shape=(n_vpn_all, n_opt), dtype=np.float32)
-        W_vo_signed = sparse.csr_matrix((vo_w * opt_sign[vo_pre], (vo_post, vo_pre)), shape=(n_vpn_all, n_opt), dtype=np.float32)
+        W_vo_signed = sparse.csr_matrix((vo_w * vo_edge_sign, (vo_post, vo_pre)), shape=(n_vpn_all, n_opt), dtype=np.float32)
 
         # Preserve full binocular / interhemispheric VPN receptive fields (do not drop contralateral columns)
         P_raw = (W_vo_abs @ C_opt).tocsr()
@@ -798,6 +818,7 @@ class VisionConfig:
     enable_dm9_color_constancy: bool = True
     enable_diagnostic_saccade_ec: bool = False
     synthesize_uv_from_blue: bool = False
+    eye_pigment: Literal["wild_type_red", "white"] = "wild_type_red"  # Sharkey et al. (Sci. Rep. 2020)
     stochastic_photons: bool = True
     yellow_ommatidia_fraction: float = 0.70  # Spineless 70% yellow (Rh4/Rh6) : 30% pale (Rh3/Rh5)
 
@@ -845,6 +866,11 @@ class VisionConfig:
             raise ValueError(f"VisionConfig.sex must be 'male' or 'female', got {self.sex!r}")
         if self.sex == "female":
             self.enable_male_love_spot = False
+        self.eye_pigment = str(self.eye_pigment).strip().lower()
+        if self.eye_pigment not in ("wild_type_red", "white"):
+            raise ValueError(
+                f"VisionConfig.eye_pigment must be 'wild_type_red' or 'white', got {self.eye_pigment!r}"
+            )
 
 
 class CompoundEyeVisionPort:
@@ -1102,6 +1128,7 @@ class CompoundEyeVisionPort:
         self.v_dm9_y = torch.full((2, N_HEX_COLS), -50.0, dtype=torch.float32, device=dev)
         self.v_dm8a = torch.full((2, N_HEX_COLS), -38.0, dtype=torch.float32, device=dev)
         self.v_dm8b = torch.full((2, N_HEX_COLS), -38.0, dtype=torch.float32, device=dev)
+        self.v_l3_chr = torch.full((2, N_HEX_COLS), -26.0, dtype=torch.float32, device=dev)
         self.v_tm5a = torch.full((2, N_HEX_COLS), -30.0, dtype=torch.float32, device=dev)
         self.v_tm5b = torch.full((2, N_HEX_COLS), -30.0, dtype=torch.float32, device=dev)
         self.v_tm5c = torch.full((2, N_HEX_COLS), -30.0, dtype=torch.float32, device=dev)
@@ -1263,7 +1290,7 @@ class CompoundEyeVisionPort:
             "last_g_trp_c6", "last_g_k_c6", "last_g_trp_r7", "last_g_trp_r8",
             "vk_adapt",
             "v_dm9", "v_dm9_p", "v_dm9_y",
-            "v_dm8a", "v_dm8b", "v_tm5a", "v_tm5b", "v_tm5c", "v_tm20",
+            "v_dm8a", "v_dm8b", "v_l3_chr", "v_tm5a", "v_tm5b", "v_tm5c", "v_tm20",
             "hb_irrad_lp",
             "v_col", "v_ct1_lo1", "v_lawf1", "v_lawf2", "v_dm4", "v_pm08_on", "v_pm08_off", "v_t2", "v_lpi",
         )
@@ -1404,8 +1431,12 @@ class CompoundEyeVisionPort:
         rh3 = (0.90 * uv_ch + 0.10 * b_ch).clamp(0.0, 100.0)
         rh4 = (0.72 * uv_ch + 0.26 * b_ch + 0.02 * g_ch).clamp(0.0, 100.0)
         rh5 = (0.12 * uv_ch + 0.76 * b_ch + 0.12 * g_ch).clamp(0.0, 100.0)
-        # Rh6 peaks ~508 nm with only weak >600 nm red sensitivity (Sharkey et al. 2020)
-        rh6 = (0.10 * b_ch + 0.82 * g_ch + 0.08 * r_ch).clamp(0.0, 100.0)
+        if self.cfg.eye_pigment == "white":
+            # Isolated Rh6 / white-eyed w^1118 peaks ~508 nm with minimal >600 nm red tail
+            rh6 = (0.10 * b_ch + 0.82 * g_ch + 0.08 * r_ch).clamp(0.0, 100.0)
+        else:
+            # Intact wild-type red-eyed D. melanogaster screening-pigment shift (Sharkey et al. 2020; sum == 1.00)
+            rh6 = (0.08 * b_ch + 0.56 * g_ch + 0.36 * r_ch).clamp(0.0, 100.0)
         return rh1, rh3, rh4, rh5, rh6
 
     @torch.no_grad()
@@ -1841,9 +1872,14 @@ class CompoundEyeVisionPort:
         r_dm9_m = torch.where(self.is_yellow_col, r_dm9_y, r_dm9_p)
         r8_m_n = torch.where(self.is_yellow_col, r8y_n, r8p_n)
 
-        # Matched daylight operating points so neutral gray sits cleanly at ~0.40 on all 4 projection types (zero saturation!)
-        self.v_tm5a.copy_(_exp_euler_v(self.v_tm5a, 1.0, -38.0, 0.45 * r_dm8a_n + 0.75 * r_dm9_y, 2.6 * r7y_n, 10.0, dt, 0.0, -72.0))
-        self.v_tm5b.copy_(_exp_euler_v(self.v_tm5b, 1.0, -38.0, 0.45 * r_dm8b_n + 0.75 * r_dm9_p, 2.6 * r7p_n, 10.0, dt, 0.0, -72.0))
+        # Matched daylight operating points so neutral gray sits cleanly at ~0.40 on all 4 projection types (zero saturation!).
+        # Dm8a/b -> Tm5c is excitatory (DKaiR1D kainate; Karuppudurai 2014), whereas Dm8a/b -> Tm5a/b is GluCla inhibitory
+        # (Kind 2021; unified with loader.py:2093-2096) balanced by cholinergic L3 OFF-luminance drive (v_l3_chr).
+        # r_dm9_p/y here denotes multi-columnar surround opponency calibrated for chromatic_hue_vector color constancy (Heath et al. 2020).
+        self.v_l3_chr.copy_(_exp_euler_v(self.v_l3_chr, 1.0, -26.0, 0.0, 2.2 * r_hist_cart, 10.0, dt, 0.0, -72.0))
+        r_l3_chr = _sig(self.v_l3_chr, -48.0, 8.0)
+        self.v_tm5a.copy_(_exp_euler_v(self.v_tm5a, 1.0, -38.0, 0.70 * r_l3_chr + 0.75 * r_dm9_y, 2.6 * r7y_n + 0.25 * r_dm8a_n, 10.0, dt, 0.0, -72.0))
+        self.v_tm5b.copy_(_exp_euler_v(self.v_tm5b, 1.0, -38.0, 0.70 * r_l3_chr + 0.75 * r_dm9_p, 2.6 * r7p_n + 0.25 * r_dm8b_n, 10.0, dt, 0.0, -72.0))
         self.v_tm5c.copy_(
             _exp_euler_v(
                 self.v_tm5c, 1.0, -38.0,

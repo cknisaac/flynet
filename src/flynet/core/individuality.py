@@ -1384,6 +1384,8 @@ def sync_tables_to_engine(
     engine.g_ld_el_trunk.copy_(engine.g_ld_trunk * engine.e_l)
     engine.g_ls_el.copy_(engine.g_ls * engine.e_l)
     engine.g_lsoma_el.copy_(engine.g_lsoma * engine.e_l)
+    if hasattr(engine, "_rebuild_nmda_csr"):
+        engine._rebuild_nmda_csr(t)
     engine.soma_spikelet.copy_(
         float(engine.params["soma_spikelet_mv"]) * (engine.g_cbf / (engine.g_lsoma + engine.g_cbf + 0.25))
     )

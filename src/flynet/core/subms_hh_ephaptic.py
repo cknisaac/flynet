@@ -2440,6 +2440,9 @@ class SubMsHHEphapticSolver:
             eng._ext_i_opto_rev.zero_()
             eng._ext_g_opto_cl.zero_()
             eng._has_ext_opto = False
+        if getattr(eng, "_has_ext_presyn_block", False):
+            eng._ext_presyn_avail.fill_(1.0)
+            eng._has_ext_presyn_block = False
         if eng._has_gk_ext:
             eng._gk_extra_ext.zero_()
             eng._has_gk_ext = False
