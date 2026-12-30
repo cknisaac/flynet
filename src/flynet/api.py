@@ -1592,7 +1592,7 @@ class FlyNet:
         eng_sd = self.engine.state_dict()
         arrays: dict[str, np.ndarray] = {
             "meta__schema_version": np.array([2], dtype=np.int32),
-            "meta__flynet_version": np.array(["1.5.1"]),
+            "meta__flynet_version": np.array(["1.5.2"]),
             "meta__preset": np.array([str(eng_sd["preset"])]),
             "meta__sex": np.array([str(self.config.sex)]),
             "meta__num_neurons": np.array([int(eng_sd["num_neurons"])], dtype=np.int64),

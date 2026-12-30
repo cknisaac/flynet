@@ -1,8 +1,8 @@
 # FlyNet `v1.5.1` Two-Pass Deep Audit Report (Biological + Code/Logic/CUDA)
 
-> **Baseline:** `c94f6e9` (`v1.5.1`, pushed `origin/main`)  
+> **Baseline:** `c94f6e9` (`v1.5.1`, pushed `origin/main`) → **Released as:** **`v1.5.2`**  
 > **Scope:** 12 parallel read-only specialist auditors across all `32` `src/flynet/` modules, `examples/sensorimotor_adapter/`, `docs/`, `README.md`, `pyproject.toml`, and `tests/`  
-> **Strict Constraints:** Zero shortcuts/backprop/game logic in `src/flynet/`; deterministic replay preserved; pickle-free `allow_pickle=False` checkpoints; version strictly `1.5.1`; local commit + lightweight tag `v1.5.1-deep-audit` (no push).
+> **Strict Constraints:** Zero shortcuts/backprop/game logic in `src/flynet/`; deterministic replay preserved; pickle-free `allow_pickle=False` checkpoints; released as `1.5.2` (annotated tag `v1.5.2`, pushed to `origin`).
 
 ---
 
@@ -78,7 +78,7 @@ Six parallel read-only auditors (`Pass2-C1` API/Types/Gym/Adapter, `Pass2-C2` En
 ## 3. Verification & Hygiene Status
 
 - **New regression suite:** [`tests/test_v151_two_pass_audit_guards.py`](../tests/test_v151_two_pass_audit_guards.py)
-- **Hygiene audit (verified by `Pass2-C6` & re-checked before commit):** `0` hardcoded local usernames/paths, `0` unsafe pickle loader flags anywhere in `src/`/`examples/`/`tests/`, `0` `@torch.jit.script` on `_fused_mb_5zone_edge_cascade`, `0` game/keyboard/switch logic inside `src/flynet/`, version strictly **`1.5.1`**.
+- **Hygiene audit (verified by `Pass2-C6` & re-checked before commit):** `0` hardcoded local usernames/paths, `0` unsafe pickle loader flags anywhere in `src/`/`examples/`/`tests/`, `0` `@torch.jit.script` on `_fused_mb_5zone_edge_cascade`, `0` game/keyboard/switch logic inside `src/flynet/`, version bumped cleanly to **`1.5.2`**.
 - **Live `full_malecns` Route A OFF-polarity check:** `loom = 670`, `recede = 291`, **`ratio = 2.302x`** (`>= 1.50x` PASS, exact Phase-3 `S.looming_disc` protocol on RTX 3080 CUDA).
 - **Pytest results:** **`55 / 55 PASSED`** (`14`-file `v1.5.1` CUDA verification suite — exact command below):
   ```bash
