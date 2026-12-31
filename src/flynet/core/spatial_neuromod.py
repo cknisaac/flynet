@@ -1556,7 +1556,7 @@ class SpatialNeuromodulatorGrid:
         if amt <= 0.0 or (not bool(self.tissue_mask_np[v])):
             return 0.0
         self.c_grid[v, sid].add_(amt).clamp_(0.0, float(self.config.c_max_uM))
-        if self._n_targets > 0:
+        if self._gather_vox_idx.numel() > 0:
             torch.index_select(self.c_grid, 0, self._gather_vox_idx, out=self._c_target_buf)
         return amt
 
@@ -1620,7 +1620,7 @@ class SpatialNeuromodulatorGrid:
         w_t = torch.from_numpy((w_arr * amt).astype(np.float32)).to(device=self.device, dtype=torch.float32)
         self.c_grid[:, sid].index_add_(0, v_t, w_t)
         self.c_grid[:, sid].clamp_(0.0, float(self.config.c_max_uM))
-        if self._n_targets > 0:
+        if self._gather_vox_idx.numel() > 0:
             torch.index_select(self.c_grid, 0, self._gather_vox_idx, out=self._c_target_buf)
         return float(w_arr.sum() * amt)
 

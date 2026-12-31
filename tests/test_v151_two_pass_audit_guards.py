@@ -601,5 +601,17 @@ def test_final_audit_bugfixes_cpu_guards() -> None:
     assert len(obs) == 6 and "sim_time_ms" in info
     sess.close()
 
+    # 11. SpatialNeuromodulatorGrid injection immediately refreshes _c_target_buf (no _n_targets AttributeError)
+    from flynet.core.spatial_neuromod import SpatialNeuromodulatorGrid
+
+    snm = SpatialNeuromodulatorGrid(eng)
+    snm.reset_state()
+    if snm._gather_vox_idx.numel() > 0:
+        v0 = int(snm._gather_vox_idx[0].item())
+        snm.inject_voxel_source(v0, "DA", 0.25)
+        assert float(snm._c_target_buf[0, 0].item()) == pytest.approx(0.25, abs=1e-5)
+    snm.inject_point_source_um([420.0, 115.0, 225.0], "DA", 0.5)
+    assert float(snm._c_target_buf.max().item()) >= 0.25
+
 
 

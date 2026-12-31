@@ -839,21 +839,28 @@ def test_r3_a4_checkpoint_zero_drift_pharmacology_and_win32_cuda_safety(tmp_path
     _reset_pharm()
     assert mb.dpm_5ht_level == 0.0
 
-    # Picrotoxin (MVP2 GABAergic g_inh_nS block onto target MBONs)
+    # Picrotoxin (real MaleCNS MBON11/MVP2 -> MBON GABAergic CSR block onto target MBONs)
     if mb.mbon11_loc.numel() > 0:
         _reset_pharm()
         eng.reset_state()
         mb.reset_state(reset_weights=True, reset_traces=True)
-        mb.mbon_rate_hz[mb.mbon11_loc] = 40.0
-        eng._ext_gi.zero_()
-        mb.step_1ms(eng, kc_spikes=torch.zeros(mb.n_kc), dan_spikes=torch.zeros(mb.n_dan))
-        gi_ctrl = float(eng._ext_gi[mb.mbon_global_i].max().item())
+        gi_ctrl = 0.0
+        for _ in range(6):
+            eng.add_external_conductance(mb.mbon11_global_i, g_exc_nS=20.0)
+            eng.step_1ms()
+            mb.step_1ms(eng)
+            gi_ctrl = max(gi_ctrl, float(eng.g_gaba[mb.mbon_global_i].max().item()))
+        _reset_pharm()
+        eng.reset_state()
+        mb.reset_state(reset_weights=True, reset_traces=True)
         eng._pharm_active = True
         eng.pharm_rdl_avail = 0.05
-        mb.mbon_rate_hz[mb.mbon11_loc] = 40.0
-        eng._ext_gi.zero_()
-        mb.step_1ms(eng, kc_spikes=torch.zeros(mb.n_kc), dan_spikes=torch.zeros(mb.n_dan))
-        gi_ptx = float(eng._ext_gi[mb.mbon_global_i].max().item())
+        gi_ptx = 0.0
+        for _ in range(6):
+            eng.add_external_conductance(mb.mbon11_global_i, g_exc_nS=20.0)
+            eng.step_1ms()
+            mb.step_1ms(eng)
+            gi_ptx = max(gi_ptx, float(eng.g_gaba[mb.mbon_global_i].max().item()))
         assert gi_ctrl > 0.1 and gi_ptx < 0.15 * gi_ctrl
 
     # Octopamine + 5-HT in PanCNSPlasticity (boosts active rotation CX gate while keeping stationary == 0.0!)
