@@ -1510,11 +1510,22 @@ def sync_tables_to_engine(
             if hasattr(glia, "arousal_dn_indices") and glia.arousal_dn_indices.numel() > 0 and hasattr(glia, "_g_ls"):
                 glia._dn_g_damp_max.copy_(glia._g_ls.index_select(0, glia.arousal_dn_indices) * float(gp["arousal_damp_g_rel"]))
 
-    # 6. Synchronize SubMsHHEphapticSolver fascicle dendritic leak buffer
+    # 6. Synchronize SubMsHHEphapticSolver fascicle dendritic leak & SIZ conductance buffers
     hh = hh_solver if hh_solver is not None else getattr(engine, "_hh_solver", None)
-    if hh is not None and hasattr(hh, "_eph_g_ld") and hasattr(hh, "_eph_neuron_idx"):
-        if hh._eph_neuron_idx.numel() > 0:
+    if hh is not None:
+        if hasattr(hh, "_eph_g_ld") and hasattr(hh, "_eph_neuron_idx") and hh._eph_neuron_idx.numel() > 0:
             hh._eph_g_ld.copy_(engine.g_ld.squeeze(1).index_select(0, hh._eph_neuron_idx))
+        if hasattr(hh, "_c_siz_eff") and hasattr(hh, "c_s") and hasattr(engine, "_g_c_base"):
+            hh._c_siz_eff.copy_(torch.maximum(hh.c_s, 0.85 * engine._g_c_base))
+            if hasattr(hh, "_gbar_na_base") and hasattr(hh, "params"):
+                hh._gbar_na_base.copy_(float(hh.params["gbar_na_ns_per_pf"]) * hh._c_siz_eff)
+            if hasattr(hh, "gbar_kv") and hasattr(hh, "params"):
+                hh.gbar_kv.copy_(float(hh.params["gbar_kv_ns_per_pf"]) * hh._c_siz_eff)
+            if hasattr(hh, "_refresh_para_isoform_vectors"):
+                hh._refresh_para_isoform_vectors(engine)
+        if hasattr(hh, "_cg_graph"):
+            hh._cg_graph = None
+            hh._cg_key = None
 
     # 7. Synchronize SpatialNeuromodulatorGrid unipolar arbor release CSRs & invalidate CUDA Graph
     if spatial_neuromod is not None and hasattr(spatial_neuromod, "rebuild_from_engine"):

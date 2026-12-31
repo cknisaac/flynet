@@ -1114,7 +1114,16 @@ class PanCNSPlasticity:
         if self._frozen or eff_strength <= 1e-5 or eff_dt_s <= 0.0:
             return
         rate = 1.0 - math.exp(-float(self.params["k_shy_sleep_s"]) * eff_strength * eff_dt_s)
-        for mult_t in (self.cx_mult, self.al_mult, self.vnc_mult, self.fbi_mult, self.fbe_mult, self.ka_mult):
+        for mult_t in (
+            self.cx_mult,
+            self.al_mult,
+            self.vnc_mult,
+            self.fbi_mult,
+            self.fbe_mult,
+            self.ka_mult,
+            self.op_mult,
+            self.lal_mult,
+        ):
             if mult_t.numel() > 0:
                 is_pot = mult_t > 1.0
                 m_pot = 1.0 + (mult_t - 1.0) * (1.0 - rate)
@@ -1220,6 +1229,9 @@ class PanCNSPlasticity:
             self.op_mult.fill_(1.0)
             self.op_vth_offset.zero_()
             self.lal_mult.fill_(1.0)
+            self._push_weights_to_engine(self._engine)
+        else:
+            # Re-apply persisted plastic weights & intrinsic op_vth_offset after engine.reset_state()
             self._push_weights_to_engine(self._engine)
 
         self._refresh_metrics(updated=False)
@@ -1426,7 +1438,10 @@ class PanCNSPlasticity:
             self._last_metrics["frozen"] = 1.0
             return dict(self._last_metrics) if return_metrics else {}
 
-        sp_1d = eng.last_spikes
+        if eng is None:
+            self._last_metrics["updated"] = 0.0
+            return dict(self._last_metrics) if return_metrics else {}
+        sp_1d = eng.presyn_gated_spikes_1d() if hasattr(eng, "presyn_gated_spikes_1d") else eng.last_spikes
         gr_1d = eng.graded_release
         rs = self._rate_scale_hz
 
@@ -1677,7 +1692,7 @@ class PanCNSPlasticity:
             fb_ts.append(self.al_r_ppl1.mean().reshape(()).to(dtype=torch.float32))
             fb_tags.append("ppl")
         if hasattr(eng, "c_da_fb"):
-            fb_ts.append(eng.c_da_fb.reshape(()).to(dtype=torch.float32))
+            fb_ts.append(torch.as_tensor(eng.c_da_fb, dtype=torch.float32, device=self.device).reshape(-1)[0])
             fb_tags.append("da")
         fb_map: dict[str, float] = {}
         if fb_ts:
@@ -1893,7 +1908,14 @@ class PanCNSPlasticity:
             "step_count": int(self._step_count),
             "update_interval_ms": int(self.update_interval_ms),
             "total_plastic_edges": int(
-                self.n_cx_edges + self.n_al_edges + self.n_vnc_edges + self.n_fbi_edges + self.n_fbe_edges + self.n_ka_edges
+                self.n_cx_edges
+                + self.n_al_edges
+                + self.n_vnc_edges
+                + self.n_fbi_edges
+                + self.n_fbe_edges
+                + self.n_ka_edges
+                + self.n_op_edges
+                + self.n_lal_edges
             ),
             "cx_er_to_epg": {
                 "n_edges": self.n_cx_edges,

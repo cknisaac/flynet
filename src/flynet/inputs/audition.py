@@ -135,15 +135,26 @@ def project_point_source_stereo(
     converging smoothly to far-field directional cosine projection at `distance_mm >= 80 mm`.
     `azimuth_deg > 0` is Left; `azimuth_deg < 0` is Right.
     """
-    m = np.asarray(mono_pcm, dtype=np.float64)
+    raw_m = np.asarray(mono_pcm)
+    if np.issubdtype(raw_m.dtype, np.unsignedinteger):
+        mid = 0.5 * float(np.iinfo(raw_m.dtype).max + 1)
+        m = (raw_m.astype(np.float64) - mid) / mid
+    elif np.issubdtype(raw_m.dtype, np.signedinteger):
+        m = raw_m.astype(np.float64) / float(-np.iinfo(raw_m.dtype).min)
+    else:
+        m = raw_m.astype(np.float64)
     if m.ndim != 1:
         raise ValueError(f"Expected 1D mono_pcm, got shape {m.shape}")
     if m.size == 0:
         return np.zeros((0, 2), dtype=np.float32)
+    m = np.clip(np.nan_to_num(m, nan=0.0, posinf=10.0, neginf=-10.0), -10.0, 10.0)
 
-    phi = math.radians(float(azimuth_deg))
-    el = math.radians(float(elevation_deg))
-    r_src = max(1.0, float(distance_mm))
+    az_f = float(azimuth_deg)
+    el_f = float(elevation_deg)
+    d_f = float(distance_mm)
+    phi = math.radians(az_f if math.isfinite(az_f) else 0.0)
+    el = math.radians(el_f if math.isfinite(el_f) else 0.0)
+    r_src = max(1.0, d_f if math.isfinite(d_f) else 10.0)
 
     # Source position & radially oriented wing-dipole axis in head frame (+X forward, +Y left, +Z up)
     dir_src = np.array(
@@ -352,7 +363,8 @@ class _SingleHopfAristaState:
                 f_stop1 = k_sp * x * (0.25 * xr1 * xr1) if abs(xr1) > 0.25 else 0.0
                 a1 = (f_air + eta - gamma * v - k_sp * x - f_stop1 + f_gs1) * inv_m
 
-                xm = x + half_dt * v
+                x_lim = 4.0 * c.x_max_m
+                xm = max(-x_lim, min(x_lim, x + half_dt * v))
                 vm = v + half_dt * a1
                 xapm = xap + half_dt * dxap1
                 xamm = xam + half_dt * dxam1
@@ -369,7 +381,7 @@ class _SingleHopfAristaState:
                 f_stop2 = k_sp * xm * (0.25 * xr2 * xr2) if abs(xr2) > 0.25 else 0.0
                 a2 = (f_air + eta - gamma * vm - k_sp * xm - f_stop2 + f_gs2) * inv_m
 
-                x += dt * vm
+                x = max(-x_lim, min(x_lim, x + dt * vm))
                 v += dt * a2
                 xap += dt * dxap2
                 xam += dt * dxam2
@@ -653,11 +665,19 @@ class HopfStereoAristaPort:
         sample_rate_hz: int | None = None,
     ) -> np.ndarray:
         """Convert mono/stereo audio chunk to exact `(target_ms * 16, 2)` float64 at 16 kHz."""
-        n_target = max(1, int(target_ms)) * SAMPLES_PER_MS
+        eff_ms = max(1, int(target_ms))
+        n_target = eff_ms * SAMPLES_PER_MS
         if audio is None:
             return np.zeros((n_target, 2), dtype=np.float64)
 
-        arr = np.asarray(audio, dtype=np.float64)
+        raw = np.asarray(audio)
+        if np.issubdtype(raw.dtype, np.unsignedinteger):
+            mid = 0.5 * float(np.iinfo(raw.dtype).max + 1)
+            arr = (raw.astype(np.float64) - mid) / mid
+        elif np.issubdtype(raw.dtype, np.signedinteger):
+            arr = raw.astype(np.float64) / float(-np.iinfo(raw.dtype).min)
+        else:
+            arr = raw.astype(np.float64)
         if arr.size == 0:
             return np.zeros((n_target, 2), dtype=np.float64)
         if arr.ndim == 1:
@@ -671,21 +691,23 @@ class HopfStereoAristaPort:
         else:
             raise ValueError(f"Expected mono (K,) or stereo (K, 2) audio, got shape {arr.shape}")
 
-        stereo = np.nan_to_num(stereo, nan=0.0, posinf=1.0, neginf=-1.0)
+        stereo = np.clip(np.nan_to_num(stereo, nan=0.0, posinf=10.0, neginf=-10.0), -10.0, 10.0)
         n_in = stereo.shape[0]
-        if n_in == n_target and (sample_rate_hz is None or int(sample_rate_hz) == INTERNAL_SR_HZ):
+        sr_in = INTERNAL_SR_HZ if sample_rate_hz is None else max(250, int(sample_rate_hz))
+        if n_in == n_target and sr_in == INTERNAL_SR_HZ:
             return np.ascontiguousarray(stereo, dtype=np.float64)
 
-        if sample_rate_hz is not None and int(sample_rate_hz) != INTERNAL_SR_HZ:
-            sr_in = max(250, int(sample_rate_hz))
-            n_expected = max(1, int(round(target_ms * sr_in / 1000.0)))
-            if n_in > n_expected:
-                stereo = stereo[:n_expected]
-                n_in = n_expected
-            elif 0 < n_in < n_expected:
-                pad = np.zeros((n_expected - n_in, 2), dtype=np.float64)
-                stereo = np.vstack([stereo, pad])
-                n_in = n_expected
+        n_expected = n_target if sr_in == INTERNAL_SR_HZ else max(1, int(round(eff_ms * sr_in / 1000.0)))
+        if n_in > n_expected:
+            stereo = stereo[:n_expected]
+            n_in = n_expected
+        elif 0 < n_in < n_expected:
+            pad = np.zeros((n_expected - n_in, 2), dtype=np.float64)
+            stereo = np.vstack([stereo, pad])
+            n_in = n_expected
+
+        if sr_in == INTERNAL_SR_HZ:
+            return np.ascontiguousarray(stereo, dtype=np.float64)
 
         if n_in == 1:
             return np.repeat(stereo, n_target, axis=0)
@@ -964,7 +986,8 @@ class HopfStereoAristaPort:
         sg = max(0.15, min(1.0, float(sensory_gate)))
 
         # Ectotherm Q10 + optional mosquito-style (Culex/Anopheles) peripheral OA/5-HT/efferent Hopf modulation.
-        t_c = float(body_temp_c) if body_temp_c is not None else float(getattr(engine, "body_temp_c", c.temp_ref_c))
+        raw_tc = float(body_temp_c) if body_temp_c is not None else float(getattr(engine, "body_temp_c", c.temp_ref_c))
+        t_c = float(np.clip(raw_tc, 0.0, 50.0)) if math.isfinite(raw_tc) else float(c.temp_ref_c)
         q10_scale = float(c.hopf_q10 ** ((t_c - c.temp_ref_c) / 10.0))
         if c.enable_mosquito_efferent_demo:
             k_h = 0.35
@@ -1186,15 +1209,15 @@ class HopfStereoAristaPort:
         r_head = np.eye(3, dtype=np.float64)
         v_head_mps = np.zeros(3, dtype=np.float64)
         if body_pose:
-            if "thorax_quat" in body_pose:
+            if body_pose.get("thorax_quat") is not None:
                 r_head = _quat_to_rotmat(body_pose["thorax_quat"])
-            elif "quat" in body_pose:
+            elif body_pose.get("quat") is not None:
                 r_head = _quat_to_rotmat(body_pose["quat"])
-            if "head_angles_rad" in body_pose:
+            if body_pose.get("head_angles_rad") is not None:
                 ha = np.asarray(body_pose["head_angles_rad"], dtype=np.float64).reshape(-1)
-                if ha.size >= 3:
+                if ha.size >= 3 and bool(np.all(np.isfinite(ha[:3]))):
                     r_head = r_head @ _euler_ypr_to_rotmat(float(ha[0]), float(ha[1]), float(ha[2]))
-            if "linvel_mm_s" in body_pose:
+            if body_pose.get("linvel_mm_s") is not None:
                 lv = np.asarray(body_pose["linvel_mm_s"], dtype=np.float64).reshape(-1)
                 if lv.size >= 3:
                     v_head_mps = 1e-3 * np.nan_to_num(lv[:3], nan=0.0, posinf=1e4, neginf=-1e4)

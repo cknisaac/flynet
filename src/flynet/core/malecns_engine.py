@@ -510,7 +510,7 @@ def _fused_unipolar_3comp_step(
     g_kcnq.copy_(g_kcnq_n)
     ref.copy_(ref_n)
     last_spikes_col.copy_(sp_f)
-    graded_release_col.copy_(r_grade + r_cat_burst)
+    graded_release_col.copy_((r_grade + r_cat_burst) * axo_presyn_gate * pharm_ca_rel_avail)
     return sp, sp_f, a_eff, v_d_n, p_rel_pre, r_grade, r_cat_burst
 
 
@@ -996,6 +996,12 @@ class MaleCNSEngine:
         self.alpha_machra = _col("alpha_machra", 0.0)
         self.f_eglu = _col("f_eglu", 0.0)
         self.alpha_nmda = _col("alpha_nmda", 0.18)
+        dnr12_init_mask = compute_dnr1_dnr2_mask(
+            self.cell_types,
+            superclasses=self.superclasses,
+            flywire_types=getattr(self, "flywire_types", None),
+        )
+        self.alpha_nmda.masked_fill_(~torch.from_numpy(dnr12_init_mask).to(device=dev).unsqueeze(1), 0.0)
         self.tau_gaba_vec = _col("tau_gaba_vec", float(self.params["tau_gaba_ms"])).clamp_min(0.5)
         self._is_ort_target = (
             torch.from_numpy(ort_has_in_np).to(device=dev).unsqueeze(1) | (self.tau_gaba_vec < 3.0)
@@ -1351,12 +1357,22 @@ class MaleCNSEngine:
         dev = self.device
         tau_nmda_ms = float(self.params.get("tau_nmda_ms", 35.0))
         tau_ach_ms = max(1e-6, float(self.params.get("tau_ach_ms", 2.5)))
-        self._g_nmda_cap = float(self.params.get("nmda_cap_rel", 2.2)) * (self.g_ld + self.g_c)
+        cap_new = float(self.params.get("nmda_cap_rel", 2.2)) * (self.g_ld + self.g_c)
+        if hasattr(self, "_g_nmda_cap") and self._g_nmda_cap.shape == cap_new.shape:
+            self._g_nmda_cap.copy_(cap_new)
+        else:
+            self._g_nmda_cap = cap_new
         f_eglu_np = t.get("f_eglu", np.zeros(n, dtype=np.float32)).astype(np.float32)
         scale_glucl_np = t.get("scale_glucl", np.ones(n, dtype=np.float32)).astype(np.float32)
         alpha_nmda_raw = t.get("alpha_nmda", np.zeros(n, dtype=np.float32)).astype(np.float32)
-        dnr12_mask = compute_dnr1_dnr2_mask(self.cell_types)
+        dnr12_mask = compute_dnr1_dnr2_mask(
+            self.cell_types,
+            superclasses=self.superclasses,
+            flywire_types=getattr(self, "flywire_types", None),
+        )
         alpha_nmda_np = np.where(dnr12_mask, alpha_nmda_raw, 0.0).astype(np.float32)
+        if hasattr(self, "alpha_nmda") and self.alpha_nmda.shape == (n, 1):
+            self.alpha_nmda.copy_(torch.from_numpy(alpha_nmda_np).to(device=dev, dtype=torch.float32).unsqueeze(1))
         is_glu_pre_np = t.get("is_glu_pre", (t["nt_code"] == 3).astype(np.uint8)).astype(bool)
         tau_ratio_nmda = tau_nmda_ms / tau_ach_ms
         nmda_r_parts: list[np.ndarray] = []
@@ -1922,9 +1938,14 @@ class MaleCNSEngine:
         if k == 0:
             return
         avail = (1.0 - self._to_val_tensor(block_frac, k).clamp(0.0, 1.0)).unsqueeze(1)
-        prev = self._ext_presyn_avail.index_select(0, idx_t)
-        self._ext_presyn_avail.index_copy_(0, idx_t, torch.minimum(prev, avail))
+        self._ext_presyn_avail.scatter_reduce_(0, idx_t.unsqueeze(1), avail, reduce="amin", include_self=True)
         self._has_ext_presyn_block = True
+
+    def presyn_gated_spikes_1d(self) -> torch.Tensor:
+        """Return 1D spikes attenuated by any staged presynaptic vesicular blockade (e.g. `shi^ts1`)."""
+        if self._has_ext_presyn_block:
+            return self.last_spikes * self._ext_presyn_avail.squeeze(1)
+        return self.last_spikes
 
     @torch.no_grad()
     def add_global_current_pA(
@@ -2148,6 +2169,7 @@ class MaleCNSEngine:
         self._dn_lat_girk.zero_()
         self.chill_coma_paralysis = 0.0
         self._locomotor_speed_mm_s = 0.0
+        self.set_body_temperature_c(float(self.params.get("temp_ref_c", 23.0)), force=True)
 
         self.sp_cnt.zero_()
         self.sim_time_ms = 0.0
@@ -2292,7 +2314,7 @@ class MaleCNSEngine:
     def _update_wireless_gpcr_pools(self) -> None:
         if not self.enable_neuromodulators:
             return
-        sp_1d = self.last_spikes
+        sp_1d = self.presyn_gated_spikes_1d()
         da_scale = self.pharm_da_synth_scale
 
         def _upd(c_t: torch.Tensor, q_c: float, src: torch.Tensor, gain: float = 0.05) -> None:
@@ -2417,8 +2439,11 @@ class MaleCNSEngine:
             self._zeros_n,
         )
         a_eff_q = (sp_eff_q + r_grade_q + r_cat_burst) * self._axo_presyn_gate
-        if self.pharm_ca_rel_avail < 1.0:
-            a_eff_q = a_eff_q * self.pharm_ca_rel_avail
+        eff_ca_rel = self.pharm_ca_rel_avail * (
+            (1.0 - 0.70 * self.chill_coma_paralysis) if self.chill_coma_paralysis > 0.05 else 1.0
+        )
+        if eff_ca_rel < 1.0:
+            a_eff_q = a_eff_q * eff_ca_rel
         return a_eff_q, r_grade_q
 
     def _inject_spontaneous_minis(self, tree_active: bool, pharm_on: bool) -> None:
@@ -2811,7 +2836,7 @@ class MaleCNSEngine:
         # Optional O(N) polyadic Binomial evoked quantal release & ribbon shot noise (unbiased mean 1.0, 0 CUDA syncs!)
         if self.enable_quantal_noise:
             a_eff, r_grade_q = self._apply_quantal_release_noise(sp_f, p_rel_pre, r_grade_det, r_cat_burst)
-            self._graded_release_col.copy_(r_grade_q + r_cat_burst)
+            self._graded_release_col.copy_((r_grade_q + r_cat_burst) * self._axo_presyn_gate * eff_ca_rel_avail)
 
         # Back-substitute implicit Schur branch potentials `V_b^{n+1} = alpha_b + beta_b * V_dend^{n+1}`
         if tree_active:
@@ -2827,6 +2852,8 @@ class MaleCNSEngine:
         # 11. Update KC mAChR-B slow GIRK K+ trace
         if self.enable_machrb and self.n_kc > 0:
             self._sp_kc_col.copy_(sp_f.index_select(0, self.kc_i))
+            if self._has_ext_presyn_block:
+                self._sp_kc_col.mul_(self._ext_presyn_avail.index_select(0, self.kc_i))
             self.gk_machrb.mul_(self.q_machrb).add_(torch.sparse.mm(self.w_machrb_gpu, self._sp_kc_col))
 
         # 12. Update DN/AN/defensive zero-sync GPU monitors & wireless GPCR pools from live spikes
@@ -2922,6 +2949,7 @@ class MaleCNSEngine:
             "_ext_ge", "_ext_gi", "_ext_g_glucl",
             "_ext_i_d_pA", "_ext_i_s_pA", "_ext_i_soma_pA",
             "_ext_g_opto", "_ext_i_opto_rev", "_ext_g_opto_cl",
+            "_ext_presyn_avail",
             "_gk_extra_ext",
         )
         tensors = {k: getattr(self, k).detach().cpu().clone() for k in tensor_keys}
@@ -2931,6 +2959,7 @@ class MaleCNSEngine:
                 1 if self._has_gk_ext else 0,
                 1 if self._has_ext_opto else 0,
                 1 if self._glia_injected_ek_leak else 0,
+                1 if self._has_ext_presyn_block else 0,
             ],
             dtype=torch.int8,
         )
@@ -3024,7 +3053,14 @@ class MaleCNSEngine:
             if km_v.numel() == self.km_csr_pos.numel():
                 self.update_w_tri_values(self.km_csr_pos, km_v.to(device=self.device))
 
-        self.gen.set_state(state["rng_state"].detach().cpu().to(dtype=torch.uint8))
+        rng_t = state["rng_state"].detach().cpu().to(dtype=torch.uint8).reshape(-1)
+        if rng_t.numel() == self.gen.get_state().numel():
+            try:
+                self.gen.set_state(rng_t)
+            except RuntimeError:
+                self.gen.manual_seed(int(state["seed"]))
+        else:
+            self.gen.manual_seed(int(state["seed"]))
         self.sim_time_ms = float(state["sim_time_ms"])
         self.seed = int(state["seed"])
 
@@ -3035,6 +3071,9 @@ class MaleCNSEngine:
             self._has_gk_ext = bool(fl[1] != 0) if len(fl) > 1 else False
             self._has_ext_opto = bool(fl[2] != 0) if len(fl) > 2 else False
             self._glia_injected_ek_leak = bool(fl[3] != 0) if len(fl) > 3 else False
+            self._has_ext_presyn_block = bool(fl[4] != 0) if len(fl) > 4 else False
+            if "_ext_presyn_avail" not in tensors or not self._has_ext_presyn_block:
+                self._ext_presyn_avail.fill_(1.0)
         else:
             self._ext_ge.zero_()
             self._ext_gi.zero_()
@@ -3047,6 +3086,8 @@ class MaleCNSEngine:
             self._ext_i_opto_rev.zero_()
             self._ext_g_opto_cl.zero_()
             self._has_ext_opto = False
+            self._ext_presyn_avail.fill_(1.0)
+            self._has_ext_presyn_block = False
             self._gk_extra_ext.zero_()
             self._has_gk_ext = False
             self._glia_injected_ek_leak = False

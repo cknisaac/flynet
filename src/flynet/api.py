@@ -98,6 +98,7 @@ _ENG_EXT_BUFFER_KEYS: frozenset[str] = frozenset({
     "_ext_g_opto",
     "_ext_i_opto_rev",
     "_ext_g_opto_cl",
+    "_ext_presyn_avail",
     "_gk_extra_ext",
     "_ext_flags_t",
 })
@@ -781,6 +782,7 @@ class FlyNet:
         wind_fwd: float = 0.0,
         wind_lat: float = 0.0,
         step_pharmacology: bool = True,
+        _read_vision_sky_grad: bool = False,
     ) -> torch.Tensor:
         """Advance Pharmacology + 3D Dendrites + Viscera/Circadian + 32 Peptides + Glia/Sleep/SHY + CNS + Spatial Neuromod + Plasticity by 1 ms."""
         if step_pharmacology:
@@ -927,11 +929,12 @@ class FlyNet:
             )
 
         need_oa_sync = self.config.body != "dn_direct" and hasattr(self.engine, "c_oa_vuma1")
+        need_sky_sync = bool(_read_vision_sky_grad) and hasattr(self.vision_port, "_sky_grad_deg_t") and hasattr(self.vision_port, "_sky_grad_ang_t")
         if self.mb is not None:
             k_upd = max(1, int(self.mb.edge_update_interval_ms))
             need_atp = (self.glia is not None) and (((self.mb._step_counter + 1) % k_upd) == 0)
             need_pdf = self.peptides is not None
-            # Pack ATP gate, PDF occupancy, and c_oa_vuma1 into ONE GPU->CPU transfer per ms!
+            # Pack ATP gate, PDF occupancy, c_oa_vuma1, and skylight gradient into ONE GPU->CPU transfer per ms!
             sync_ts: list[torch.Tensor] = []
             sync_tags: list[str] = []
             if need_atp:
@@ -943,6 +946,11 @@ class FlyNet:
             if need_oa_sync:
                 sync_ts.append(self.engine.c_oa_vuma1.reshape(()).to(dtype=torch.float32))
                 sync_tags.append("oa")
+            if need_sky_sync:
+                sync_ts.append(self.vision_port._sky_grad_deg_t.reshape(()).to(device=self.engine.device, dtype=torch.float32))
+                sync_tags.append("sky_d")
+                sync_ts.append(self.vision_port._sky_grad_ang_t.reshape(()).to(device=self.engine.device, dtype=torch.float32))
+                sync_tags.append("sky_a")
             sync_vals: dict[str, float] = {}
             if sync_ts:
                 packed = torch.stack(sync_ts).detach().cpu().tolist()
@@ -952,6 +960,9 @@ class FlyNet:
             pdf_v = sync_vals.get("pdf", self.viscera.pdf_level if self.viscera is not None else 0.60)
             if need_oa_sync:
                 self._last_oa_vuma1_f = sync_vals.get("oa", 0.0)
+            if "sky_d" in sync_vals:
+                sky_grad_degree = sync_vals["sky_d"]
+                sky_grad_angle_rad = sync_vals["sky_a"]
 
             zt_mb = self.viscera.circadian_hour if self.viscera is not None else None
             clk_amp = self.viscera.circadian_clock_amplitude if self.viscera is not None else 0.0
@@ -972,8 +983,24 @@ class FlyNet:
                 dnpf_level=dnpf_mb,
                 energy_reserve=eres_mb,
             )
-        elif need_oa_sync:
-            self._last_oa_vuma1_f = float(self.engine.c_oa_vuma1.item())
+        elif need_oa_sync or need_sky_sync:
+            sync_ts_light: list[torch.Tensor] = []
+            sync_tags_light: list[str] = []
+            if need_oa_sync:
+                sync_ts_light.append(self.engine.c_oa_vuma1.reshape(()).to(dtype=torch.float32))
+                sync_tags_light.append("oa")
+            if need_sky_sync:
+                sync_ts_light.append(self.vision_port._sky_grad_deg_t.reshape(()).to(device=self.engine.device, dtype=torch.float32))
+                sync_tags_light.append("sky_d")
+                sync_ts_light.append(self.vision_port._sky_grad_ang_t.reshape(()).to(device=self.engine.device, dtype=torch.float32))
+                sync_tags_light.append("sky_a")
+            packed_light = torch.stack(sync_ts_light).detach().cpu().tolist()
+            vals_light = {tag_k: float(v_k) for tag_k, v_k in zip(sync_tags_light, packed_light)}
+            if need_oa_sync:
+                self._last_oa_vuma1_f = vals_light["oa"]
+            if "sky_d" in vals_light:
+                sky_grad_degree = vals_light["sky_d"]
+                sky_grad_angle_rad = vals_light["sky_a"]
 
         if self.pan_plasticity is not None:
             ka_da = self.mb.c_da_kc.max(dim=1).values if self.mb is not None else None
@@ -1095,7 +1122,11 @@ class FlyNet:
         )
 
         # Precompute step-invariant cue scalars once outside the 1 ms inner loop
-        odor_eff = _merge_cva_into_odor(s.odor, float(s.cva_pheromone)) if float(s.cva_pheromone) > 0.0 else s.odor
+        odor_eff = (
+            _merge_cva_into_odor(s.odor, float(s.cva_pheromone))
+            if (float(s.cva_pheromone) > 0.0 and _extract_cva_from_odor(s.odor, self._da1_glom_idx) <= 0.0)
+            else s.odor
+        )
         odor_cva_in = _extract_cva_from_odor(odor_eff, self._da1_glom_idx)
         vis_contrast: float | None = _compute_visual_contrast(s.vision) if s.vision is not None else None
         pol_deg: float | None = float(s.sky_pol_degree) if float(s.sky_pol_degree) > 0.0 else None
@@ -1117,7 +1148,13 @@ class FlyNet:
         sug_f = float(s.sugar) if math.isfinite(float(s.sugar)) else 0.0
         wat_f = float(s.water) if math.isfinite(float(s.water)) else 0.0
         aa_f = float(s.amino_acid) if math.isfinite(float(s.amino_acid)) else 0.0
+        prot_f = float(s.protein_ingest) if math.isfinite(float(s.protein_ingest)) else 0.0
         salt_f = float(s.salt_mM) if math.isfinite(float(s.salt_mM)) else 0.0
+        m_pher_f = float(s.male_pheromone_7_t) if math.isfinite(float(s.male_pheromone_7_t)) else 0.0
+        f_pher_f = float(s.female_pheromone_7_11_hd) if math.isfinite(float(s.female_pheromone_7_11_hd)) else 0.0
+        crowd_f = float(s.crowding_drive) if math.isfinite(float(s.crowding_drive)) else 0.0
+        hum_f = float(s.humidity_rel) if math.isfinite(float(s.humidity_rel)) else 0.55
+        amb_temp_f = float(s.temperature_c) if math.isfinite(float(s.temperature_c)) else 23.0
         arousal_shock = float(max(h_noci_f, 0.75 * bit_f, 0.85 * tact_max))
         salience_dishab = float(
             max(sug_f, wat_f, bit_f, aa_f, h_noci_f, 1.0 if salt_f > 200.0 else 0.0)
@@ -1156,6 +1193,7 @@ class FlyNet:
             ant_angles = last_pose.get("antennal_angles_rad", last_pose.get("ant_angles_rad", None))
             sky_grad_deg = 0.0
             sky_grad_ang = 0.0
+            read_vis_sky = False
             if s.vision is not None or s.sky_pol_degree > 0.0:
                 # Only apply 3D world-frame retinal ray rotation when an embodied 3D plant provides
                 # a physically damped `head_world_rotmat`; headless `dn_direct`/`vnc_motor` modes
@@ -1174,6 +1212,7 @@ class FlyNet:
                     p1_arousal=self.peptides.p1_courtship_state if self.peptides is not None else None,
                     return_metrics=False,
                 )
+                read_vis_sky = hasattr(self.vision_port, "_sky_grad_deg_t") and hasattr(self.vision_port, "_sky_grad_ang_t")
             if s.vision is not None or s.ocelli is not None:
                 self.ocelli_port.step_1ms(
                     self.engine,
@@ -1232,9 +1271,10 @@ class FlyNet:
             # Closed-loop 3D labellar & tarsal physical contact gating (open_loop default preserves 100% v1.2 behavior!)
             lab_mode = getattr(self.body_port, "labellum_contact_mode", "open_loop")
             if lab_mode == "closed_loop":
-                per_gate = float(
+                raw_pg = float(
                     last_pose.get("per_contact_gate_phys", getattr(self.body_port, "per_contact_gate_phys", 0.0))
                 )
+                per_gate = max(0.0, min(1.0, raw_pg)) if math.isfinite(raw_pg) else 0.0
                 eff_food_hard = float(
                     last_pose.get("food_hardness_eff", getattr(self.body_port, "food_hardness_eff", s.food_hardness))
                 )
@@ -1243,8 +1283,8 @@ class FlyNet:
                 eff_food_hard = float(s.food_hardness)
             leg_gates = getattr(self.body_port, "leg_contact_gates_6", None)
 
-            # Optical tissue heating couples into peripheral thermoreceptors & visceral/engine Q10!
-            eff_temp_c = float(s.temperature_c) + float(self.opto.optical_heating_delta_c)
+            # Local optical head heating couples into peripheral thermoreceptors (not ambient thorax/abdomen convection!)
+            eff_temp_c = amb_temp_f + float(self.opto.optical_heating_delta_c)
 
             self.world_port.step_1ms(
                 self.engine,
@@ -1283,10 +1323,9 @@ class FlyNet:
                 leg_contact_gates=leg_gates,
                 custom_currents_pA=s.custom_currents_pA,
             )
-            self.opto.step_1ms(self.engine)
+            self.opto.step_1ms(self.engine, sample_probes=False)
             # v1.6.0: Bristle touch propagates strictly through primary mechanosensory afferents
             # inside `world_port` -> VNC connectome (removed direct `body_port.set_bristle_touch` bypass).
-            eff_temp_c = float(s.temperature_c) + float(self.opto.optical_heating_delta_c)
 
             # Unified cVA drive from explicit `cva_pheromone`, `cVA`/`DA1` odor stimulus, OR `Or67d/DA1` ORN conductance
             da1_g = float(np.max(self.world_port.last_orn_g_lr[:, self._da1_glom_idx]))
@@ -1306,21 +1345,21 @@ class FlyNet:
                 sugar_input=max(0.0, min(1.0, sug_f * per_gate)),
                 water_input=max(0.0, min(1.0, wat_f * per_gate)),
                 caloric_density=s.caloric_density,
-                amino_acid_input=float(s.amino_acid),
-                protein_ingest=float(s.protein_ingest),
-                salt_mM_input=float(s.salt_mM),
-                bitter_input=float(s.bitter),
+                amino_acid_input=max(0.0, min(1.0, aa_f * per_gate)),
+                protein_ingest=max(0.0, min(1.0, prot_f * per_gate)),
+                salt_mM_input=max(0.0, salt_f * per_gate),
+                bitter_input=max(0.0, min(1.0, bit_f * per_gate)),
                 food_hardness=eff_food_hard,
-                male_pheromone=float(s.male_pheromone_7_t),
-                female_pheromone=float(s.female_pheromone_7_11_hd),
+                male_pheromone=max(0.0, m_pher_f),
+                female_pheromone=max(0.0, f_pher_f),
                 cva_pheromone=cva_drv,
-                crowding_drive=float(s.crowding_drive),
+                crowding_drive=max(0.0, crowd_f),
                 song_ipi_drive=song_ipi_drv,
                 muscle_power_uW=float(last_pose.get("muscle_power_uW", 0.0)),
                 flight_power_uW=float(last_pose["flight_power_uW"]) if "flight_power_uW" in last_pose else None,
                 leg_power_uW=float(last_pose["leg_power_uW"]) if "leg_power_uW" in last_pose else None,
-                ambient_temp_c=eff_temp_c,
-                humidity_rel=float(s.humidity_rel),
+                ambient_temp_c=amb_temp_f,
+                humidity_rel=max(0.0, min(1.0, hum_f)),
                 light_level=light_lvl,
                 visual_wake_drive=vis_wake_in,
                 v_fwd=self._last_v_fwd,
@@ -1334,7 +1373,9 @@ class FlyNet:
                 wind_fwd=w_fwd,
                 wind_lat=w_lat,
                 step_pharmacology=False,
+                _read_vision_sky_grad=read_vis_sky,
             )
+            self.opto.sample_probes_1ms(self.engine)
 
             # Zero-sync GPU 0-D tensor accumulation (read back ONCE after loop!)
             total_spikes_t.add_(spikes.sum())
@@ -1347,7 +1388,7 @@ class FlyNet:
                 if idx_t.numel() > 0:
                     dn_sums_t[name].add_(spikes.index_select(0, idx_t).mean())
 
-            oa_val = self._last_oa_vuma1_f if need_body_oa else 0.0
+            oa_val = min(1.0, self._last_oa_vuma1_f + self.pharmacology.pharm_oa_bath) if need_body_oa else 0.0
             motor_out = self.body_port.step_1ms(
                 spikes,
                 engine=self.engine,
@@ -1409,16 +1450,16 @@ class FlyNet:
                 self.engine.add_external_conductance(
                     self._idx_dpm, g_exc_nS=float(dpm_consolidation_drive_nS * max(0.55, atp_gate))
                 )
-            self.opto.step_1ms(self.engine)
-            eff_temp_c = 23.0 + float(self.opto.optical_heating_delta_c)
+            self.opto.step_1ms(self.engine, sample_probes=False)
             spikes = self._step_core_1ms(
                 is_sleeping=is_sleeping,
                 dishabituate_signal=0.0,
                 sugar_input=0.0,
                 water_input=0.0,
-                ambient_temp_c=eff_temp_c,
+                ambient_temp_c=23.0,
                 light_level=0.0,
             )
+            self.opto.sample_probes_1ms(self.engine)
             total_spikes_t.add_(spikes.sum())
 
             if self._idx_mbon_app.numel() > 0:
@@ -1430,7 +1471,17 @@ class FlyNet:
                 if idx_t.numel() > 0:
                     dn_sums_t[name].add_(spikes.index_select(0, idx_t).mean())
 
-            self.body_port.step_1ms(spikes, engine=self.engine, inject_proprioception=True)
+            need_oa_rest = self.config.body != "dn_direct" and hasattr(self.engine, "c_oa_vuma1")
+            oa_rest = min(1.0, self._last_oa_vuma1_f + self.pharmacology.pharm_oa_bath) if need_oa_rest else 0.0
+            m_rest = self.body_port.step_1ms(
+                spikes, engine=self.engine, octopamine=oa_rest, inject_proprioception=True
+            )
+            if m_rest.body_pose:
+                self._last_body_pose = m_rest.body_pose
+            is_mj_rest = self.config.body.startswith("mujoco")
+            vs_rest = 0.08 if is_mj_rest else 1.0
+            self._last_v_fwd = float(np.clip(m_rest.forward * vs_rest, -1.5, 1.5))
+            self._last_v_lat = float(np.clip(-m_rest.lateral * vs_rest, -1.5, 1.5))
 
         tel_tensors = [total_spikes_t, mbon_app_t, mbon_avd_t] + [dn_sums_t[k] for k in self._dn_telemetry_names]
         tel_vals = torch.stack(tel_tensors).detach().cpu().tolist()
@@ -1566,13 +1617,26 @@ class FlyNet:
     def reset(
         self,
         *,
+        seed: int | None = None,
         reset_plasticity_weights: bool = True,
         washout_drugs: bool = True,
         reseed_rng: bool | None = None,
     ) -> None:
         """Reset neural membrane dynamics, glia/ATP, opto/pharmacology, sensory adaptation states, and body pose."""
         do_reseed = reset_plasticity_weights if reseed_rng is None else bool(reseed_rng)
-        self.engine.reset_state(reseed_rng=do_reseed)
+        if seed is not None:
+            s_i = int(seed)
+            self.config.seed = s_i
+            if self.pan_plasticity is not None:
+                self.pan_plasticity._cx_seed = s_i + 404
+            if hasattr(self.vision_port, "seed"):
+                self.vision_port.seed = s_i
+            if hasattr(self.audition_port, "_seed"):
+                self.audition_port._seed = s_i
+            if hasattr(self.world_port, "_seed"):
+                self.world_port._seed = s_i
+            do_reseed = True
+        self.engine.reset_state(seed=seed, reseed_rng=do_reseed)
         self.pharmacology.reset(washout_drugs=washout_drugs, engine=self.engine)
         if self.mb is not None:
             self.mb.reset_state(reset_weights=reset_plasticity_weights, reset_traces=True)
@@ -1872,42 +1936,58 @@ class FlyNet:
                 "tensors": eng_tensors,
             }
             self.engine.load_state_dict(eng_sd)
+            saved_seed = int(eng_sd["seed"])
+            self.config.seed = saved_seed
+            if self.pan_plasticity is not None:
+                self.pan_plasticity._cx_seed = saved_seed + 404
+            if hasattr(self.vision_port, "seed"):
+                self.vision_port.seed = saved_seed
+            if hasattr(self.audition_port, "_seed"):
+                self.audition_port._seed = saved_seed
+            if hasattr(self.world_port, "_seed"):
+                self.world_port._seed = saved_seed
 
             # 2. 2-Level 8-Branch Dendritic Tree (restores enable_nmda, w_branch_vals, ext branch buffers)
             dend_num_k = "dend_m__num_neurons" if "dend_m__num_neurons" in files else "dend_meta__num_neurons"
-            if self.dendrites is not None and dend_num_k in files:
-                dend_sd: dict[str, Any] = {
-                    "num_neurons": int(_get_meta("dend_m__num_neurons", "dend_meta__num_neurons")),
-                    "n_branches": int(_get_meta("dend_m__n_branches", "dend_meta__n_branches")),
-                    "enable_nmda": bool(int(_get_meta("dend_m__enable_nmda", "dend_meta__enable_nmda", 1)) != 0),
-                    "sim_time_ms": float(_get_meta("dend_m__sim_time_ms", "dend_meta__sim_time_ms", 0.0)),
-                }
-                if "dend_m__topology" in files:
-                    dend_sd["topology"] = str(z["dend_m__topology"][0])
-                for key in z.files:
-                    if key.startswith("dend_t__"):
-                        dend_sd[key[len("dend_t__") :]] = torch.from_numpy(z[key])
-                self.dendrites.load_state_dict(dend_sd)
+            if self.dendrites is not None:
+                if dend_num_k in files:
+                    dend_sd: dict[str, Any] = {
+                        "num_neurons": int(_get_meta("dend_m__num_neurons", "dend_meta__num_neurons")),
+                        "n_branches": int(_get_meta("dend_m__n_branches", "dend_meta__n_branches")),
+                        "enable_nmda": bool(int(_get_meta("dend_m__enable_nmda", "dend_meta__enable_nmda", 1)) != 0),
+                        "sim_time_ms": float(_get_meta("dend_m__sim_time_ms", "dend_meta__sim_time_ms", 0.0)),
+                    }
+                    if "dend_m__topology" in files:
+                        dend_sd["topology"] = str(z["dend_m__topology"][0])
+                    for key in z.files:
+                        if key.startswith("dend_t__"):
+                            dend_sd[key[len("dend_t__") :]] = torch.from_numpy(z[key])
+                    self.dendrites.load_state_dict(dend_sd)
+                else:
+                    self.dendrites.reset_state()
 
             # 3. 5-Zone Mushroom Body Plasticity (dynamic-only buffers + legacy v1 fallback)
             mb_frz_k = "mb_m__frozen" if "mb_m__frozen" in files else "mb_frozen"
-            if self.mb is not None and mb_frz_k in files:
-                mb_buffers = {
-                    key[len("mb_b__") :]: torch.from_numpy(z[key])
-                    for key in z.files
-                    if key.startswith("mb_b__")
-                }
-                frozen = bool(int(z[mb_frz_k][0]) != 0)
-                step_cnt = int(_get_meta("mb_m__step_counter", "mb_step_counter", 0))
-                mb_load: dict[str, Any] = {
-                    "buffers": mb_buffers,
-                    "frozen": frozen,
-                    "step_counter": step_cnt,
-                }
-                if "mb_m__edge_update_interval_ms" in files:
-                    mb_load["edge_update_interval_ms"] = int(z["mb_m__edge_update_interval_ms"][0])
-                self.mb.load_state_dict(mb_load)
-                self.config.plasticity = not frozen
+            if self.mb is not None:
+                if mb_frz_k in files:
+                    mb_buffers = {
+                        key[len("mb_b__") :]: torch.from_numpy(z[key])
+                        for key in z.files
+                        if key.startswith("mb_b__")
+                    }
+                    frozen = bool(int(z[mb_frz_k][0]) != 0)
+                    step_cnt = int(_get_meta("mb_m__step_counter", "mb_step_counter", 0))
+                    mb_load: dict[str, Any] = {
+                        "buffers": mb_buffers,
+                        "frozen": frozen,
+                        "step_counter": step_cnt,
+                    }
+                    if "mb_m__edge_update_interval_ms" in files:
+                        mb_load["edge_update_interval_ms"] = int(z["mb_m__edge_update_interval_ms"][0])
+                    self.mb.load_state_dict(mb_load)
+                    self.config.plasticity = not frozen
+                else:
+                    self.mb.reset_state(reset_weights=True, reset_traces=True)
 
             # 4. Pan-CNS Plasticity (restores cx/al/vnc/fb/ka weights, multi-cue weights, RNG & pushes cleanly)
             if self.pan_plasticity is not None:
@@ -1921,51 +2001,62 @@ class FlyNet:
                     self.pan_plasticity.load_state_dict(pan_sd)
                     if self.mb is None and "meta_frozen" in pan_sd:
                         self.config.plasticity = not bool(self.pan_plasticity._frozen)
+                else:
+                    self.pan_plasticity.reset_state(reset_weights=True, reseed_rng=True)
 
             # 5. 4-Subtype Glia, ATP/Lactate Shuttle & 3-Stage Sleep
             glia_num_k = "glia_m__num_neurons" if "glia_m__num_neurons" in files else "glia_meta__num_neurons"
-            if self.glia is not None and glia_num_k in files:
-                glia_sd: dict[str, Any] = {
-                    "num_neurons": int(_get_meta("glia_m__num_neurons", "glia_meta__num_neurons")),
-                    "sim_time_ms": float(_get_meta("glia_m__sim_time_ms", "glia_meta__sim_time_ms", 0.0)),
-                }
-                if "glia_m__last_sleep_stage" in files:
-                    glia_sd["last_sleep_stage"] = int(z["glia_m__last_sleep_stage"][0])
-                if "glia_m__last_delta_power" in files:
-                    glia_sd["last_delta_power"] = float(z["glia_m__last_delta_power"][0])
-                if "glia_m__last_bbb_perm" in files:
-                    glia_sd["last_bbb_perm"] = float(z["glia_m__last_bbb_perm"][0])
-                for key in z.files:
-                    if key.startswith("glia_t__"):
-                        glia_sd[key[len("glia_t__") :]] = torch.from_numpy(z[key])
-                self.glia.load_state_dict(glia_sd)
+            if self.glia is not None:
+                if glia_num_k in files:
+                    glia_sd: dict[str, Any] = {
+                        "num_neurons": int(_get_meta("glia_m__num_neurons", "glia_meta__num_neurons")),
+                        "sim_time_ms": float(_get_meta("glia_m__sim_time_ms", "glia_meta__sim_time_ms", 0.0)),
+                    }
+                    if "glia_m__last_sleep_stage" in files:
+                        glia_sd["last_sleep_stage"] = int(z["glia_m__last_sleep_stage"][0])
+                    if "glia_m__last_delta_power" in files:
+                        glia_sd["last_delta_power"] = float(z["glia_m__last_delta_power"][0])
+                    if "glia_m__last_bbb_perm" in files:
+                        glia_sd["last_bbb_perm"] = float(z["glia_m__last_bbb_perm"][0])
+                    for key in z.files:
+                        if key.startswith("glia_t__"):
+                            glia_sd[key[len("glia_t__") :]] = torch.from_numpy(z[key])
+                    self.glia.load_state_dict(glia_sd)
+                else:
+                    self.glia.reset_state()
 
             # 6. 3-Compartment Viscera, Endocrine & Dual M/E Circadian Clock
             visc_num_k = "visc_m__num_neurons" if "visc_m__num_neurons" in files else "visc_meta__num_neurons"
-            if self.viscera is not None and visc_num_k in files:
-                visc_sd: dict[str, Any] = {
-                    "num_neurons": int(_get_meta("visc_m__num_neurons", "visc_meta__num_neurons")),
-                }
-                for key in z.files:
-                    if key.startswith("visc_t__"):
-                        visc_sd[key[len("visc_t__") :]] = torch.from_numpy(z[key])
-                self.viscera.load_state_dict(visc_sd)
+            if self.viscera is not None:
+                if visc_num_k in files:
+                    visc_sd: dict[str, Any] = {
+                        "num_neurons": int(_get_meta("visc_m__num_neurons", "visc_meta__num_neurons")),
+                    }
+                    for key in z.files:
+                        if key.startswith("visc_t__"):
+                            visc_sd[key[len("visc_t__") :]] = torch.from_numpy(z[key])
+                    self.viscera.load_state_dict(visc_sd)
+                else:
+                    self.viscera.reset_state()
 
             # 7. 32-Neuropeptide GPCR Matrix & Unified Social State (direct restore, zero early recompute on v2!)
             pep_num_k = "pep_m__num_neurons" if "pep_m__num_neurons" in files else "pep_meta__num_neurons"
-            if self.peptides is not None and pep_num_k in files:
-                pep_sd: dict[str, Any] = {
-                    "num_neurons": int(_get_meta("pep_m__num_neurons", "pep_meta__num_neurons")),
-                    "num_peptides": int(_get_meta("pep_m__num_peptides", "pep_meta__num_peptides")),
-                    "dt_ms": float(_get_meta("pep_m__dt_ms", "pep_meta__dt_ms", self.config.dt_ms)),
-                    "update_interval_ms": int(_get_meta("pep_m__update_interval_ms", "pep_meta__update_interval_ms", 5)),
-                    "step_counter": int(_get_meta("pep_m__step_counter", "pep_meta__step_counter", 0)),
-                    "sim_time_ms": float(_get_meta("pep_m__sim_time_ms", "pep_meta__sim_time_ms", 0.0)),
-                }
-                for key in z.files:
-                    if key.startswith("pep_t__"):
-                        pep_sd[key[len("pep_t__") :]] = torch.from_numpy(z[key])
-                self.peptides.load_state_dict(pep_sd)
+            if self.peptides is not None:
+                if pep_num_k in files:
+                    pep_sd: dict[str, Any] = {
+                        "num_neurons": int(_get_meta("pep_m__num_neurons", "pep_meta__num_neurons")),
+                        "num_peptides": int(_get_meta("pep_m__num_peptides", "pep_meta__num_peptides")),
+                        "dt_ms": float(_get_meta("pep_m__dt_ms", "pep_meta__dt_ms", self.config.dt_ms)),
+                        "update_interval_ms": int(_get_meta("pep_m__update_interval_ms", "pep_meta__update_interval_ms", 5)),
+                        "step_counter": int(_get_meta("pep_m__step_counter", "pep_meta__step_counter", 0)),
+                        "sim_time_ms": float(_get_meta("pep_m__sim_time_ms", "pep_meta__sim_time_ms", 0.0)),
+                    }
+                    for key in z.files:
+                        if key.startswith("pep_t__"):
+                            pep_sd[key[len("pep_t__") :]] = torch.from_numpy(z[key])
+                    self.peptides.load_state_dict(pep_sd)
+                else:
+                    self.peptides.reset_state()
 
             # 7b. Optional 3D Spatial Neuromodulator Diffusion Grid
             snm_d = _extract_prefixed_numpy(z, "snm__")
@@ -1984,22 +2075,25 @@ class FlyNet:
 
             # 9. Optional 25 us Para Na+ Hodgkin-Huxley & Ephaptic Solver
             hh_num_k = "hh_m__num_neurons" if "hh_m__num_neurons" in files else "hh_meta__num_neurons"
-            if self.hh_solver is not None and hh_num_k in files:
-                hh_tensors = {
-                    key[len("hh_t__") :]: torch.from_numpy(z[key])
-                    for key in z.files
-                    if key.startswith("hh_t__")
-                }
-                hh_sd: dict[str, Any] = {
-                    "num_neurons": int(_get_meta("hh_m__num_neurons", "hh_meta__num_neurons")),
-                    "substeps": int(_get_meta("hh_m__substeps", "hh_meta__substeps")),
-                    "dt_sub_ms": float(_get_meta("hh_m__dt_sub_ms", "hh_meta__dt_sub_ms")),
-                    "enable_ephaptic": bool(int(_get_meta("hh_m__enable_ephaptic", "hh_meta__enable_ephaptic", 1)) != 0),
-                    "n_fascicles": int(_get_meta("hh_m__n_fascicles", "hh_meta__n_fascicles")),
-                    "sim_time_ms": float(z["hh_m__sim_time_ms"][0]) if "hh_m__sim_time_ms" in files else float(self.engine.sim_time_ms),
-                    "tensors": hh_tensors,
-                }
-                self.hh_solver.load_state_dict(hh_sd)
+            if self.hh_solver is not None:
+                if hh_num_k in files:
+                    hh_tensors = {
+                        key[len("hh_t__") :]: torch.from_numpy(z[key])
+                        for key in z.files
+                        if key.startswith("hh_t__")
+                    }
+                    hh_sd: dict[str, Any] = {
+                        "num_neurons": int(_get_meta("hh_m__num_neurons", "hh_meta__num_neurons")),
+                        "substeps": int(_get_meta("hh_m__substeps", "hh_meta__substeps")),
+                        "dt_sub_ms": float(_get_meta("hh_m__dt_sub_ms", "hh_meta__dt_sub_ms")),
+                        "enable_ephaptic": bool(int(_get_meta("hh_m__enable_ephaptic", "hh_meta__enable_ephaptic", 1)) != 0),
+                        "n_fascicles": int(_get_meta("hh_m__n_fascicles", "hh_meta__n_fascicles")),
+                        "sim_time_ms": float(z["hh_m__sim_time_ms"][0]) if "hh_m__sim_time_ms" in files else float(self.engine.sim_time_ms),
+                        "tensors": hh_tensors,
+                    }
+                    self.hh_solver.load_state_dict(hh_sd)
+                else:
+                    self.hh_solver.reset_state()
 
             # 10. All Input Ports (Vision, Ocelli, Audition, World/RL, Optogenetics)
             for prefix, port in (
@@ -2037,3 +2131,4 @@ class FlyNet:
                 self._last_v_fwd = 0.0
                 self._last_v_lat = 0.0
                 self._last_body_pose = {}
+            self._last_oa_vuma1_f = float(self.engine.c_oa_vuma1.item()) if hasattr(self.engine, "c_oa_vuma1") else 0.0

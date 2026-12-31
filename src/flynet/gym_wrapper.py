@@ -6,6 +6,7 @@ organism without modifying any internal biological code.
 from __future__ import annotations
 
 from dataclasses import replace
+import math
 from typing import Any, Callable, Mapping
 
 import numpy as np
@@ -19,7 +20,8 @@ def _default_obs_to_sensory(obs: Any) -> SensoryInput:
         return obs
     if isinstance(obs, Mapping):
         allowed = set(SensoryInput.__dataclass_fields__.keys())
-        kwargs = {k: v for k, v in obs.items() if k in allowed}
+        non_opt_num = {"sugar", "water", "bitter", "salt_mM", "amino_acid", "fatty_acid", "sour_acid", "carbonation", "caloric_density", "temperature_c", "humidity_rel", "heat_nociception", "cva_pheromone", "female_pheromone_7_11_hd", "male_pheromone_7_t", "protein_ingest", "crowding_drive", "food_hardness", "sky_pol_degree"}
+        kwargs = {k: v for k, v in obs.items() if k in allowed and not (v is None and k in non_opt_num)}
         if kwargs.get("vision") is None:
             for key in ("rgb", "image", "pixels", "screen", "frame"):
                 if key in obs and obs[key] is not None:
@@ -42,10 +44,13 @@ def _default_motor_to_action(res: FlyStepResult) -> np.ndarray:
 
 def _default_reward_to_reinforcement(reward: float) -> dict[str, float]:
     """Default natural sensory RL mapping: positive reward -> sugar GRNs, negative -> bitter GRNs."""
-    if reward > 0.0:
-        return {"sugar": float(np.clip(reward, 0.0, 1.0))}
-    if reward < 0.0:
-        return {"bitter": float(np.clip(-reward, 0.0, 1.0))}
+    r = float(reward)
+    if not math.isfinite(r):
+        return {}
+    if r > 0.0:
+        return {"sugar": float(np.clip(r, 0.0, 1.0))}
+    if r < 0.0:
+        return {"bitter": float(np.clip(-r, 0.0, 1.0))}
     return {}
 
 
@@ -79,7 +84,9 @@ class FlyGymAdapter:
         """Convert `obs` + `reward` into biological stimuli, step `fly`, and decode an action."""
         raw_sensory = self.obs_to_sensory(obs)
         if isinstance(raw_sensory, Mapping):
-            sensory = SensoryInput(**dict(raw_sensory))
+            allowed = set(SensoryInput.__dataclass_fields__.keys())
+            non_opt_num = {"sugar", "water", "bitter", "salt_mM", "amino_acid", "fatty_acid", "sour_acid", "carbonation", "caloric_density", "temperature_c", "humidity_rel", "heat_nociception", "cva_pheromone", "female_pheromone_7_11_hd", "male_pheromone_7_t", "protein_ingest", "crowding_drive", "food_hardness", "sky_pol_degree"}
+            sensory = SensoryInput(**{k: v for k, v in raw_sensory.items() if k in allowed and not (v is None and k in non_opt_num)})
         elif isinstance(raw_sensory, SensoryInput):
             sensory = raw_sensory
         else:
@@ -87,14 +94,26 @@ class FlyGymAdapter:
                 f"`obs_to_sensory` must return SensoryInput or dict, got {type(raw_sensory)}"
             )
 
-        rl_signals = dict(self.reward_to_reinforcement(float(reward)) or {})
+        r_in = float(reward)
+        rl_signals = dict(self.reward_to_reinforcement(r_in if math.isfinite(r_in) else 0.0) or {})
         if rl_signals:
+            allowed_rl = set(SensoryInput.__dataclass_fields__.keys())
             updates: dict[str, Any] = {}
-            for key in ("sugar", "water", "bitter", "heat_nociception"):
-                if key in rl_signals:
-                    updates[key] = float(np.clip(float(getattr(sensory, key, 0.0)) + float(rl_signals[key]), 0.0, 1.0))
-            if "temperature_c" in rl_signals:
-                updates["temperature_c"] = float(rl_signals["temperature_c"])
+            unit_keys = ("sugar", "water", "bitter", "heat_nociception", "amino_acid", "fatty_acid", "sour_acid", "carbonation")
+            for key, raw_v in rl_signals.items():
+                if key not in allowed_rl or raw_v is None:
+                    continue
+                if key in unit_keys:
+                    rv = float(raw_v)
+                    cur_v = float(getattr(sensory, key, 0.0) or 0.0)
+                    rv = rv if math.isfinite(rv) else 0.0
+                    updates[key] = float(np.clip(cur_v + rv, 0.0, 1.0))
+                elif key in ("temperature_c", "salt_mM", "cva_pheromone", "female_pheromone_7_11_hd", "male_pheromone_7_t", "protein_ingest", "crowding_drive"):
+                    rv = float(raw_v)
+                    if math.isfinite(rv):
+                        updates[key] = rv
+                else:
+                    updates[key] = raw_v
             if updates:
                 sensory = replace(sensory, **updates)
 
@@ -108,10 +127,11 @@ class FlyGymAdapter:
         max_steps: int | None = None,
         rest_after_s: float = 0.0,
         reset_fly: bool = False,
+        reset_plasticity_weights: bool = False,
     ) -> dict[str, Any]:
         """Run one complete Gymnasium `(reset -> step)` episode and return summary metrics."""
         if reset_fly:
-            self.fly.reset()
+            self.fly.reset(reset_plasticity_weights=reset_plasticity_weights)
         reset_out = env.reset()
         obs = reset_out[0] if isinstance(reset_out, tuple) else reset_out
         prev_reward = 0.0

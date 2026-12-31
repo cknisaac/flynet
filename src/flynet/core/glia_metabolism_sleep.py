@@ -955,7 +955,7 @@ class GliaMetabolismSleepEngine:
     @property
     def delta_wave_power(self) -> float:
         """Emergent biophysical `0.7-1.1 Hz` `ER5` (`Dmca1D`/`dNR1`/`dSK`) slow-wave delta power in `[0, 1]`."""
-        return float(self._last_delta_power)
+        return float(self._er5_aux_t[2].item())
 
     @property
     def er5_slow_wave_power(self) -> float:
@@ -1177,6 +1177,8 @@ class GliaMetabolismSleepEngine:
         self._cached_sp_val = 0.0
         self._cached_auto_sleep = False
         self._cached_bout_ms = 0.0
+        self.eaat1_scale = float(p["eaat1_scale"])
+        self.gat_scale = float(p["gat_scale"])
         self._sim_time_ms = 0.0
 
     def _run_glia_pre_subtypes(self, eng: MaleCNSEngine, *, cpu_skip_zero_spill: bool) -> None:
@@ -1808,24 +1810,32 @@ class GliaMetabolismSleepEngine:
         # Pack ALL scalar/tagma parameters into 2 small static buffers (1 non-blocking H2D copy each!)
         pre_c = self._glia_pre_in_cpu
         if temp_3_c is not None:
-            pre_c[0], pre_c[1], pre_c[2] = float(temp_3_c[0]), float(temp_3_c[1]), float(temp_3_c[2])
+            t0, t1, t2 = float(temp_3_c[0]), float(temp_3_c[1]), float(temp_3_c[2])
+            pre_c[0] = t0 if math.isfinite(t0) else 23.0
+            pre_c[1] = t1 if math.isfinite(t1) else 23.0
+            pre_c[2] = t2 if math.isfinite(t2) else 23.0
         else:
             t_b = float(getattr(eng, "body_temp_c", 23.0))
+            t_b = t_b if math.isfinite(t_b) else 23.0
             pre_c[0] = pre_c[1] = pre_c[2] = t_b
         self._last_temp_head_c = float(pre_c[0])
         if tracheal_po2_3_kPa is not None:
-            pre_c[3] = max(0.0, float(tracheal_po2_3_kPa[0]))
-            pre_c[4] = max(0.0, float(tracheal_po2_3_kPa[1]))
-            pre_c[5] = max(0.0, float(tracheal_po2_3_kPa[2]))
+            po0, po1, po2 = float(tracheal_po2_3_kPa[0]), float(tracheal_po2_3_kPa[1]), float(tracheal_po2_3_kPa[2])
+            pre_c[3] = max(0.0, po0 if math.isfinite(po0) else 21.0)
+            pre_c[4] = max(0.0, po1 if math.isfinite(po1) else 21.0)
+            pre_c[5] = max(0.0, po2 if math.isfinite(po2) else 21.0)
         else:
-            p0 = max(0.0, float(tracheal_po2_kPa))
+            p0_raw = float(tracheal_po2_kPa)
+            p0 = max(0.0, p0_raw if math.isfinite(p0_raw) else 21.0)
             pre_c[3] = pre_c[4] = pre_c[5] = p0
         if trehalose_3_mM is not None:
-            pre_c[6] = max(0.0, float(trehalose_3_mM[0]))
-            pre_c[7] = max(0.0, float(trehalose_3_mM[1]))
-            pre_c[8] = max(0.0, float(trehalose_3_mM[2]))
+            tr_a, tr_b, tr_c = float(trehalose_3_mM[0]), float(trehalose_3_mM[1]), float(trehalose_3_mM[2])
+            pre_c[6] = max(0.0, tr_a if math.isfinite(tr_a) else 60.0)
+            pre_c[7] = max(0.0, tr_b if math.isfinite(tr_b) else 60.0)
+            pre_c[8] = max(0.0, tr_c if math.isfinite(tr_c) else 60.0)
         else:
-            tr0 = max(0.0, 60.0 * float(energy_reserve))
+            er_raw = float(energy_reserve)
+            tr0 = max(0.0, 60.0 * (er_raw if math.isfinite(er_raw) else 1.0))
             pre_c[6] = pre_c[7] = pre_c[8] = tr0
         pes_conv_mult = 1.8 if stage == 2 else 1.0
         sleep_mult = float(p["sleep_clearance_mult"]) * pes_conv_mult if eff_sleeping else 1.0
@@ -1844,9 +1854,11 @@ class GliaMetabolismSleepEngine:
 
         t_s_now = self._sim_time_ms * 1e-3
         post_c = self._glia_post_in_cpu
-        post_c[0] = 2.0 * math.pi * (float(circadian_hour) % 24.0) / 24.0
+        circ_f = float(circadian_hour)
+        post_c[0] = 2.0 * math.pi * ((circ_f if math.isfinite(circ_f) else 12.0) % 24.0) / 24.0
         post_c[1] = 1.0 if eff_sleeping else 0.0
-        post_c[2] = float(arousal_shock)
+        ar_f = float(arousal_shock)
+        post_c[2] = ar_f if math.isfinite(ar_f) else 0.0
         post_c[3] = 1.0
         if vnc_muscle_power_uW is not None:
             post_c[4] = 0.0028 * max(0.0, float(vnc_muscle_power_uW[0])) * dt_s
@@ -1950,6 +1962,8 @@ class GliaMetabolismSleepEngine:
         """Serialize complete 4-subtype glial, metabolic, BBB, and sleep state (`0.0` drift, pickle-free)."""
         bbb_p = float((1.0 - 0.72 * self.spg_mdr65[0]).clamp(0.25, 1.0).item())
         self._last_bbb_perm = bbb_p
+        self._last_delta_power = float(self._er5_aux_t[2].item())
+        self._cached_sp_val = float(self._sleep_pressure[0].item())
         return {
             "num_neurons": int(self.num_neurons),
             "sim_time_ms": float(self._sim_time_ms),
@@ -1997,6 +2011,10 @@ class GliaMetabolismSleepEngine:
             "er5_sw_aux": self._er5_aux_t.detach().cpu().clone(),
             "coma_meta": torch.tensor(
                 [float(self._last_chill_coma), float(self._last_temp_head_c)],
+                dtype=torch.float32,
+            ),
+            "transporter_scales": torch.tensor(
+                [float(self.eaat1_scale), float(self.gat_scale)],
                 dtype=torch.float32,
             ),
         }
@@ -2073,6 +2091,15 @@ class GliaMetabolismSleepEngine:
         else:
             self._sleep_bout_ms.zero_()
         self._dfb_rate_hz.copy_(state["dfb_rate_hz"].to(device=dev, dtype=torch.float32))
+        if "transporter_scales" in state:
+            ts_l = state["transporter_scales"].detach().cpu().reshape(-1).tolist()
+            if len(ts_l) >= 1:
+                self.eaat1_scale = float(ts_l[0])
+            if len(ts_l) >= 2:
+                self.gat_scale = float(ts_l[1])
+        else:
+            self.eaat1_scale = float(self.params["eaat1_scale"])
+            self.gat_scale = float(self.params["gat_scale"])
         self._sim_time_ms = float(state["sim_time_ms"])
 
         # Restore cached sleep & BBB scalars cleanly (supports v1.3 sleep_bbb_meta, scalar keys, and legacy v1.2)

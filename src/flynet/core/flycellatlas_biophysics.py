@@ -628,11 +628,15 @@ ENGINE_BIOPHYSICS_DEFAULTS: Final[dict[str, float]] = {
 
 
 DNR1_DNR2_POSITIVE_PREFIXES: Final[tuple[str, ...]] = (
-    "KC", "PAM", "PPL1", "ER", "PFL", "PFN", "FC", "hDelta", "vDelta", "pC1", "P1", "DN",
+    "KC", "PAM", "PPL1", "ER", "PFL", "PFN", "FC", "hDelta", "vDelta", "pC1", "P1",
 )
+_NON_DN_CLOCK_PREFIXES: Final[tuple[str, ...]] = ("DN1", "DN2", "DN3", "DNES")
+_EXTRA_DN_PREFIXES: Final[tuple[str, ...]] = ("MDN", "pIP10", "BDN2", "oDN1", "aDN1", "aDN2")
 
 PURE_GLUCL_PREFIXES: Final[tuple[str, ...]] = (
-    "Mi1", "Tm3", "L5", "T4", "T5", "EPG", "ORN", "MBON", "adPN", "lPN", "vPN", "lLN", "vLN",
+    "Mi1", "Tm3", "L5", "T4", "T5", "EPG", "ORN", "MBON",
+    "adPN", "lPN", "vPN", "ilPN", "l2PN", "ivPN", "lLN", "vLN",
+    "DN1", "DN2", "DN3", "DNES",
 )
 
 
@@ -641,29 +645,52 @@ def compute_pure_glucl_mask(cell_types: Sequence[str] | np.ndarray) -> np.ndarra
     return np.array(
         [
             t.startswith(PURE_GLUCL_PREFIXES)
-            or t.endswith(("_adPN", "_lPN", "_vPN", "_lvPN"))
+            or t.endswith(("_adPN", "_lPN", "_vPN", "_lvPN", "_ilPN", "_l2PN", "_ivPN"))
             or ("_adPN" in t)
             or ("_lPN" in t)
             or ("_lvPN" in t)
+            or ("_ilPN" in t)
+            or ("_l2PN" in t)
+            or ("_ivPN" in t)
             for t in (str(x) for x in cell_types)
         ],
         dtype=bool,
     )
 
 
-def compute_dnr1_dnr2_mask(cell_types: Sequence[str] | np.ndarray) -> np.ndarray:
+def compute_dnr1_dnr2_mask(
+    cell_types: Sequence[str] | np.ndarray,
+    superclasses: Sequence[str] | np.ndarray | None = None,
+    flywire_types: Sequence[str] | np.ndarray | None = None,
+) -> np.ndarray:
     """Boolean mask of authentic adult Drosophila dNR1/dNR2 (Nmdar1/Nmdar2)-positive targets.
 
     Includes Tm5c (excitatory kainate Block 0) and central associative/integrative populations
-    (KC, PAM/PPL1 DANs, associative CX ER/PFL/PFN/FC/hDelta/vDelta, pC1/P1, command DNs),
-    excluding strictly GluCla-inhibitory targets (EPG, MBON, ALPN, ALLN, Mi1, Tm3, L5, T4/T5, ORN)
-    and VNC motor/premotor reciprocal-inhibition pools.
+    (KC, PAM/PPL1 DANs, associative CX ER/PFL/PFN/FC/hDelta/vDelta, pC1/P1, descending neurons),
+    excluding circadian clock DN1/DN2/DN3/DNES neurons, strictly GluCla-inhibitory targets
+    (EPG, MBON, ALPN, ALLN, Mi1, Tm3, L5, T4/T5, ORN), and VNC motor/premotor reciprocal-inhibition pools.
     """
     tp_s = [str(x) for x in cell_types]
-    is_pos = np.array(
-        [(t == "Tm5c") or t.startswith(DNR1_DNR2_POSITIVE_PREFIXES) for t in tp_s],
-        dtype=bool,
-    )
+    n = len(tp_s)
+    sc_s = [str(x) for x in superclasses] if superclasses is not None and len(superclasses) == n else None
+    fw_s = [str(x) for x in flywire_types] if flywire_types is not None and len(flywire_types) == n else None
+    is_pos = np.zeros(n, dtype=bool)
+    for i, t in enumerate(tp_s):
+        hit = (
+            (t == "Tm5c")
+            or t.startswith(DNR1_DNR2_POSITIVE_PREFIXES)
+            or (t.startswith("DN") and not t.startswith(_NON_DN_CLOCK_PREFIXES))
+            or t.startswith(_EXTRA_DN_PREFIXES)
+        )
+        if not hit and sc_s is not None:
+            sc_i = sc_s[i]
+            if sc_i in ("descending_neuron", "descending"):
+                hit = True
+        if not hit and fw_s is not None:
+            fw_i = fw_s[i]
+            if fw_i.startswith(("pC1", "P1")):
+                hit = True
+        is_pos[i] = hit
     return is_pos & (~compute_pure_glucl_mask(tp_s))
 
 
@@ -865,7 +892,7 @@ def build_biophysical_vectors(
     if np.any(is_pure_glucl):
         f_eglu[is_pure_glucl] = 0.0
     # Restrict functional dNR1/dNR2 NMDA strictly to authentic central associative/integrative targets + Tm5c
-    is_dnr12_pos = compute_dnr1_dnr2_mask(tp_arr)
+    is_dnr12_pos = compute_dnr1_dnr2_mask(tp_arr, superclasses=superclasses)
     alpha_nmda[~is_dnr12_pos] = 0.0
 
     # 3b) Persistent social/compass plateau hubs (pC1/P1 & EPG/hDelta Dmca1D L-type dendritic bistability; Deutsch 2020; Kadas 2017)

@@ -1171,8 +1171,10 @@ class WorldAndNaturalRLPort:
             if odor is not None:
                 if isinstance(odor, Mapping) and "plume" in odor:
                     use_plume = True
-                    intermittency = float(odor.get("intermittency", self.cfg.plume_intermittency))
-                    gradient_lr = float(odor.get("gradient_lr", 0.0))
+                    raw_int = float(odor.get("intermittency", self.cfg.plume_intermittency))
+                    intermittency = float(np.clip(raw_int, 0.0, 1.0)) if math.isfinite(raw_int) else float(self.cfg.plume_intermittency)
+                    raw_glr = float(odor.get("gradient_lr", 0.0))
+                    gradient_lr = float(np.clip(raw_glr, -1.0, 1.0)) if math.isfinite(raw_glr) else 0.0
                     self._parse_single_side_odor(odor["plume"], p1, n1)
                 else:
                     self._parse_single_side_odor(odor, p1, n1)
@@ -1405,7 +1407,7 @@ class WorldAndNaturalRLPort:
         c = self.cfg
         b = self._bindings
         raw_t = float(temperature_c)
-        t_c = raw_t if math.isfinite(raw_t) else 23.0
+        t_c = float(np.clip(raw_t, -50.0, 100.0)) if math.isfinite(raw_t) else 23.0
         raw_rh = float(humidity_rel)
         rh = float(np.clip(raw_rh if math.isfinite(raw_rh) else 0.55, 0.0, 1.0))
 
@@ -1684,23 +1686,28 @@ class WorldAndNaturalRLPort:
         water_eff = c_wat / (1.0 + (solute_mOsm / c.water_osm_half_mOsm) ** 2.5 + 1.8 * c_bit)
 
         # 2. Biphasic Na+ salt coding (Jaeger et al. eLife 2018): low-salt (<100 mM) appetitive vs high-salt (>200 mM) aversive
-        low_salt_eff = (0.45 + 1.25 * np.clip(salt_hunger, 0.0, 1.0)) * (c_na / (25.0 + c_na)) * math.exp(-c_na / 135.0)
+        sh_f = float(np.clip(np.nan_to_num(float(salt_hunger), nan=0.0, posinf=1.0, neginf=0.0), 0.0, 1.0))
+        low_salt_eff = (0.45 + 1.25 * sh_f) * (c_na / (25.0 + c_na)) * math.exp(-c_na / 135.0)
         low_salt_eff = float(np.clip(low_salt_eff / (1.0 + 2.0 * c_bit), 0.0, 1.0))
         high_na_exc = max(0.0, c_na - 150.0)
         high_salt_eff = float((high_na_exc * high_na_exc) / (120.0 * 120.0 + high_na_exc * high_na_exc))
 
         # 3. Protein-state-modulated amino acid (Steck 2018), medium-chain fatty acid, sour & carbonation
-        aa_eff = float(np.clip(c_aa * (0.55 + 1.15 * np.clip(protein_hunger, 0.0, 1.0)), 0.0, 1.0))
+        ph_f = float(np.clip(np.nan_to_num(float(protein_hunger), nan=0.0, posinf=1.0, neginf=0.0), 0.0, 1.0))
+        aa_eff = float(np.clip(c_aa * (0.55 + 1.15 * ph_f), 0.0, 1.0))
         fat_eff = float(np.clip(c_fat / (1.0 + 2.0 * c_bit), 0.0, 1.0))
         sour_app = float(c_aci * math.exp(-3.0 * c_aci) * 0.45)
         sour_av = float((c_aci * c_aci) / (0.30 + c_aci * c_aci))
 
         # 4. True TrpA1 / C4da thermal & mechanical nociception (strictly decoupled from ppk23/25 pheromones!)
-        if temperature_c >= c.heat_nociception_threshold_c:
-            heat_from_temp = 0.25 + 0.75 * min(1.0, (temperature_c - c.heat_nociception_threshold_c) / 5.0)
+        temp_f = float(temperature_c)
+        temp_f = float(np.clip(temp_f, -50.0, 100.0)) if math.isfinite(temp_f) else 23.0
+        if temp_f >= c.heat_nociception_threshold_c:
+            heat_from_temp = 0.25 + 0.75 * min(1.0, (temp_f - c.heat_nociception_threshold_c) / 5.0)
         else:
             heat_from_temp = 0.0
-        noci_in = max(float(np.clip(heat_nociception, 0.0, 1.0)), heat_from_temp)
+        noci_f = float(np.clip(np.nan_to_num(float(heat_nociception), nan=0.0, posinf=1.0, neginf=0.0), 0.0, 1.0))
+        noci_in = max(noci_f, heat_from_temp)
 
         def _upd(state: float, inp: float) -> float:
             tau = c.grn_tau_rise_ms if inp > state else c.grn_tau_decay_ms
@@ -1748,13 +1755,16 @@ class WorldAndNaturalRLPort:
 
         #    - Organ 2 & 3: External labellar bristles (`LB1..4` + `BM_Taste` NOMPC) & inner taste pegs (`tpGRN` + `TPMN1/2`)
         #      (Jeong et al. 2016; Sánchez-Alcañiz et al. 2017; Zhou et al. 2019)
-        h_food = float(np.clip(food_hardness, 0.0, 1.0))
+        h_food = float(np.clip(np.nan_to_num(float(food_hardness), nan=0.0, posinf=1.0, neginf=0.0), 0.0, 1.0))
+        pg_f = float(np.clip(np.nan_to_num(float(per_contact_gate), nan=0.0, posinf=1.0, neginf=0.0), 0.0, 1.0))
+        sw_f = float(np.clip(np.nan_to_num(float(swallowing_gate), nan=0.0, posinf=1.0, neginf=0.0), 0.0, 1.0))
+        wd_f = float(np.clip(np.nan_to_num(float(wing_dust), nan=0.0, posinf=1.0, neginf=0.0), 0.0, 1.0))
         has_labellar_stim = max(
             self._sweet_state, self._water_state, self._bitter_state,
             self._amino_state, self._fatty_state, self._low_salt_state,
             self._high_salt_state, self._sour_state, self._carb_state,
         ) > 1e-3
-        f_mech_lb = (per_contact_gate * h_food) if has_labellar_stim else 0.0
+        f_mech_lb = (pg_f * h_food) if has_labellar_stim else 0.0
         self._nompc_labellar_adapt += (-math.expm1(-1.0 / 45.0)) * (f_mech_lb - self._nompc_labellar_adapt)
         r_nompc = float(np.clip(0.50 * f_mech_lb + 0.80 * max(0.0, f_mech_lb - self._nompc_labellar_adapt), 0.0, 1.2))
         nompc_ex = max(0.0, r_nompc - 0.36)
@@ -1763,29 +1773,29 @@ class WorldAndNaturalRLPort:
 
         r_p_nompc = r_nompc ** 1.6
         g_bm_outer = c.tactile_g_exc_max_ns * (r_p_nompc / (0.36 ** 1.6 + r_p_nompc)) if r_nompc > 1e-4 else 0.0
-        peg_gate = 1.0 / (1.0 + math.exp(-(per_contact_gate - 0.62) / 0.08)) if per_contact_gate < 0.99 else 1.0
+        peg_gate = 1.0 / (1.0 + math.exp(-(pg_f - 0.62) / 0.08)) if pg_f < 0.99 else 1.0
         tpmn_ex = max(0.0, r_nompc - 0.40)
         g_tpmn_inner = c.tactile_g_exc_max_ns * peg_gate * ((tpmn_ex * tpmn_ex) / (0.22 * 0.22 + tpmn_ex * tpmn_ex))
 
         # Presynaptic NOMPC -> GABA_B inhibition of sweet LB1 axon terminals on hard (>2% agarose) substrates!
         g_lb1 = (
             c.grn_g_exc_max_ns
-            * per_contact_gate
+            * pg_f
             * min(1.0, self._sweet_state + 0.65 * self._fatty_state + 0.35 * self._low_salt_state)
             / (1.0 + 3.4 * i_hard)
         )
-        g_lb3 = c.grn_g_exc_max_ns * per_contact_gate * self._water_state
-        g_lb2 = c.grn_g_exc_max_ns * per_contact_gate * min(1.0, self._bitter_state + 0.85 * self._high_salt_state + 0.65 * self._sour_state)
-        g_lb4 = c.grn_g_exc_max_ns * per_contact_gate * min(1.0, self._amino_state + 0.80 * self._low_salt_state + sour_app)
-        g_tp_claw = c.grn_g_exc_max_ns * per_contact_gate * peg_gate * min(1.0, 0.90 * self._carb_state + 0.75 * self._amino_state + 0.55 * self._fatty_state)
-        g_tp_dors = c.grn_g_exc_max_ns * per_contact_gate * peg_gate * min(1.0, 0.80 * self._bitter_state + 0.75 * self._high_salt_state)
+        g_lb3 = c.grn_g_exc_max_ns * pg_f * self._water_state
+        g_lb2 = c.grn_g_exc_max_ns * pg_f * min(1.0, self._bitter_state + 0.85 * self._high_salt_state + 0.65 * self._sour_state)
+        g_lb4 = c.grn_g_exc_max_ns * pg_f * min(1.0, self._amino_state + 0.80 * self._low_salt_state + sour_app)
+        g_tp_claw = c.grn_g_exc_max_ns * pg_f * peg_gate * min(1.0, 0.90 * self._carb_state + 0.75 * self._amino_state + 0.55 * self._fatty_state)
+        g_tp_dors = c.grn_g_exc_max_ns * pg_f * peg_gate * min(1.0, 0.80 * self._bitter_state + 0.75 * self._high_salt_state)
 
         #    - Organ 4 & 5: Internal pharyngeal `PhG1..16` + `aPhM` (swallowing-gated) & Wing margin `WG` GRNs!
-        g_phg = c.grn_g_exc_max_ns * swallowing_gate * min(
+        g_phg = c.grn_g_exc_max_ns * sw_f * min(
             1.0, self._sweet_state + 0.8 * self._amino_state + 0.8 * self._water_state + self._bitter_state
         )
         g_aphm = 0.65 * g_phg
-        g_wing_grn = 0.55 * c.grn_g_exc_max_ns * min(1.0, max(0.0, float(wing_dust)) + 0.35 * self._bitter_state * (1.0 if wing_dust > 0 else 0.0))
+        g_wing_grn = 0.55 * c.grn_g_exc_max_ns * min(1.0, wd_f + 0.35 * self._bitter_state * (1.0 if wd_f > 0 else 0.0))
 
         for key_b, gv in (
             ("bm_labellar_outer", g_bm_outer),
@@ -1822,7 +1832,9 @@ class WorldAndNaturalRLPort:
             min(1.0, self._sweet_state + 0.80 * self._amino_state + 0.70 * self._fatty_state + 0.55 * self._low_salt_state + 0.30 * self._carb_state)
             / (1.0 + 2.2 * i_hard)
         )
-        water_us = self._water_state * float(np.clip((osmolality_mOsm - 292.0) / 35.0, 0.25, 1.40))
+        osm_raw = float(osmolality_mOsm)
+        osm_f = osm_raw if math.isfinite(osm_raw) else 310.0
+        water_us = self._water_state * float(np.clip((osm_f - 292.0) / 35.0, 0.25, 1.40))
         punish_us = min(1.0, max(self._bitter_state, self._high_salt_state, self._sour_state, self._noci_state))
 
         a_sez = -math.expm1(-1.0 / c.sez_relay_tau_ms)

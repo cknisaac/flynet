@@ -994,7 +994,7 @@ class HeadlessVNCMotorPort:
         )
         oa_rel = 1.0 + 0.28 * oa
         q_rel = self.stp_u * self.stp_r * incoming_6x6x3 * oa_rel * self.php_gain[:, :, None]
-        _ti_inst = (incoming_6x6x3[:, 2:4, :] / np.maximum(_POOL_NEFF[None, 2:4, :], 1.0)) * 1000.0
+        _ti_inst = (incoming_6x6x3[:, 2:4, :] / np.maximum(_POOL_NEFF[None, 2:4, :], 1.0)) * (1000.0 / dt)
         _a_ti = 1.0 - math.exp(-dt / 20.0)
         self._ti_rate_ema += _a_ti * (_ti_inst - self._ti_rate_ema)
 
@@ -1179,7 +1179,7 @@ class HeadlessVNCMotorPort:
                 self._eff_rates_hz[name] *= (1.0 - alpha_eff)
                 continue
             valid = idx[idx < n]
-            inst_hz = (float(np.sum(spikes_1d[valid])) / valid.size) * 1000.0 if valid.size > 0 else 0.0
+            inst_hz = (float(np.sum(spikes_1d[valid])) / valid.size) * (1000.0 / self.dt_ms) if valid.size > 0 else 0.0
             self._eff_rates_hz[name] += alpha_eff * (inst_hz - self._eff_rates_hz[name])
 
         for ch in self._custom_channels.values():
@@ -1188,7 +1188,7 @@ class HeadlessVNCMotorPort:
                 ch.rate_hz *= (1.0 - alpha)
             else:
                 valid = ch.indices[ch.indices < n]
-                inst_hz = (float(np.sum(spikes_1d[valid])) / valid.size) * 1000.0 if valid.size > 0 else 0.0
+                inst_hz = (float(np.sum(spikes_1d[valid])) / valid.size) * (1000.0 / self.dt_ms) if valid.size > 0 else 0.0
                 ch.rate_hz += alpha * (inst_hz - ch.rate_hz)
 
     def _build_motor_output(self) -> MotorOutput:
@@ -1388,11 +1388,14 @@ class HeadlessVNCMotorPort:
     ) -> MotorOutput:
         if spikes is not None and getattr(spikes, "ndim", 0) == 2:
             out = self._last_output
+            mn_is_2d = mn_spikes is not None and getattr(mn_spikes, "ndim", 0) == 2
             for t in range(spikes.shape[0]):
+                mn_t = mn_spikes[t] if mn_is_2d else (mn_spikes if t == 0 else None)
                 out = self.step_1ms(
                     spikes[t],
                     engine=engine,
                     octopamine=octopamine,
+                    mn_spikes=mn_t,
                     inject_proprioception=inject_proprioception,
                 )
             return out

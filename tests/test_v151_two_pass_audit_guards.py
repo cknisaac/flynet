@@ -408,7 +408,11 @@ def test_central_dnr1_dnr2_nmda_mask_active_and_glucl_spared() -> None:
     row_deg = np.diff(crow)
     assert int(row_deg.sum()) > 1000
 
-    dnr_mask = compute_dnr1_dnr2_mask(eng.cell_types)
+    dnr_mask = compute_dnr1_dnr2_mask(
+        eng.cell_types,
+        superclasses=eng.superclasses,
+        flywire_types=getattr(eng, "flywire_types", None),
+    )
     # Every nonzero row of w_nmda_gpu must belong strictly to an authentic dNR1/dNR2-positive cell type
     assert int(row_deg[~dnr_mask].sum()) == 0
     # Strictly GluCla-inhibitory targets (EPG, MBON) and VNC leg MNs must have 0 NMDA rows
@@ -474,5 +478,128 @@ def test_fti_apodeme_virtual_work_identity_and_shibire_presyn_block() -> None:
                 rel_sum += float(eng.sp_stack[dn0, 0].item())
     assert sp_fired >= 3, f"Shibire must spare somatic/axonal AP initiation, got {sp_fired} spikes"
     assert (rel_sum / max(sp_fired, 1)) < 0.15, f"Shibire must block >85% vesicular release, got {rel_sum/sp_fired:.3f}"
+
+
+def test_final_audit_bugfixes_cpu_guards() -> None:
+    import typing
+    from flynet.core.flycellatlas_biophysics import compute_dnr1_dnr2_mask
+    from flynet.inputs.audition import HopfStereoAristaPort
+    from flynet.inputs.optogenetics import OptogeneticsPort
+    from flynet.inputs.vision import CompoundEyeVisionPort, VisionConfig
+    from flynet.inputs.world_and_rl import WorldAndNaturalRLPort
+    from flynet.worlds.arena_3d import FastPanoramicRaycaster, FlyArena3D, ThermalZone
+
+    # 1. Literal import resolves cleanly under typing.get_type_hints
+    hints = typing.get_type_hints(VisionConfig)
+    assert "eye_pigment" in hints
+
+    # 2. dNR1/dNR2 mask excludes DN1/DN2/DN3/DNES clock neurons & includes non-"DN" descending neurons via superclass
+    tp_test = np.array(["DN1pA", "DN2", "DN3", "DNES1", "DNa02", "MDN", "Tm5c", "EPG"])
+    sc_test = np.array(["cb_intrinsic", "cb_intrinsic", "cb_intrinsic", "cb_endocrine", "descending_neuron", "descending_neuron", "ol_intrinsic", "cb_intrinsic"])
+    m_nmda = compute_dnr1_dnr2_mask(tp_test, superclasses=sc_test)
+    assert m_nmda.tolist() == [False, False, False, False, True, True, True, False]
+
+    # 3. Audio int16 PCM normalization & default 16 kHz irregular chunk truncate/pad (no pitch warping or RK2 blowup)
+    aud = HopfStereoAristaPort(audio_sample_rate_hz=16000, seed=5)
+    pcm_i16 = np.full(80, 32767, dtype=np.int16)
+    norm_s = aud._normalize_and_resample_audio(pcm_i16, target_ms=5, sample_rate_hz=16000)
+    assert norm_s.shape == (80, 2) and np.all(np.isfinite(norm_s)) and float(np.max(np.abs(norm_s))) <= 1.05
+    short_16k = np.ones(10, dtype=np.float32)
+    padded = aud._normalize_and_resample_audio(short_16k, target_ms=1, sample_rate_hz=16000)
+    assert padded.shape == (16, 2) and float(padded[10:].abs().sum() if hasattr(padded, "abs") else np.abs(padded[10:]).sum()) == 0.0
+
+    # 4. VisionConfig.eye_pigment round-trips across state_dict_numpy / load_state_dict_numpy
+    vp_w = CompoundEyeVisionPort(device="cpu", cfg=VisionConfig(eye_pigment="white", stochastic_photons=False), seed=7)
+    sd_w = vp_w.state_dict_numpy()
+    vp_r = CompoundEyeVisionPort(device="cpu", cfg=VisionConfig(eye_pigment="wild_type_red", stochastic_photons=False), seed=7)
+    vp_r.load_state_dict_numpy(sd_w)
+    assert vp_r.cfg.eye_pigment == "white"
+
+    # 5. Shibire pure-temperature gating (intensity=0.0, temp>=29C) & np.int64 opto.clear()
+    eng = MaleCNSEngine(preset="lite_6k", device="cpu", enable_ou_noise=False, seed=42)
+    dn0 = eng.resolve_indices("DNa02")[0]  # np.int64
+    opto = OptogeneticsPort()
+    cid = opto.silence(dn0, opsin="Shibire", intensity_mw_mm2=0.0, duration_ms=40.0)
+    eng.set_body_temperature_c(32.0, force=True)
+    for _ in range(15):
+        opto.step_1ms(eng)
+    assert opto.get_channel_state(cid)["open_state"] > 0.7
+    opto.clear(dn0)
+    assert len(opto._channels) == 0
+
+    # 6. Cross-size RNG fallback & _ext_presyn_avail serialization in MaleCNSEngine
+    eng.reset_state(seed=42)
+    eng.add_external_presyn_block([int(dn0)], 0.9)
+    sd_e = eng.state_dict()
+    assert int(sd_e["tensors"]["_ext_flags_t"][4].item()) == 1
+    sd_e["rng_state"] = torch.zeros(16, dtype=torch.uint8)  # Simulate CUDA Philox -> CPU MT19937 mismatch
+    eng.reset_state(seed=42)
+    eng.load_state_dict(sd_e)
+    assert eng._has_ext_presyn_block is True
+    assert float(eng._ext_presyn_avail[int(dn0), 0].item()) == pytest.approx(0.1, abs=1e-5)
+
+    # 7. World & Viscera NaN sanitization never produces phantom reward US
+    wp = WorldAndNaturalRLPort(ambient_world_noise=False, seed=3)
+    wp.step_1ms(
+        eng,
+        temperature_c=42.0,
+        salt_hunger=float("nan"),
+        protein_hunger=float("nan"),
+        heat_nociception=float("nan"),
+        osmolality_mOsm=float("nan"),
+        per_contact_gate=float("nan"),
+        food_hardness=float("nan"),
+    )
+    assert wp._us_sweet_stm == pytest.approx(0.0, abs=1e-6)
+    assert wp._us_water_stm == pytest.approx(0.0, abs=1e-6)
+    assert wp._us_punish > 0.0 and math.isfinite(wp._us_punish)
+
+    # 8. Inside-ellipsoid & thermal_zones reset in arena_3d
+    rc = FastPanoramicRaycaster(shape=(16, 32))
+    d_roi = rc._rays_world_unit if hasattr(rc, "_rays_world_unit") else np.array([[[1.0, 0.0, 0.0]]], dtype=np.float32)
+    t_roi = np.full(d_roi.shape[:2], 1e6, dtype=np.float32)
+    img_roi = np.zeros((*d_roi.shape[:2], 3), dtype=np.float32)
+    FastPanoramicRaycaster._intersect_ellipsoid_roi(
+        d_roi, t_roi, img_roi,
+        np.array([0.0, 0.0, 0.0], dtype=np.float32),
+        np.array([0.5, 0.0, 0.0], dtype=np.float32),
+        np.eye(3, dtype=np.float32),
+        np.array([1.0, 0.0, 0.0], dtype=np.float32),
+    )
+    assert float(t_roi.min()) < 1e5
+    arena = FlyArena3D(thermal_zones=[ThermalZone(pos_mm=(0.0, 0.0), radius_mm=5.0, delta_temp_c=8.0)])
+    arena.step_count = 10
+    arena.add_thermal_zone(ThermalZone(pos_mm=(5.0, 0.0), radius_mm=2.0, delta_temp_c=5.0))
+    arena.reset()
+    assert len(arena.thermal_zones) == 1
+
+    # 9. MushroomBody5Zone strict=True legacy compatibility + PanCNS reset preserves op_vth_offset
+    fly = FlyNet(preset="lite_6k", body="dn_direct", device="cpu", seed=17)
+    if fly.pan_plasticity is not None and fly.pan_plasticity.op_vth_offset.numel() > 0:
+        fly.pan_plasticity.op_vth_offset.fill_(-0.75)
+        fly.pan_plasticity._push_weights_to_engine(fly.engine)
+        v0 = float(fly.engine.v_th.index_select(0, fly.pan_plasticity.op_mn_global_i[0:1]).item())
+        fly.engine.set_body_temperature_c(33.0, force=True)
+        fly.reset(reset_plasticity_weights=False)
+        v1 = float(fly.engine.v_th.index_select(0, fly.pan_plasticity.op_mn_global_i[0:1]).item())
+        assert abs(v1 - v0) < 1e-5
+        assert fly.engine.body_temp_c == pytest.approx(23.0, abs=1e-5)
+    if fly.mb is not None:
+        sd_mb = fly.mb.state_dict()
+        sd_mb["buffers"].pop("_mp1_osc_gate_t", None)
+        fly.mb.mp1_osc_gate = 0.77
+        fly.mb.load_state_dict(sd_mb, strict=True)
+        assert fly.mb.mp1_osc_gate == pytest.approx(0.0, abs=1e-6)
+    fly.close()
+
+    # 10. GymSensorimotorEnv.reset(options=...) compatibility
+    from examples.sensorimotor_adapter.session import GymSensorimotorEnv, SensorimotorSession
+
+    sess = SensorimotorSession(preset="lite_6k", body="vnc_motor", device="cpu", seed=13, step_ms=1)
+    env = GymSensorimotorEnv(sess, frame_shape=(16, 32, 3))
+    obs, info = env.reset(seed=99, options={"reset_plasticity_weights": False})
+    assert len(obs) == 6 and "sim_time_ms" in info
+    sess.close()
+
 
 

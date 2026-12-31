@@ -734,7 +734,7 @@ class VirtualOptogeneticsRig:
             closed_state=c0,
             open_state=o0,
             desensitized_state=d0,
-            light_on=(dur is None or dur > 0.0) and intensity > 0.0,
+            light_on=(dur is None or dur > 0.0) and (intensity > 0.0 or spec.mode == "syn_block"),
             wavelength_nm=eff_lam,
             through_cuticle=eff_cuticle,
             tissue_depth_um=eff_depth,
@@ -770,11 +770,13 @@ class VirtualOptogeneticsRig:
 
     def set_intensity(self, channel_id: str, intensity_mw_mm2: float) -> None:
         """Update irradiance (`mW/mm^2`) of an existing channel without resetting its `(C, O, D)` state."""
-        intensity = max(0.0, float(intensity_mw_mm2))
+        raw_int = float(intensity_mw_mm2)
+        intensity = max(0.0, raw_int) if math.isfinite(raw_int) else 0.0
         for ch in self._channels:
             if ch.channel_id == channel_id:
                 ch.intensity_mw_mm2 = intensity
-                ch.light_on = (ch.remaining_ms is None or ch.remaining_ms > 0.0) and intensity > 0.0
+                is_syn_blk = ch.opsin is not None and ch.opsin.mode == "syn_block"
+                ch.light_on = (ch.remaining_ms is None or ch.remaining_ms > 0.0) and (intensity > 0.0 or is_syn_blk)
                 return
         raise KeyError(f"Unknown optogenetics channel_id '{channel_id}'")
 
@@ -783,10 +785,12 @@ class VirtualOptogeneticsRig:
         for ch in self._channels:
             if ch.channel_id == channel_id:
                 if duration_ms is not None:
-                    ch.remaining_ms = max(0.0, float(duration_ms))
+                    raw_dur = float(duration_ms)
+                    ch.remaining_ms = max(0.0, raw_dur) if math.isfinite(raw_dur) else 0.0
                 if on:
+                    is_syn_blk = ch.opsin is not None and ch.opsin.mode == "syn_block"
                     ch.light_on = (ch.remaining_ms is None or ch.remaining_ms > 0.0) and (
-                        ch.kind == "current" or ch.intensity_mw_mm2 > 0.0
+                        ch.kind == "current" or ch.intensity_mw_mm2 > 0.0 or is_syn_blk
                     )
                 else:
                     ch.light_on = False
@@ -845,12 +849,10 @@ class VirtualOptogeneticsRig:
             return
 
         t_str = str(target) if isinstance(target, str) else None
+        t_key = _target_key(target)
         kept: list[_OptoChannel] = []
         for ch in self._channels:
-            match = (
-                (t_str is not None and (ch.channel_id == t_str or (isinstance(ch.target, str) and ch.target == t_str)))
-                or (t_str is None and isinstance(ch.target, int) and isinstance(target, int) and ch.target == target)
-            )
+            match = (t_str is not None and ch.channel_id == t_str) or (_target_key(ch.target) == t_key)
             if not match:
                 kept.append(ch)
         self._channels = kept
@@ -914,8 +916,33 @@ class VirtualOptogeneticsRig:
                 return e_arr[idx]
         return float(spec.e_rev_mv)
 
-    def step_1ms(self, engine: Any) -> dict[str, Any]:
-        """Advance 3-state opsin photocycles, optical heating, apply conductances/currents, and sample probes."""
+    def sample_probes_1ms(self, engine: Any) -> None:
+        """Sample all registered virtual electrophysiology recording probes from `engine`."""
+        eid = id(engine)
+        for probe in self._probes.values():
+            if probe.cached_engine_id != eid:
+                probe.cached_indices = _resolve_target_indices(engine, probe.target, probe.side)
+                probe.cached_engine_id = eid
+            idx = probe.cached_indices
+            if len(idx) == 0:
+                v_val = float("nan")
+                s_val = 0.0
+            else:
+                v_arr = _read_engine_voltages(engine, idx)
+                s_arr = _read_engine_spikes(engine, idx)
+                v_val = float(np.mean(v_arr)) if v_arr is not None and len(v_arr) > 0 else float("nan")
+                s_val = float(np.mean(s_arr)) if s_arr is not None and len(s_arr) > 0 else 0.0
+
+            if not math.isnan(v_val):
+                probe.voltages.append(v_val)
+                if len(probe.voltages) > probe.max_samples:
+                    del probe.voltages[0]
+            probe.spikes.append(s_val)
+            if len(probe.spikes) > probe.max_samples:
+                del probe.spikes[0]
+
+    def step_1ms(self, engine: Any, *, sample_probes: bool = True) -> dict[str, Any]:
+        """Advance 3-state opsin photocycles, optical heating, apply conductances/currents, and optionally sample probes."""
         eid = id(engine)
         body_temp_c = float(getattr(engine, "body_temp_c", 23.0))
         has_ohmic = hasattr(engine, "add_external_ohmic_conductance") and callable(
@@ -955,7 +982,8 @@ class VirtualOptogeneticsRig:
 
             spec = ch.opsin
             assert spec is not None
-            q_t = float(spec.q10_kin) ** ((body_temp_c - 23.0) / 10.0)
+            eff_temp_c = body_temp_c + self._optical_heating_delta_c
+            q_t = float(spec.q10_kin) ** ((eff_temp_c - 23.0) / 10.0)
 
             if spec.is_photogated:
                 lam = spec.lambda_peak_nm if ch.wavelength_nm is None else ch.wavelength_nm
@@ -1026,7 +1054,6 @@ class VirtualOptogeneticsRig:
             else:
                 # Non-photogated tools: TrpA1, Kir2.1, Shibire (shi^ts1 dynamin presynaptic vesicle block)
                 if spec.mode == "syn_block":
-                    eff_temp_c = body_temp_c + self._optical_heating_delta_c
                     temp_gate = 1.0 / (1.0 + math.exp(-max(-30.0, min(30.0, (eff_temp_c - 29.0) / 0.8))))
                     int_gate = 0.0
                     if ch.light_on and ch.intensity_mw_mm2 > 0.0:
@@ -1092,6 +1119,7 @@ class VirtualOptogeneticsRig:
             if (
                 ch.light_on
                 or ch.remaining_ms is None
+                or ch.remaining_ms > 0.0
                 or ch.open_state > 1e-4
                 or ch.desensitized_state > 1e-4
             ):
@@ -1106,28 +1134,9 @@ class VirtualOptogeneticsRig:
             if delta_t_ss == 0.0 and abs(self._optical_heating_delta_c) < 1e-15:
                 self._optical_heating_delta_c = 0.0
 
-        # Sample all registered virtual electrophysiology recording probes
-        for probe in self._probes.values():
-            if probe.cached_engine_id != eid:
-                probe.cached_indices = _resolve_target_indices(engine, probe.target, probe.side)
-                probe.cached_engine_id = eid
-            idx = probe.cached_indices
-            if len(idx) == 0:
-                v_val = float("nan")
-                s_val = 0.0
-            else:
-                v_arr = _read_engine_voltages(engine, idx)
-                s_arr = _read_engine_spikes(engine, idx)
-                v_val = float(np.mean(v_arr)) if v_arr is not None and len(v_arr) > 0 else float("nan")
-                s_val = float(np.mean(s_arr)) if s_arr is not None and len(s_arr) > 0 else 0.0
-
-            if not math.isnan(v_val):
-                probe.voltages.append(v_val)
-                if len(probe.voltages) > probe.max_samples:
-                    del probe.voltages[0]
-            probe.spikes.append(s_val)
-            if len(probe.spikes) > probe.max_samples:
-                del probe.spikes[0]
+        # Sample all registered virtual electrophysiology recording probes (unless caller invokes sample_probes_1ms post-step)
+        if sample_probes:
+            self.sample_probes_1ms(engine)
 
         return {
             "active_protocols": len(self._channels),
@@ -1241,6 +1250,7 @@ class VirtualOptogeneticsRig:
 
     def load_state_dict_numpy(self, d: Mapping[str, np.ndarray]) -> None:
         """Restore complete rig optics, heating, and active channels from pickle-free NumPy arrays."""
+        self.clear_traces()
         if "next_id" in d:
             self._next_id = int(np.asarray(d["next_id"]).reshape(-1)[0])
         else:

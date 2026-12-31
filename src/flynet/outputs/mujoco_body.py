@@ -670,7 +670,11 @@ def build_male_fly_mjcf_xml(
     ta_k, ta_b = _PASSIVE_CUTICLE["ta_k"], _PASSIVE_CUTICLE["ta_b"]
 
     # Per-leg segment scaling (T1: 0.88, T2: 1.00, T3: 1.16) applied consistently to MJCF stiffness & damping
-    arm_sc = max(0.01, float(p.get("armature_scale", 1.0)))
+    raw_arm = p.get("armature_scale", 1.0)
+    arm_f = float(raw_arm) if raw_arm is not None else 1.0
+    if not math.isfinite(arm_f) or arm_f <= 0.0:
+        raise ValueError(f"armature_scale must be finite and > 0, got {raw_arm!r}")
+    arm_sc = max(0.01, arm_f)
     for idx, (leg_name, seg_type, _side_sign, (sx, sy, sz), yaw_deg, rgba) in enumerate(LEG_LAYOUT):
         lens = SEGMENT_LENGTHS_MM[seg_type]
         gs = _LEG_GEOM_SPEC[seg_type]
@@ -4201,11 +4205,14 @@ class MuJoCoFlyBodyPort:
         """Step 1 ms (or T ms if given 2D `(T, N)` spike window or `dt_ms > 1`)."""
         if spikes is not None and getattr(spikes, "ndim", 0) == 2:
             out = self._last_output
+            mn_is_2d = mn_spikes is not None and getattr(mn_spikes, "ndim", 0) == 2
             for t in range(spikes.shape[0]):
+                mn_t = mn_spikes[t] if mn_is_2d else (mn_spikes if t == 0 else None)
                 out = self.step_1ms(
                     spikes[t],
                     engine=engine,
                     octopamine=octopamine,
+                    mn_spikes=mn_t,
                     inject_proprioception=inject_proprioception,
                 )
             return out

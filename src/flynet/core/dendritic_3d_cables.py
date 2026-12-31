@@ -863,7 +863,11 @@ class MultiBranchDendriticTree:
         #     nor VNC motor/reciprocal-inhibition pools): scaled by 1 / (scale_glucl * tau_ratio) while keeping Block 2 GluCla intact!
         f_eglu_np = t.get("f_eglu", np.zeros(n, dtype=np.float32)).astype(np.float32)
         scale_glucl_np = t.get("scale_glucl", np.ones(n, dtype=np.float32)).astype(np.float32)
-        dnr12_mask = compute_dnr1_dnr2_mask(tp)
+        dnr12_mask = compute_dnr1_dnr2_mask(
+            tp,
+            superclasses=t.get("superclass"),
+            flywire_types=t.get("flywire_type"),
+        )
         alpha_nmda_eff = np.where(dnr12_mask, alpha_nmda, 0.0).astype(np.float32)
         m_glu_b0 = (
             m_single
@@ -1615,7 +1619,7 @@ class MultiBranchDendriticTree:
             self.v_min_mv,
             self.v_max_mv,
             float(eng.pharm_cav12_avail),
-            self.enable_nmda,
+            bool(self.enable_nmda and eng.enable_nmda),
         )
 
         self.v_branch_mV.copy_(v_preview)
@@ -1725,7 +1729,7 @@ class MultiBranchDendriticTree:
         """Evaluate exact 2-level `dt_sub_ms` (`25 us`) Hines/Schur admittance `(g_tree_eff, i_tree_rev)` (zero SpMV!)."""
         inv_c_sub = float(dt_sub_ms) / self.c_branch
         mg_slope = self.nmda_mg_zdelta / max(15.0, float(eng.nernst_rtf))
-        if self.enable_nmda:
+        if self.enable_nmda and eng.enable_nmda:
             b_mg = torch.reciprocal(1.0 + self.nmda_mg_coeff * torch.exp(torch.clamp(-mg_slope * self.v_branch_mV, -20.0, 20.0)))
             g_nmda_eff = self.g_nmda_branch * b_mg
         else:

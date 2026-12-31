@@ -893,7 +893,9 @@ class FastPanoramicRaycaster:
         el_min, el_max = 1e9, -1e9
         az_lo, az_hi = az_m, az_m
         max_az_r = 0.0
-        for vx, vy, vz in ((v0x, v0y, v0z), (vmx, vmy, vmz), (v1x, v1y, v1z)):
+        dzc = min(z1, max(z0, ez)) - ez
+        vcx, vcy, vcz = bx + rt[2] * dzc, by + rt[5] * dzc, bz + rt[8] * dzc
+        for vx, vy, vz in ((v0x, v0y, v0z), (vmx, vmy, vmz), (v1x, v1y, v1z), (vcx, vcy, vcz)):
             dist = math.sqrt(vx * vx + vy * vy + vz * vz)
             if dist <= radius * 1.05:
                 return [(0, h, 0, w)]
@@ -938,17 +940,32 @@ class FastPanoramicRaycaster:
 
         a = dx * dx + dy * dy
         b = ox * dx + oy * dy
-        disc = b * b - a * (ox * ox + oy * oy - r2)
+        c_xy = ox * ox + oy * oy - r2
+        disc = b * b - a * c_xy
 
-        hi, hj = np.nonzero(disc > 0.0)
+        hi, hj = np.nonzero((disc > 0.0) & (a > 1e-10))
         if hi.size > 0:
-            t_side = (-b[hi, hj] - np.sqrt(disc[hi, hj])) / a[hi, hj]
+            sd = np.sqrt(disc[hi, hj])
+            t_side = ((-b[hi, hj] - sd) if c_xy >= 0.0 else (-b[hi, hj] + sd)) / a[hi, hj]
             z_hit = z_eye + t_side * dz[hi, hj]
             ok = (t_side > 0.05) & (t_side < t_roi[hi, hj]) & (z_hit >= z0) & (z_hit <= z1)
             if ok.any():
                 oi, oj = hi[ok], hj[ok]
                 t_roi[oi, oj] = t_side[ok]
                 img_roi[oi, oj] = color_f32
+
+        # When standing inside a mound cylinder (z0 <= z_eye <= z1), shade downward rays hitting the patch floor
+        if c_xy < 0.0 and z0 <= z_eye <= z1:
+            di, dj = np.nonzero(dz < -1e-5)
+            if di.size > 0:
+                t_fl = (z0 - z_eye) / dz[di, dj]
+                hx = ox + t_fl * dx[di, dj]
+                hy = oy + t_fl * dy[di, dj]
+                ok = (t_fl > 0.05) & (t_fl < t_roi[di, dj]) & ((hx * hx + hy * hy) <= r2)
+                if ok.any():
+                    oi, oj = di[ok], dj[ok]
+                    t_roi[oi, oj] = t_fl[ok]
+                    img_roi[oi, oj] = color_f32
 
         # Top disk cap (for low food patches when eye is above mound top)
         if z_eye > z1:
@@ -1033,13 +1050,13 @@ class FastPanoramicRaycaster:
             return
         ah = a[hi, hj]
         dh = disc[hi, hj]
-        t = (-b[hi, hj] - np.sqrt(dh)) / ah
+        t = ((-b[hi, hj] - np.sqrt(dh)) if c_val > 0.0 else (-b[hi, hj] + np.sqrt(dh))) / ah
         ok = (t > 0.05) & (t < t_roi[hi, hj])
         if not ok.any():
             return
         oi, oj = hi[ok], hj[ok]
         tok = t[ok]
-        if edge_aa:
+        if edge_aa and c_val > 0.0:
             alpha = np.minimum(1.0, (10.0 * dh[ok]) / (ah[ok] + 1e-12))[:, None]
             img_roi[oi, oj] = alpha * color_f32 + (1.0 - alpha) * img_roi[oi, oj]
             sol = dh[ok] > 0.05 * ah[ok]
@@ -1489,6 +1506,17 @@ class FlyArena3D:
             name=fp.name,
         )
 
+    @staticmethod
+    def _clone_thermal_zone(tz: ThermalZone) -> ThermalZone:
+        return ThermalZone(
+            pos_mm=tz.pos_mm,
+            radius_mm=tz.radius_mm,
+            delta_temp_c=tz.delta_temp_c,
+            delta_humidity=tz.delta_humidity,
+            sharpness=tz.sharpness,
+            name=tz.name,
+        )
+
     def __init__(
         self,
         config: Arena3DConfig | None = None,
@@ -1504,6 +1532,7 @@ class FlyArena3D:
         self.thermal_zones: list[ThermalZone] = list(thermal_zones)
         self._initial_landmarks: list[VisualLandmark] = [self._clone_landmark(lm) for lm in self.landmarks]
         self._initial_food_patches: list[FoodPatch] = [self._clone_food_patch(fp) for fp in self.food_patches]
+        self._initial_thermal_zones: list[ThermalZone] = [self._clone_thermal_zone(tz) for tz in self.thermal_zones]
 
         self.raycaster = FastPanoramicRaycaster(
             shape=self.config.render_shape,
@@ -1559,6 +1588,8 @@ class FlyArena3D:
 
     def add_thermal_zone(self, zone: ThermalZone) -> ThermalZone:
         self.thermal_zones.append(zone)
+        if self.step_count == 0 and self.sim_time_ms == 0.0:
+            self._initial_thermal_zones.append(self._clone_thermal_zone(zone))
         return zone
 
     def reset(self, *, pose: FlyPose3D | None = None) -> None:
@@ -1567,6 +1598,7 @@ class FlyArena3D:
         self.wind_world_m_s = np.asarray(self.config.wind_vec_mps, dtype=np.float64).copy()
         self.landmarks = [self._clone_landmark(lm) for lm in self._initial_landmarks]
         self.food_patches = [self._clone_food_patch(fp) for fp in self._initial_food_patches]
+        self.thermal_zones = [self._clone_thermal_zone(tz) for tz in self._initial_thermal_zones]
         self.sim_time_ms = 0.0
         self.step_count = 0
         self._prev_escape_jump = 0.0
@@ -2014,9 +2046,12 @@ class FlyArena3D:
             return self.enforce_arena_bounds(out)
 
         # Standard integration for dn_direct, vnc_motor, mujoco_treadmill
-        v_fwd = float(motor.forward) * (1.0 if is_mujoco else cfg.v_walk_max_mm_s)
-        v_right = float(motor.lateral) * (1.0 if is_mujoco else cfg.v_lat_max_mm_s)
-        omega_turn = float(motor.turn) * (1.0 if is_mujoco else cfg.omega_turn_max_rad_s)
+        raw_mf = float(motor.forward)
+        raw_ml = float(motor.lateral)
+        raw_mt = float(motor.turn)
+        v_fwd = (raw_mf if math.isfinite(raw_mf) else 0.0) * (1.0 if is_mujoco else cfg.v_walk_max_mm_s)
+        v_right = (raw_ml if math.isfinite(raw_ml) else 0.0) * (1.0 if is_mujoco else cfg.v_lat_max_mm_s)
+        omega_turn = (raw_mt if math.isfinite(raw_mt) else 0.0) * (1.0 if is_mujoco else cfg.omega_turn_max_rad_s)
 
         # Verified sign contract: turn > 0 = RIGHT (CW = -d(yaw)/dt); lateral > 0 = RIGHT (-Y_body)
         yaw = wrap_pi(out.yaw_rad - omega_turn * dt_s)
@@ -2032,13 +2067,15 @@ class FlyArena3D:
 
         # Vertical / flight / Giant-Fiber escape-jump physics
         if z_vel_mm_s is not None:
-            vz = float(z_vel_mm_s)
+            raw_zv = float(z_vel_mm_s)
+            vz = raw_zv if math.isfinite(raw_zv) else 0.0
             out.vz_mm_s = vz
             out.z_mm += vz * dt_s
         elif cfg.enable_3d_flight:
-            vz = out.vz_mm_s
+            vz = out.vz_mm_s if math.isfinite(out.vz_mm_s) else 0.0
             esc_prev = self._prev_escape_jump if prev_escape_jump is None else float(prev_escape_jump)
-            esc_now = float(motor.escape_jump)
+            raw_esc = float(motor.escape_jump)
+            esc_now = raw_esc if math.isfinite(raw_esc) else 0.0
             grounded = out.z_mm <= (cfg.stand_height_mm + 0.10)
             if grounded and esc_now > 0.35 and esc_prev <= 0.35:
                 vz = max(vz, esc_now * cfg.jump_vz_mm_s)

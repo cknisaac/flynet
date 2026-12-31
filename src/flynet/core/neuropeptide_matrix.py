@@ -1805,8 +1805,9 @@ class NeuropeptideGPCRMatrix:
         self.ca_src_hz.mul_(self._q_ca_src)
         n_sp = self._n_src_spike
         if n_sp > 0:
+            sp_src = eng.presyn_gated_spikes_1d() if hasattr(eng, "presyn_gated_spikes_1d") else eng.last_spikes
             self.ca_src_hz[:n_sp].addcmul_(
-                eng.last_spikes.index_select(0, self._src_spike_idx),
+                sp_src.index_select(0, self._src_spike_idx),
                 self._alpha_ca_src_spike,
             )
         if self._n_src_graded > 0:
@@ -2011,8 +2012,9 @@ class NeuropeptideGPCRMatrix:
         self.ca_src_hz.mul_(self._q_ca_src)
         n_sp = self._n_src_spike
         if n_sp > 0:
+            sp_src = eng.presyn_gated_spikes_1d() if hasattr(eng, "presyn_gated_spikes_1d") else eng.last_spikes
             self.ca_src_hz[:n_sp].addcmul_(
-                eng.last_spikes.index_select(0, self._src_spike_idx),
+                sp_src.index_select(0, self._src_spike_idx),
                 self._alpha_ca_src_spike,
             )
         if self._n_src_graded > 0:

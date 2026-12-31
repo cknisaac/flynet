@@ -356,6 +356,8 @@ def _merge_cva_payload(
     cva_grad_lr: float,
     chi_cva: float,
     enable_filaments: bool,
+    *,
+    use_explicit_stereo: bool = False,
 ) -> Any:
     """Merge volatile `cVA_pheromone` into an arena odor payload without mutating inputs."""
     if cva_val <= 1e-4:
@@ -366,6 +368,11 @@ def _merge_cva_payload(
                 "plume": {"cVA_pheromone": float(cva_val)},
                 "intermittency": float(chi_cva),
                 "gradient_lr": float(cva_grad_lr),
+            }
+        if use_explicit_stereo:
+            return {
+                "left": {"cVA_pheromone": float(cva_val * (1.0 + cva_grad_lr))},
+                "right": {"cVA_pheromone": float(cva_val * (1.0 - cva_grad_lr))},
             }
         return {"cVA_pheromone": float(cva_val)}
     if isinstance(base_odor, Mapping):
@@ -986,15 +993,16 @@ class TwoFlyDyad:
         chc_711_b, chc_7t_b = self._compute_contact_chc(dist0, bearing_b_to_a, self.sex_a)
 
         use_fil = self.arena.config.plume_enable_filaments
+        use_exp_st = bool(getattr(self.arena.config, "use_explicit_stereo_odor", False))
         sens_a["cva_pheromone"] = cva_at_a
-        sens_a["odor"] = _merge_cva_payload(sens_a["odor"], cva_at_a, cva_grad_a, chi_cva_a, use_fil)
+        sens_a["odor"] = _merge_cva_payload(sens_a["odor"], cva_at_a, cva_grad_a, chi_cva_a, use_fil, use_explicit_stereo=use_exp_st)
         sens_a["female_pheromone_7_11_hd"] = chc_711_a
         sens_a["male_pheromone_7_t"] = (
             chc_7t_a if (self.sex_a == "male" or _has_native_female_circuit(self.fly_a)) else 0.0
         )
 
         sens_b["cva_pheromone"] = cva_at_b
-        sens_b["odor"] = _merge_cva_payload(sens_b["odor"], cva_at_b, cva_grad_b, chi_cva_b, use_fil)
+        sens_b["odor"] = _merge_cva_payload(sens_b["odor"], cva_at_b, cva_grad_b, chi_cva_b, use_fil, use_explicit_stereo=use_exp_st)
         sens_b["female_pheromone_7_11_hd"] = chc_711_b
         sens_b["male_pheromone_7_t"] = (
             chc_7t_b if (self.sex_b == "male" or _has_native_female_circuit(self.fly_b)) else 0.0

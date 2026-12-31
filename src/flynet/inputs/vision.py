@@ -40,9 +40,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
+import os
 from pathlib import Path
 import re
-from typing import Any, Mapping, Sequence
+from typing import Any, Literal, Mapping, Sequence
+import warnings
 
 import numpy as np
 from scipy import sparse
@@ -152,11 +154,9 @@ def _map_pq_to_hex_index(p: int, q: int) -> int:
 
 def _load_or_build_malecns_em_vpn_14ch(data_dir: Path | None = None) -> dict[str, Any] | None:
     """Build or load exact MaleCNS v1.0 EM `assignedOlHex1/2 -> ol_intrinsic -> VPN` receptive fields."""
-    base_dir = (
-        Path(data_dir)
-        if data_dir is not None
-        else (Path(__file__).resolve().parents[3] / "data" / "malecns_v1")
-    )
+    from flynet.data.loader import resolve_data_dir
+
+    base_dir = resolve_data_dir(data_dir)
     if (base_dir / "malecns_v1").is_dir():
         base_dir = base_dir / "malecns_v1"
     key = str(base_dir.resolve())
@@ -181,6 +181,12 @@ def _load_or_build_malecns_em_vpn_14ch(data_dir: Path | None = None) -> dict[str
 
     if z is None:
         if not (ann_f.is_file() and wt_f.is_file() and nt_f.is_file()):
+            warnings.warn(
+                f"MaleCNS EM VPN cache ({cache_npz.name}) and raw feather tables were not found in {base_dir}; "
+                "falling back to 14-channel synthetic Gaussian VPN receptive fields.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
             return None
         import pyarrow as pa
         import pyarrow.compute as pc
@@ -345,22 +351,36 @@ def _load_or_build_malecns_em_vpn_14ch(data_dir: Path | None = None) -> dict[str
         W_opt_neg = np.maximum(-E_norm, 0.0).astype(np.float32)
         has_em = (rsum > 0) & (opt_mag > 1e-4)
 
-        cache_npz.parent.mkdir(parents=True, exist_ok=True)
-        np.savez_compressed(
-            cache_npz,
-            schema_version=np.array([_EM_VPN_CACHE_SCHEMA_VERSION], dtype=np.int32),
-            allow_binocular=np.array([1], dtype=np.int8),
-            channel_types=np.asarray(OPTIC_CHANNEL_TYPES_29, dtype="U16"),
-            vpn_body_ids=vpn_bids,
-            has_em=has_em,
-            P_data=P_l1.data,
-            P_indices=P_l1.indices,
-            P_indptr=P_l1.indptr,
-            P_shape=np.asarray(P_l1.shape, dtype=np.int64),
-            W_opt_pos=W_opt_pos,
-            W_opt_neg=W_opt_neg,
-        )
-        z = np.load(cache_npz, allow_pickle=False)
+        try:
+            cache_npz.parent.mkdir(parents=True, exist_ok=True)
+            tmp_npz = cache_npz.with_name(f".{cache_npz.stem}.{os.getpid()}.tmp.npz")
+            np.savez_compressed(
+                tmp_npz,
+                schema_version=np.array([_EM_VPN_CACHE_SCHEMA_VERSION], dtype=np.int32),
+                allow_binocular=np.array([1], dtype=np.int8),
+                channel_types=np.asarray(OPTIC_CHANNEL_TYPES_29, dtype="U16"),
+                vpn_body_ids=vpn_bids,
+                has_em=has_em,
+                P_data=P_l1.data,
+                P_indices=P_l1.indices,
+                P_indptr=P_l1.indptr,
+                P_shape=np.asarray(P_l1.shape, dtype=np.int64),
+                W_opt_pos=W_opt_pos,
+                W_opt_neg=W_opt_neg,
+            )
+            os.replace(tmp_npz, cache_npz)
+        except OSError:
+            pass
+        z = {
+            "vpn_body_ids": vpn_bids,
+            "has_em": has_em,
+            "P_data": P_l1.data,
+            "P_indices": P_l1.indices,
+            "P_indptr": P_l1.indptr,
+            "P_shape": np.asarray(P_l1.shape, dtype=np.int64),
+            "W_opt_pos": W_opt_pos,
+            "W_opt_neg": W_opt_neg,
+        }
 
     P_l1 = sparse.csr_matrix(
         (z["P_data"], z["P_indices"], z["P_indptr"]),
@@ -1313,6 +1333,7 @@ class CompoundEyeVisionPort:
         out["r_lpi_eq"] = self.r_lpi_eq.detach().cpu().numpy().astype(np.float32, copy=True)
         out["is_yellow_col"] = self.is_yellow_col.detach().cpu().numpy().astype(np.uint8, copy=True)
         out["enable_male_love_spot"] = np.array([1 if self.cfg.enable_male_love_spot else 0], dtype=np.int8)
+        out["eye_pigment"] = np.array([1 if self.cfg.eye_pigment == "white" else 0], dtype=np.int8)
         out["opp_chroma_eq"] = np.array(
             [float(self.opp_pale_eq.item()), float(self.opp_yellow_eq.item())], dtype=np.float32
         )
@@ -1328,6 +1349,8 @@ class CompoundEyeVisionPort:
                 raise ValueError(
                     f"Vision checkpoint enable_male_love_spot={saved_ls} mismatches active port ({self.cfg.enable_male_love_spot})"
                 )
+        if "eye_pigment" in d:
+            self.cfg.eye_pigment = "white" if int(np.asarray(d["eye_pigment"]).reshape(-1)[0]) != 0 else "wild_type_red"
         for k in self._state_tensor_names:
             tgt = getattr(self, k)
             if k in d:
@@ -1453,10 +1476,17 @@ class CompoundEyeVisionPort:
         # Dorsal-third R7y co-expresses Rh3 + Rh4 (Mazzoni et al. 2008 PLoS Biol)
         rh4_eff = torch.clamp(rh4_col * (1.0 - 0.30 * self.is_dorsal_third) + 0.30 * self.is_dorsal_third * rh3_col, 0.0, 100.0)
 
-        d_pol = float(max(0.0, min(1.0, sky_pol_degree)))
+        raw_dpol = float(sky_pol_degree)
+        d_pol = float(max(0.0, min(1.0, raw_dpol))) if math.isfinite(raw_dpol) else 0.0
         if d_pol > 1e-4 and sky_pol_angle_rad is not None:
             if isinstance(sky_pol_angle_rad, (int, float)):
                 chi = torch.full_like(self.dra_psi_rad, float(sky_pol_angle_rad))
+            elif isinstance(sky_pol_angle_rad, torch.Tensor):
+                chi = sky_pol_angle_rad.detach().to(device=self.device, dtype=torch.float32)
+                if chi.ndim == 0:
+                    chi = chi.view(1, 1)
+                elif chi.shape == (N_HEX_COLS,):
+                    chi = chi.unsqueeze(0)
             else:
                 chi_arr = np.asarray(sky_pol_angle_rad, dtype=np.float32)
                 chi = torch.as_tensor(chi_arr, dtype=torch.float32, device=self.device)
@@ -1464,12 +1494,16 @@ class CompoundEyeVisionPort:
                     chi = chi.view(1, 1)
                 elif chi.shape == (N_HEX_COLS,):
                     chi = chi.unsqueeze(0)
-            # PS = 7.0 -> modulation depth (PS - 1) / (PS + 1) = 0.75 across orthogonal untwisted R7d / R8d
-            mod = 0.75 * d_pol * torch.cos(2.0 * (chi - self.dra_psi_rad))
-            # If sky_pol_degree > 0 even without explicit RGB frame (e.g. pure polarization cue), provide base UV sky 0.35
-            uv_dra = torch.where(rh3_col > 1e-4, rh3_col, torch.full_like(rh3_col, 0.35 * d_pol))
-            r7d = torch.clamp(uv_dra * (1.0 + mod), 0.0, 100.0)
-            r8d = torch.clamp(uv_dra * (1.0 - mod), 0.0, 100.0)
+            if bool(torch.isfinite(chi).all().item()):
+                # PS = 7.0 -> modulation depth (PS - 1) / (PS + 1) = 0.75 across orthogonal untwisted R7d / R8d
+                mod = 0.75 * d_pol * torch.cos(2.0 * (chi - self.dra_psi_rad))
+                # If sky_pol_degree > 0 even without explicit RGB frame (e.g. pure polarization cue), provide base UV sky 0.35
+                uv_dra = torch.where(rh3_col > 1e-4, rh3_col, torch.full_like(rh3_col, 0.35 * d_pol))
+                r7d = torch.clamp(uv_dra * (1.0 + mod), 0.0, 100.0)
+                r8d = torch.clamp(uv_dra * (1.0 - mod), 0.0, 100.0)
+            else:
+                r7d = rh3_col
+                r8d = rh3_col
         else:
             r7d = rh3_col
             r8d = rh3_col
@@ -1519,6 +1553,8 @@ class CompoundEyeVisionPort:
         # Case 1: Direct bilateral hexagonal ommatidial input (2, 721) or (2, 721, 3/4)
         # Authentic Kirschfeld (1967) neural superposition: apply local optical corneal PSF once, then
         # broadcast onto the 6 converging R1-R6 receptors scaled by each parent ommatidium's facet aperture gain!
+        if t.ndim == 3 and t.shape == (2, N_HEX_COLS, 1):
+            t = t.squeeze(-1)
         if t.ndim == 2 and t.shape == (2, N_HEX_COLS):
             t_sh = _shift_hex_2d(t)
             t_opt = t_sh @ self.W_psf_hex.t()
@@ -1528,7 +1564,7 @@ class CompoundEyeVisionPort:
                 lum6 = (t_opt * self.facet_photon_gain).unsqueeze(-1).expand(2, N_HEX_COLS, 6).contiguous()
             c6 = self._apply_dra_polarization(t_opt, t_opt, t_opt, t_opt, sky_pol_angle_rad, sky_pol_degree)
             return lum6, c6
-        if t.ndim == 3 and t.shape[:2] == (2, N_HEX_COLS) and t.shape[2] >= 3:
+        if t.ndim == 3 and t.shape[:2] == (2, N_HEX_COLS) and t.shape[2] in (3, 4):
             r_ch, g_ch, b_ch = t[:, :, 0], t[:, :, 1], t[:, :, 2]
             uv_ch = (
                 t[:, :, 3]
@@ -2622,7 +2658,8 @@ class CompoundEyeVisionPort:
         if bids is None and engine is not None and hasattr(engine, "body_ids"):
             bids = engine.body_ids[indices]
         if bids is not None:
-            em_map = _load_or_build_malecns_em_vpn_14ch()
+            eng_data_dir = getattr(getattr(engine, "config", None), "data_dir", None)
+            em_map = _load_or_build_malecns_em_vpn_14ch(data_dir=eng_data_dir)
             if em_map is not None:
                 bid_to_row = em_map["bid_to_row"]
                 has_em = em_map["has_em"]

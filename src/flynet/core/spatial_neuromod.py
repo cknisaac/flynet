@@ -1216,7 +1216,8 @@ class SpatialNeuromodulatorGrid:
 
         # 1a. Deterministic spike + graded monoamine release into unipolar arbor voxels
         if self._has_mono_rel:
-            torch.index_select(eng.last_spikes, 0, self._mono_col_neuron, out=self._mono_sp_buf)
+            sp_src = eng.presyn_gated_spikes_1d() if hasattr(eng, "presyn_gated_spikes_1d") else eng.last_spikes
+            torch.index_select(sp_src, 0, self._mono_col_neuron, out=self._mono_sp_buf)
             torch.index_select(eng.graded_release, 0, self._mono_col_neuron, out=self._mono_gr_buf)
             self._mono_sp_buf.add_(self._mono_gr_buf * gr_scale)
             self._mono_sp_buf.mul_(self._rel_scale_3.index_select(0, self._mono_col_species))
@@ -1555,6 +1556,8 @@ class SpatialNeuromodulatorGrid:
         if amt <= 0.0 or (not bool(self.tissue_mask_np[v])):
             return 0.0
         self.c_grid[v, sid].add_(amt).clamp_(0.0, float(self.config.c_max_uM))
+        if self._n_targets > 0:
+            torch.index_select(self.c_grid, 0, self._gather_vox_idx, out=self._c_target_buf)
         return amt
 
     @torch.no_grad()
@@ -1617,6 +1620,8 @@ class SpatialNeuromodulatorGrid:
         w_t = torch.from_numpy((w_arr * amt).astype(np.float32)).to(device=self.device, dtype=torch.float32)
         self.c_grid[:, sid].index_add_(0, v_t, w_t)
         self.c_grid[:, sid].clamp_(0.0, float(self.config.c_max_uM))
+        if self._n_targets > 0:
+            torch.index_select(self.c_grid, 0, self._gather_vox_idx, out=self._c_target_buf)
         return float(w_arr.sum() * amt)
 
     @torch.no_grad()

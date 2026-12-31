@@ -814,6 +814,7 @@ class MushroomBody5Zone(nn.Module):
         "lhon_avd_rate_hz",
         "mbon_app_rate_hz",
         "mbon_avd_rate_hz",
+        "_mp1_osc_gate_t",
     )
 
     _V15_ONES_COMPAT_BUFFERS: Final[tuple[str, ...]] = (
@@ -1689,13 +1690,14 @@ class MushroomBody5Zone(nn.Module):
         dt = self.dt_s
         p = self.params
 
+        gated_sp = eng.presyn_gated_spikes_1d() if (eng is not None and hasattr(eng, "presyn_gated_spikes_1d")) else (eng.last_spikes if eng is not None else None)
         if kc_spikes is None:
-            kc_sp = eng.last_spikes.index_select(0, self.kc_global_i)
+            kc_sp = gated_sp.index_select(0, self.kc_global_i)
         else:
             kc_sp = torch.as_tensor(kc_spikes, dtype=torch.float32, device=dev).reshape(self.n_kc)
 
         if dan_spikes is None:
-            dan_sp = eng.last_spikes.index_select(0, self.dan_global_i)
+            dan_sp = gated_sp.index_select(0, self.dan_global_i)
         else:
             dan_sp = torch.as_tensor(dan_spikes, dtype=torch.float32, device=dev).reshape(self.n_dan)
 
@@ -1918,11 +1920,13 @@ class MushroomBody5Zone(nn.Module):
         if da_mbon_override is None:
             j_da_m = torch.mv(self.w_dan_mbon, release_d)
             v_ddat_m = self.mbon_ddat_vmax * self.c_da_mbon / (self.mbon_ddat_km + self.c_da_mbon)
-            self.c_da_mbon.add_(j_da_m).sub_((v_ddat_m + k_diff * self.c_da_mbon) * dt).clamp_min_(0.0)
+            clr_m = (v_ddat_m + k_diff * self.c_da_mbon) * dt
+            self.c_da_mbon.add_(j_da_m).sub_(clr_m).clamp_min_(0.0)
 
             j_da_k_15c = torch.sparse.mm(self.w_dan_kc_15c_csr, release_d.unsqueeze(1)).view(self.n_kc, NUM_MB_COMPARTMENTS)
             v_ddat_k = self.kc_ddat_vmax * self.c_da_kc / (self.kc_ddat_km + self.c_da_kc)
-            self.c_da_kc.add_(j_da_k_15c).sub_((v_ddat_k + k_diff * self.c_da_kc) * dt).clamp_min_(0.0)
+            clr_k = (v_ddat_k + k_diff * self.c_da_kc) * dt
+            self.c_da_kc.add_(j_da_k_15c).sub_(clr_k).clamp_min_(0.0)
         else:
             ovr = torch.as_tensor(da_mbon_override, dtype=torch.float32, device=dev).reshape(-1)
             self.c_da_mbon.copy_(ovr[0].expand(self.n_mbon) if ovr.numel() == 1 else ovr[: self.n_mbon])
@@ -2313,7 +2317,7 @@ class MushroomBody5Zone(nn.Module):
                     raise ValueError(f"MushroomBody5Zone buffer '{k}' shape mismatch: {tuple(src.shape)} vs {tuple(dst.shape)}")
                 else:
                     dst.copy_(src)
-            else:
+            elif k not in self._V13_ZERO_COMPAT_BUFFERS and k not in self._V15_ONES_COMPAT_BUFFERS:
                 missing.append(k)
         if strict and missing:
             raise RuntimeError(f"Missing dynamic MushroomBody5Zone buffers in strict mode: {missing}")

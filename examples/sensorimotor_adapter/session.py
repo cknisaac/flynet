@@ -79,8 +79,8 @@ class SensorimotorSession:
         self.switch_cfg = switch_cfg
         self._sw_state: dict[str, bool] = {l: False for l in LEG_NAMES_6}
 
-    def reset(self, *, reset_plasticity_weights: bool = False) -> None:
-        self.fly.reset(reset_plasticity_weights=reset_plasticity_weights)
+    def reset(self, *, seed: int | None = None, reset_plasticity_weights: bool = False) -> None:
+        self.fly.reset(seed=seed, reset_plasticity_weights=reset_plasticity_weights)
         self._sw_state = {l: False for l in LEG_NAMES_6}
 
     def step(
@@ -154,7 +154,7 @@ class SensorimotorSession:
         sidecar = Path(f"{target}.session.json")
         if sidecar.exists():
             data = json.loads(sidecar.read_text(encoding="utf-8"))
-            saved_sw = data.get("external_switches", {})
+            saved_sw = data.get("external_switches") or {}
             self._sw_state = {l: bool(saved_sw.get(l, False)) for l in LEG_NAMES_6}
         else:
             self._sw_state = {l: False for l in LEG_NAMES_6}
@@ -176,11 +176,11 @@ class GymSensorimotorEnv:
         self,
         *,
         seed: int | None = None,
+        options: dict[str, Any] | None = None,
         reset_plasticity_weights: bool = False,
     ) -> tuple[dict[str, float], dict[str, Any]]:
-        self.session.reset(reset_plasticity_weights=reset_plasticity_weights)
-        if seed is not None:
-            self.session.fly.engine.reset_state(seed=int(seed), reseed_rng=True)
+        eff_reset_w = bool((options or {}).get("reset_plasticity_weights", reset_plasticity_weights))
+        self.session.reset(seed=seed, reset_plasticity_weights=eff_reset_w)
         snap = self.session.step(np.zeros(self.frame_shape, dtype=np.uint8))
         self.last_obs = snap
         return {l: lp.ti_flex_force_uN for l, lp in snap.leg_physiology.items()}, {"sim_time_ms": snap.sim_time_ms}

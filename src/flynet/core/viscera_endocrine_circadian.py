@@ -391,7 +391,11 @@ def advect_3comp_thermal_flux(
 # ---------------------------------------------------------------------------
 # Pure Math Helpers (Float64)
 # ---------------------------------------------------------------------------
-def _clamp(val: float, lo: float, hi: float) -> float:
+def _clamp(val: float, lo: float, hi: float, default: float | None = None) -> float:
+    if not math.isfinite(val):
+        if default is not None:
+            return default
+        return lo if math.isnan(val) else (hi if val > 0.0 else lo)
     if val < lo:
         return lo
     if val > hi:
@@ -2411,10 +2415,12 @@ class VisceraEndocrineCircadianEngine:
         q_r = self._q_rate
         one_minus_q_r = 1.0 - q_r
 
-        sugar_in = _clamp(float(sugar_input), 0.0, 1.0)
-        water_in = _clamp(float(water_input), 0.0, 1.0)
-        light_in = _clamp(float(light_level), 0.0, 1.0)
-        prot_in = _clamp(max(float(amino_acid_input), float(protein_ingest)), 0.0, 1.0)
+        sugar_in = _clamp(float(sugar_input), 0.0, 1.0, 0.0)
+        water_in = _clamp(float(water_input), 0.0, 1.0, 0.0)
+        light_in = _clamp(float(light_level), 0.0, 1.0, 0.5)
+        aa_f = float(amino_acid_input)
+        pi_f = float(protein_ingest)
+        prot_in = _clamp(max(aa_f if math.isfinite(aa_f) else 0.0, pi_f if math.isfinite(pi_f) else 0.0), 0.0, 1.0, 0.0)
 
         # Single-transfer readout of live neural spikes, OA pools & peptide GPCR occupancies
         has_pep = peptides is not None and hasattr(peptides, "r_occ")
@@ -2474,7 +2480,7 @@ class VisceraEndocrineCircadianEngine:
         # -------------------------------------------------------------------
         # 0. Exact Energy-Conserving 3-Compartment (H/T/A) Thermal Advection
         # -------------------------------------------------------------------
-        t_amb = _clamp(float(ambient_temp_c), -2.0, 48.0)
+        t_amb = _clamp(float(ambient_temp_c), -2.0, 48.0, 23.0)
         t_h, t_t, t_a = self._temp_head_c, self._temp_thorax_c, self._temp_abdomen_c
         q_th_h, q_th_t, q_th_a = advect_3comp_thermal_flux(t_h, t_t, t_a, q_flow)
 

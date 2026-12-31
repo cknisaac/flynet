@@ -543,6 +543,9 @@ def _subms_hh_tree_loop_impl(
             if enable_nmda:
                 g_nmda_b.mul_(q_nmda_s).add_(d_nmda_b_sub)
                 torch.minimum(g_nmda_b, g_nmda_cap_b, out=g_nmda_b)
+            else:
+                g_nmda_b.zero_()
+                nmda_unblock_b.zero_()
         else:
             g_ach_f.mul_(q_ach_f_s).add_(tri_ach_f_sub)
             g_ach_s.mul_(q_ach_s_s).add_(tri_ach_s_sub)
@@ -553,6 +556,9 @@ def _subms_hh_tree_loop_impl(
             if has_nmda_d:
                 g_nmda_d.mul_(q_nmda_s_d).add_(tri_nmda_sub)
                 torch.minimum(g_nmda_d, g_nmda_cap_d, out=g_nmda_d)
+            else:
+                g_nmda_d.zero_()
+                nmda_unblock_d.zero_()
             g_ach_d = g_ach_f + g_ach_s
             g_ach_f_d = g_ach_f
             g_ach_s_d = g_ach_s
@@ -923,6 +929,8 @@ def _subms_hh_tree_loop_impl(
         ap_cur_peak_mV.copy_(torch.where(above_hw, torch.maximum(ap_cur_peak_mV, vs_new), ap_cur_peak_mV))
 
         new_ap = sp_bool_mask & (~ap_triggered) & (prev_vs_mV < ap_det_v) & (vs_new >= ap_det_v)
+        if pharm_para_avail < 0.15:
+            new_ap = torch.zeros_like(new_ap)
         ap_triggered.logical_or_(new_ap)
         first_in_ms = new_ap & (~sp_1ms_bool)
         t_sub_ms = float(k) * dt_sub
@@ -1605,7 +1613,7 @@ class SubMsHHEphapticSolver:
             g_ld_el_eff = eng.g_ld_el_trunk
             has_ort = bool(tree._has_ort_branch)
             is_2p6d = bool(tree.is_2p6d)
-            enable_nmda = bool(tree.enable_nmda)
+            enable_nmda = bool(tree.enable_nmda and eng.enable_nmda)
             mg_coeff = float(tree.nmda_mg_coeff)
             mg_slope = float(tree.nmda_mg_zdelta) / max(15.0, float(eng.nernst_rtf))
             nmda_ca_frac = float(tree.nmda_ca_frac)
@@ -2215,6 +2223,7 @@ class SubMsHHEphapticSolver:
                 round(cal_ik_b, 5),
                 round(mg_slope, 5),
                 id(eng._v_d),
+                id(eng._g_nmda_cap),
                 id(v_b_t),
                 id(d_ach_f_b_sub),
             )
@@ -2250,17 +2259,19 @@ class SubMsHHEphapticSolver:
                     torch.cuda.current_stream(device=self.device).wait_stream(s_cg)
                     for t, src in zip(mut_tensors, saved_cpu):
                         t.copy_(src.to(device=self.device))
-                    del saved_cpu
+                    s_cg.wait_stream(torch.cuda.current_stream(device=self.device))
                     torch.cuda.empty_cache()
                     g_new = torch.cuda.CUDAGraph()
                     with torch.cuda.graph(g_new, stream=s_cg):
                         _subms_hh_tree_loop_impl(*loop_args)
                     self._cg_graph = g_new
                     self._cg_key = cg_key
+                    del saved_cpu
                     torch.cuda.empty_cache()
                 except RuntimeError:
                     for t, src in zip(mut_tensors, saved_cpu):
                         t.copy_(src.to(device=self.device))
+                    del saved_cpu
                     self._cg_graph = None
                     self._cg_key = None
                     self.use_cuda_graph = False
@@ -2393,15 +2404,15 @@ class SubMsHHEphapticSolver:
         i_cat_pA = g_cat_end * torch.clamp(eng.e_ca - eng._v_d, min=0.0)
         r_cat_burst = eng.cat_rel_gain * torch.clamp((i_cat_pA - 6.0) * 0.035, min=0.0, max=1.5)
 
+        cc_rel = float(getattr(eng, "chill_coma_paralysis", 0.0))
+        eff_ca_rel = float(eng.pharm_ca_rel_avail) * ((1.0 - 0.70 * cc_rel) if cc_rel > 0.05 else 1.0)
         if eng.enable_quantal_noise:
             a_eff, r_grade_q = eng._apply_quantal_release_noise(
                 self._sp_1ms_f, p_rel_pre, r_grade, r_cat_burst, ap_ca_factor=self._ap_ca_factor_col
             )
-            eng._graded_release_col.copy_(r_grade_q + r_cat_burst)
+            eng._graded_release_col.copy_((r_grade_q + r_cat_burst) * eng._axo_presyn_gate * eff_ca_rel)
         else:
-            eng._graded_release_col.copy_(r_grade + r_cat_burst)
-            cc_rel = float(getattr(eng, "chill_coma_paralysis", 0.0))
-            eff_ca_rel = float(eng.pharm_ca_rel_avail) * ((1.0 - 0.70 * cc_rel) if cc_rel > 0.05 else 1.0)
+            eng._graded_release_col.copy_((r_grade + r_cat_burst) * eng._axo_presyn_gate * eff_ca_rel)
             a_eff = (sp_eff + r_grade + r_cat_burst) * eng._axo_presyn_gate * eff_ca_rel
 
         # Fast 2-copy D-ms delay stack shift
@@ -2412,6 +2423,8 @@ class SubMsHHEphapticSolver:
 
         if eng.enable_machrb and eng.n_kc > 0:
             eng._sp_kc_col.copy_(self._sp_1ms_f.index_select(0, eng.kc_i))
+            if getattr(eng, "_has_ext_presyn_block", False):
+                eng._sp_kc_col.mul_(eng._ext_presyn_avail.index_select(0, eng.kc_i))
             eng.gk_machrb.mul_(eng.q_machrb).add_(torch.sparse.mm(eng.w_machrb_gpu, eng._sp_kc_col))
 
         eng._update_dn_an_defensive_monitors()
