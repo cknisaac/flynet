@@ -1182,6 +1182,18 @@ class FlyNet:
         is_mujoco = self.config.body.startswith("mujoco")
         vel_scale = 0.08 if is_mujoco else 1.0
 
+        # Pre-upload & corneal-PSF pre-blur unchanged video frames once per outer `fly.step()` call
+        # so multi-substep calls (e.g. 16-17 ms @ 60 Hz) never repeat 8 F.conv2d ops & H2D copies!
+        s_vis_dev: Any = s.vision
+        vis_preblur: tuple[torch.Tensor, torch.Tensor | None] | None = None
+        if s.vision is not None:
+            if isinstance(s.vision, torch.Tensor):
+                s_vis_dev = s.vision.detach().to(device=dev)
+            else:
+                s_vis_dev = torch.as_tensor(np.asarray(s.vision), device=dev)
+            if n_substeps > 1 and hasattr(self.vision_port, "preblur_image_frame"):
+                vis_preblur = self.vision_port.preblur_image_frame(s_vis_dev)
+
         for _ in range(n_substeps):
             self.pharmacology.step_1ms(self.engine)
 
@@ -1201,7 +1213,7 @@ class FlyNet:
                 use_gaze_rot = r_head_w is not None
                 self.vision_port.step_1ms(
                     self.engine,
-                    vision=s.vision,
+                    vision=s_vis_dev,
                     sky_pol_angle_rad=s.sky_pol_angle_rad,
                     sky_pol_degree=s.sky_pol_degree,
                     saccade_omega_ec_rad_s=sac_ec,
@@ -1211,13 +1223,14 @@ class FlyNet:
                     sensory_gate=sens_gate,
                     p1_arousal=self.peptides.p1_courtship_state if self.peptides is not None else None,
                     return_metrics=False,
+                    _preblurred=vis_preblur,
                 )
                 read_vis_sky = hasattr(self.vision_port, "_sky_grad_deg_t") and hasattr(self.vision_port, "_sky_grad_ang_t")
             if s.vision is not None or s.ocelli is not None:
                 self.ocelli_port.step_1ms(
                     self.engine,
                     ocelli=s.ocelli,
-                    vision=s.vision,
+                    vision=s_vis_dev,
                     body_pose=last_pose,
                     R_head_world=r_head_w,
                 )

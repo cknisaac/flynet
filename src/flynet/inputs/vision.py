@@ -879,6 +879,7 @@ class VisionConfig:
     vpn_deadband: float = 0.012
     e_exc_mv: float = 0.0
     e_cl_mv: float = -75.0
+    use_cuda_graph: bool = True
 
     def __post_init__(self) -> None:
         self.sex = str(self.sex).strip().lower()
@@ -981,6 +982,11 @@ class CompoundEyeVisionPort:
         pv_mask_np = (_HEX_X_REL < -0.15) & (_HEX_Y_REL < 0.15)
         self._pv_mask_t = (
             torch.as_tensor(pv_mask_np, dtype=torch.bool, device=dev)
+            if bool(np.any(pv_mask_np))
+            else None
+        )
+        self._pv_idx_t = (
+            torch.as_tensor(np.flatnonzero(pv_mask_np).astype(np.int64), dtype=torch.long, device=dev)
             if bool(np.any(pv_mask_np))
             else None
         )
@@ -1186,6 +1192,17 @@ class CompoundEyeVisionPort:
         self._r_lpi_eq_dark = torch.zeros((4,), dtype=torch.float32, device=dev)
         self._dark_snapshot: dict[str, torch.Tensor] = {}
 
+        # Preallocated static input/parameter buffers for Win32-safe CUDAGraph replay
+        self._cg_k_abs = torch.zeros(sh6, dtype=torch.float32, device=dev)
+        self._cg_tremor = torch.zeros((2, N_HEX_COLS), dtype=torch.float32, device=dev)
+        self._cg_k_abs_c = torch.zeros(shc, dtype=torch.float32, device=dev)
+        self._cg_chroma6 = torch.zeros(shc, dtype=torch.float32, device=dev)
+        self._cg_scalars = torch.zeros(8, dtype=torch.float32, device=dev)
+        self._cg_r_adapt_uninit = torch.zeros((), dtype=torch.bool, device=dev)
+        self._cg: Any = None
+        self._cg_failed: bool = False
+        self._cg_cpu_scalars: torch.Tensor = torch.zeros(8, dtype=torch.float32)
+
     @property
     def last_tau_bump_ms(self) -> float:
         return float(self._last_tau_bump_t.item())
@@ -1350,7 +1367,10 @@ class CompoundEyeVisionPort:
                     f"Vision checkpoint enable_male_love_spot={saved_ls} mismatches active port ({self.cfg.enable_male_love_spot})"
                 )
         if "eye_pigment" in d:
-            self.cfg.eye_pigment = "white" if int(np.asarray(d["eye_pigment"]).reshape(-1)[0]) != 0 else "wild_type_red"
+            new_pig = "white" if int(np.asarray(d["eye_pigment"]).reshape(-1)[0]) != 0 else "wild_type_red"
+            if new_pig != self.cfg.eye_pigment:
+                self._cg = None
+            self.cfg.eye_pigment = new_pig
         for k in self._state_tensor_names:
             tgt = getattr(self, k)
             if k in d:
@@ -1376,6 +1396,7 @@ class CompoundEyeVisionPort:
             if not torch.equal(y_t, self.is_yellow_col):
                 self._engine_cache_id = None
                 self._r18_cache = None
+                self._cg = None
             self.is_yellow_col.copy_(y_t)
             pale_m_t = (~self.is_yellow_col).to(dtype=torch.float32)
             self._pale_dm8_norm.copy_(torch.clamp(pale_m_t @ self.W_dm8.t(), min=1e-4))
@@ -1511,24 +1532,9 @@ class CompoundEyeVisionPort:
         return torch.stack([rh3_col, rh4_eff, rh5_col, rh6_col, r7d, r8d], dim=-1)
 
     @torch.no_grad()
-    def _parse_and_sample_vision(
-        self,
-        vision: np.ndarray | torch.Tensor | None,
-        sky_pol_angle_rad: float | np.ndarray | None = None,
-        sky_pol_degree: float = 0.0,
-        *,
-        head_angles_rad: Sequence[float] | None = None,
-        body_pose: Mapping[str, Any] | None = None,
-        R_head_world: np.ndarray | torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Convert ANY image or `(2, 721)` hex array into `(lum6, chroma6)`."""
+    def _vision_to_img5(self, vision: np.ndarray | torch.Tensor) -> tuple[torch.Tensor, bool] | None:
+        """Convert 2D/3D image `(H, W[, C])` into `(1, 5, H, W)` opsin maps; returns `None` for hex inputs."""
         dev = self.device
-        if vision is None:
-            z1 = torch.zeros((2, N_HEX_COLS), dtype=torch.float32, device=dev)
-            c6 = self._apply_dra_polarization(z1, z1, z1, z1, sky_pol_angle_rad, sky_pol_degree)
-            return torch.zeros((2, N_HEX_COLS, 6), dtype=torch.float32, device=dev), c6
-
-        is_float_input = False
         if isinstance(vision, torch.Tensor):
             t = vision.detach()
             is_float_input = t.is_floating_point()
@@ -1541,50 +1547,11 @@ class CompoundEyeVisionPort:
             arr_f = np.nan_to_num(arr_f, nan=0.0, posinf=100.0, neginf=0.0)
             t = torch.as_tensor(np.clip(arr_f, 0.0, 100.0 if is_float_input else 1.0), dtype=torch.float32, device=dev)
 
-        def _shift_hex_2d(field_2d: torch.Tensor) -> torch.Tensor:
-            if not self.cfg.enable_microsaccades:
-                return field_2d
-            # Discrete hexagonal optical-axis shift (~0.32 interommatidial units per um rhabdomere contraction)
-            d_hex = (0.32 * self.x_micro / max(self.cfg.micro_x_max_um, 1e-4)).unsqueeze(-1) * self.micro_dir_field
-            gx = field_2d @ self.G_hex_x.t()
-            gy = field_2d @ self.G_hex_y.t()
-            return torch.clamp(field_2d + d_hex[:, :, 0] * gx - d_hex[:, :, 1] * gy, 0.0, 100.0)
+        if (t.ndim == 2 and t.shape == (2, N_HEX_COLS)) or (
+            t.ndim == 3 and (t.shape == (2, N_HEX_COLS, 1) or (t.shape[:2] == (2, N_HEX_COLS) and t.shape[2] in (3, 4)))
+        ):
+            return None
 
-        # Case 1: Direct bilateral hexagonal ommatidial input (2, 721) or (2, 721, 3/4)
-        # Authentic Kirschfeld (1967) neural superposition: apply local optical corneal PSF once, then
-        # broadcast onto the 6 converging R1-R6 receptors scaled by each parent ommatidium's facet aperture gain!
-        if t.ndim == 3 and t.shape == (2, N_HEX_COLS, 1):
-            t = t.squeeze(-1)
-        if t.ndim == 2 and t.shape == (2, N_HEX_COLS):
-            t_sh = _shift_hex_2d(t)
-            t_opt = t_sh @ self.W_psf_hex.t()
-            if self.cfg.enable_superposition:
-                lum6 = (t_opt.unsqueeze(-1) * self.facet_photon_gain[:, self.superpos_parent]).contiguous()
-            else:
-                lum6 = (t_opt * self.facet_photon_gain).unsqueeze(-1).expand(2, N_HEX_COLS, 6).contiguous()
-            c6 = self._apply_dra_polarization(t_opt, t_opt, t_opt, t_opt, sky_pol_angle_rad, sky_pol_degree)
-            return lum6, c6
-        if t.ndim == 3 and t.shape[:2] == (2, N_HEX_COLS) and t.shape[2] in (3, 4):
-            r_ch, g_ch, b_ch = t[:, :, 0], t[:, :, 1], t[:, :, 2]
-            uv_ch = (
-                t[:, :, 3]
-                if (t.shape[2] == 4 and is_float_input)
-                else (0.85 * b_ch if self.cfg.synthesize_uv_from_blue else torch.zeros_like(b_ch))
-            )
-            rh1, rh3, rh4, rh5, rh6 = self._rgb_uv_to_opsins(r_ch, g_ch, b_ch, uv_ch)
-            rh1_s = _shift_hex_2d(rh1) @ self.W_psf_hex.t()
-            rh3_s = _shift_hex_2d(rh3) @ self.W_psf_hex.t()
-            rh4_s = _shift_hex_2d(rh4) @ self.W_psf_hex.t()
-            rh5_s = _shift_hex_2d(rh5) @ self.W_psf_hex.t()
-            rh6_s = _shift_hex_2d(rh6) @ self.W_psf_hex.t()
-            if self.cfg.enable_superposition:
-                lum6 = (rh1_s.unsqueeze(-1) * self.facet_photon_gain[:, self.superpos_parent]).contiguous()
-            else:
-                lum6 = (rh1_s * self.facet_photon_gain).unsqueeze(-1).expand(2, N_HEX_COLS, 6).contiguous()
-            c6 = self._apply_dra_polarization(rh3_s, rh4_s, rh5_s, rh6_s, sky_pol_angle_rad, sky_pol_degree)
-            return lum6, c6
-
-        # Case 2: Arbitrary resolution 2D grayscale (H, W) or RGB/RGBUV (H, W, C)
         if t.ndim == 2:
             img_5 = t.unsqueeze(0).unsqueeze(0).expand(1, 5, t.shape[0], t.shape[1]).contiguous()
         elif t.ndim == 3:
@@ -1618,7 +1585,24 @@ class CompoundEyeVisionPort:
                 raise ValueError(f"Unsupported 3D vision shape {tuple(t.shape)}")
         else:
             raise ValueError(f"Expected (H, W), (H, W, 3), (H, W, 4), or (2, 721) vision input, got {tuple(t.shape)}")
+        return img_5, is_float_input
 
+    @torch.no_grad()
+    def preblur_image_frame(
+        self,
+        vision: np.ndarray | torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None] | None:
+        """Pre-compute corneal PSF-blurred `(blurred_eq, blurred_ac)` opsin maps once per outer video frame.
+
+        Returns `None` for `None` or direct `(2, 721)` hexagonal inputs so callers safely fall back.
+        Live 1 ms photomechanical microsaccade sampling (`F.grid_sample`) still executes every 1 ms.
+        """
+        if vision is None:
+            return None
+        conv = self._vision_to_img5(vision)
+        if conv is None:
+            return None
+        img_5, _ = conv
         _, _, h, w = img_5.shape
         kx_eq, ky_eq, kx_ac, ky_ac = self._get_psf_kernels(h, w)
         rx_eq = kx_eq.shape[-1] // 2
@@ -1629,6 +1613,7 @@ class CompoundEyeVisionPort:
         blurred_eq = F.conv2d(blurred_eq, ky_eq.expand(5, 1, -1, 1), groups=5)
 
         use_acute = bool(self.cfg.enable_male_love_spot or self.cfg.enable_microsaccades)
+        blurred_ac: torch.Tensor | None = None
         if use_acute:
             rx_ac = kx_ac.shape[-1] // 2
             ry_ac = ky_ac.shape[-2] // 2
@@ -1636,6 +1621,105 @@ class CompoundEyeVisionPort:
             blurred_ac = F.conv2d(blurred_ac, kx_ac.expand(5, 1, 1, -1), groups=5)
             blurred_ac = F.pad(blurred_ac, (0, 0, ry_ac, ry_ac), mode="replicate")
             blurred_ac = F.conv2d(blurred_ac, ky_ac.expand(5, 1, -1, 1), groups=5)
+        return (blurred_eq, blurred_ac)
+
+    @torch.no_grad()
+    def _parse_and_sample_vision(
+        self,
+        vision: np.ndarray | torch.Tensor | None,
+        sky_pol_angle_rad: float | np.ndarray | None = None,
+        sky_pol_degree: float = 0.0,
+        *,
+        head_angles_rad: Sequence[float] | None = None,
+        body_pose: Mapping[str, Any] | None = None,
+        R_head_world: np.ndarray | torch.Tensor | None = None,
+        _preblurred: tuple[torch.Tensor, torch.Tensor | None] | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Convert ANY image or `(2, 721)` hex array into `(lum6, chroma6)`."""
+        dev = self.device
+        if vision is None and _preblurred is None:
+            z1 = torch.zeros((2, N_HEX_COLS), dtype=torch.float32, device=dev)
+            c6 = self._apply_dra_polarization(z1, z1, z1, z1, sky_pol_angle_rad, sky_pol_degree)
+            return torch.zeros((2, N_HEX_COLS, 6), dtype=torch.float32, device=dev), c6
+
+        use_acute = bool(self.cfg.enable_male_love_spot or self.cfg.enable_microsaccades)
+        if _preblurred is not None:
+            blurred_eq, blurred_ac = _preblurred
+        else:
+            is_float_input = False
+            if isinstance(vision, torch.Tensor):
+                t = vision.detach()
+                is_float_input = t.is_floating_point()
+                t = (t.to(dtype=torch.float32) / 255.0) if not is_float_input else t.to(dtype=torch.float32)
+                t = torch.nan_to_num(t.to(device=dev), nan=0.0, posinf=100.0, neginf=0.0).clamp(0.0, 100.0 if is_float_input else 1.0)
+            else:
+                arr = np.asarray(vision)
+                is_float_input = not np.issubdtype(arr.dtype, np.integer)
+                arr_f = (arr.astype(np.float32) / 255.0) if not is_float_input else arr.astype(np.float32)
+                arr_f = np.nan_to_num(arr_f, nan=0.0, posinf=100.0, neginf=0.0)
+                t = torch.as_tensor(np.clip(arr_f, 0.0, 100.0 if is_float_input else 1.0), dtype=torch.float32, device=dev)
+
+            def _shift_hex_2d(field_2d: torch.Tensor) -> torch.Tensor:
+                if not self.cfg.enable_microsaccades:
+                    return field_2d
+                d_hex = (0.32 * self.x_micro / max(self.cfg.micro_x_max_um, 1e-4)).unsqueeze(-1) * self.micro_dir_field
+                gx = field_2d @ self.G_hex_x.t()
+                gy = field_2d @ self.G_hex_y.t()
+                return torch.clamp(field_2d + d_hex[:, :, 0] * gx - d_hex[:, :, 1] * gy, 0.0, 100.0)
+
+            # Case 1: Direct bilateral hexagonal ommatidial input (2, 721) or (2, 721, 3/4)
+            if t.ndim == 3 and t.shape == (2, N_HEX_COLS, 1):
+                t = t.squeeze(-1)
+            if t.ndim == 2 and t.shape == (2, N_HEX_COLS):
+                t_sh = _shift_hex_2d(t)
+                t_opt = t_sh @ self.W_psf_hex.t()
+                if self.cfg.enable_superposition:
+                    lum6 = (t_opt.unsqueeze(-1) * self.facet_photon_gain[:, self.superpos_parent]).contiguous()
+                else:
+                    lum6 = (t_opt * self.facet_photon_gain).unsqueeze(-1).expand(2, N_HEX_COLS, 6).contiguous()
+                c6 = self._apply_dra_polarization(t_opt, t_opt, t_opt, t_opt, sky_pol_angle_rad, sky_pol_degree)
+                return lum6, c6
+            if t.ndim == 3 and t.shape[:2] == (2, N_HEX_COLS) and t.shape[2] in (3, 4):
+                r_ch, g_ch, b_ch = t[:, :, 0], t[:, :, 1], t[:, :, 2]
+                uv_ch = (
+                    t[:, :, 3]
+                    if (t.shape[2] == 4 and is_float_input)
+                    else (0.85 * b_ch if self.cfg.synthesize_uv_from_blue else torch.zeros_like(b_ch))
+                )
+                rh1, rh3, rh4, rh5, rh6 = self._rgb_uv_to_opsins(r_ch, g_ch, b_ch, uv_ch)
+                rh1_s = _shift_hex_2d(rh1) @ self.W_psf_hex.t()
+                rh3_s = _shift_hex_2d(rh3) @ self.W_psf_hex.t()
+                rh4_s = _shift_hex_2d(rh4) @ self.W_psf_hex.t()
+                rh5_s = _shift_hex_2d(rh5) @ self.W_psf_hex.t()
+                rh6_s = _shift_hex_2d(rh6) @ self.W_psf_hex.t()
+                if self.cfg.enable_superposition:
+                    lum6 = (rh1_s.unsqueeze(-1) * self.facet_photon_gain[:, self.superpos_parent]).contiguous()
+                else:
+                    lum6 = (rh1_s * self.facet_photon_gain).unsqueeze(-1).expand(2, N_HEX_COLS, 6).contiguous()
+                c6 = self._apply_dra_polarization(rh3_s, rh4_s, rh5_s, rh6_s, sky_pol_angle_rad, sky_pol_degree)
+                return lum6, c6
+
+            # Case 2: Arbitrary resolution 2D grayscale (H, W) or RGB/RGBUV (H, W, C)
+            conv = self._vision_to_img5(vision)
+            assert conv is not None
+            img_5, _ = conv
+            _, _, h, w = img_5.shape
+            kx_eq, ky_eq, kx_ac, ky_ac = self._get_psf_kernels(h, w)
+            rx_eq = kx_eq.shape[-1] // 2
+            ry_eq = ky_eq.shape[-2] // 2
+            blurred_eq = F.pad(img_5, (rx_eq, rx_eq, 0, 0), mode="replicate")
+            blurred_eq = F.conv2d(blurred_eq, kx_eq.expand(5, 1, 1, -1), groups=5)
+            blurred_eq = F.pad(blurred_eq, (0, 0, ry_eq, ry_eq), mode="replicate")
+            blurred_eq = F.conv2d(blurred_eq, ky_eq.expand(5, 1, -1, 1), groups=5)
+
+            blurred_ac = None
+            if use_acute:
+                rx_ac = kx_ac.shape[-1] // 2
+                ry_ac = ky_ac.shape[-2] // 2
+                blurred_ac = F.pad(img_5, (rx_ac, rx_ac, 0, 0), mode="replicate")
+                blurred_ac = F.conv2d(blurred_ac, kx_ac.expand(5, 1, 1, -1), groups=5)
+                blurred_ac = F.pad(blurred_ac, (0, 0, ry_ac, ry_ac), mode="replicate")
+                blurred_ac = F.conv2d(blurred_ac, ky_ac.expand(5, 1, -1, 1), groups=5)
 
         # Optional 3D world-frame gaze ray rotation (exact identity short-circuit -> 0.0 drift when neutral!)
         r_hw = _resolve_head_world_rotmat(
@@ -1716,18 +1800,22 @@ class CompoundEyeVisionPort:
         return samp_rh1, c6
 
     @torch.no_grad()
-    def _step_photoreceptors_1ms(
+    def _prepare_photoreceptor_absorptions_1ms(
         self,
         lum6: torch.Tensor,
         chroma6: torch.Tensor,
         *,
         stochastic: bool,
-    ) -> torch.Tensor:
-        """30,000-microvillus TRP/TRPL + Shaker/Shab phototransduction + Dm9/HisCl1 color opponency."""
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Advance pupil + von Kries adaptation and draw stochastic photon/tremor samples eagerly.
+
+        Kept outside `torch.cuda.CUDAGraph` so `self._gen` (explicit CUDA Generator) works identically
+        in both eager and captured graph modes without triggering PyTorch's generator-capture restriction.
+        """
         cfg = self.cfg
         dt = cfg.dt_ms
 
-        # --- R1-R6 (6-ommatidia Kirschfeld superposition + HDR longitudinal pupil + Ca2+/inaC Weber-Fechner) ---
+        # --- R1-R6 (pupil + stochastic quantum absorption) ---
         c_ca_mean = self.c_ca.mean(dim=-1)
         t_pup_inf = 0.10 + 0.90 / (1.0 + (c_ca_mean / 2.8) ** 1.5)
         self.t_pupil.add_((t_pup_inf - self.t_pupil) * (1.0 - math.exp(-dt / 1200.0)))
@@ -1739,10 +1827,45 @@ class CompoundEyeVisionPort:
         k_abs = torch.poisson(torch.clamp(mean_abs, min=0.0), generator=self._gen) if stochastic else mean_abs
         k_abs = torch.minimum(k_abs, n_ready)
 
+        if stochastic:
+            tremor = 0.035 * torch.randn(self.p_pip2.shape, dtype=torch.float32, device=self.device, generator=self._gen)
+        else:
+            tremor = torch.zeros_like(self.p_pip2)
+
+        # --- R7/R8/DRA (von Kries ambient illuminant normalization + stochastic absorption) ---
+        i_amb_4 = chroma6[:, :, 0:4].mean(dim=1)  # (2, 4)
+        self.vk_adapt.add_((i_amb_4 - self.vk_adapt) * (1.0 - math.exp(-dt / 120.0)))
+        if cfg.enable_dm9_color_constancy:
+            i_broad = self.vk_adapt.mean(dim=-1, keepdim=True)  # (2, 1)
+            g_vk = torch.clamp((i_broad + 0.015) / (self.vk_adapt + 0.015), 0.12, 3.5)  # (2, 4)
+            chroma_eff = torch.cat([chroma6[:, :, 0:4] * g_vk.unsqueeze(1), chroma6[:, :, 4:6]], dim=-1)
+        else:
+            chroma_eff = chroma6
+
+        n_micro_c = 0.5 * cfg.n_microvilli
+        lam_c = (cfg.phi_dark_hz + self.t_pupil.unsqueeze(-1) * cfg.phi_max_hz * chroma_eff) * (dt * 1e-3)
+        n_ready_c = torch.clamp(n_micro_c - self.q1_c - self.q2_c - self.q3_c - self.n_ref_c, min=0.0, max=n_micro_c)
+        mean_abs_c = lam_c * (n_ready_c / n_micro_c)
+        k_abs_c = torch.poisson(torch.clamp(mean_abs_c, min=0.0), generator=self._gen) if stochastic else mean_abs_c
+        k_abs_c = torch.minimum(k_abs_c, n_ready_c)
+        return k_abs, tremor, k_abs_c
+
+    @torch.no_grad()
+    def _advance_photoreceptors_from_absorptions_1ms(
+        self,
+        k_abs: torch.Tensor,
+        tremor: torch.Tensor,
+        k_abs_c: torch.Tensor,
+        chroma6: torch.Tensor,
+    ) -> torch.Tensor:
+        """Deterministic, zero-RNG, CUDA-Graph-safe photoreceptor & chromatic medulla cascade."""
+        cfg = self.cfg
+        dt = cfg.dt_ms
+        c_ca_mean = self.c_ca.mean(dim=-1)
+
         self.a_inac.add_((self.c_ca - self.a_inac) * (1.0 - math.exp(-dt / 380.0)))
         tau_lat = torch.clamp(cfg.tau_lat_dark_ms / (1.0 + cfg.alpha_ca_lat * self.c_ca), min=5.0, max=cfg.tau_lat_dark_ms)
         p_lat = 1.0 - torch.exp(-3.0 * dt / tau_lat)
-        # Ca2+ + inaC (eye-PKC) shortens quantum-bump duration ~5x (tau_bump_ms -> 0.2x) & NINAC speeds refractory recovery ~10x!
         tau_bump0 = max(1.0, float(cfg.tau_bump_ms))
         tau_ref0 = max(1.0, float(cfg.tau_ref_ms))
         tau_bump = torch.clamp(tau_bump0 / (1.0 + 1.1 * self.c_ca + 0.7 * self.a_inac), min=0.2 * tau_bump0, max=tau_bump0)
@@ -1760,8 +1883,6 @@ class CompoundEyeVisionPort:
         self.q3.add_(f23 - f3r)
         self.n_ref.add_(f3r - fr0)
 
-        # True PIP2 depletion-resynthesis mass balance (Hardie & Franze 2012; Juusola et al. 2017):
-        # Captures tonic vergence, fast ON contraction, active OFF resynthesis sweep, and micro-tremor refresh!
         plcb_flux = (f12.mean(dim=-1) / (cfg.n_microvilli * 0.012)).clamp(0.0, 4.0)
         tau_rdgb = 260.0 / (1.0 + 0.8 * c_ca_mean)
         dp_pip2 = (-0.018 * plcb_flux * self.p_pip2 + (1.0 - self.p_pip2) / tau_rdgb) * dt
@@ -1769,10 +1890,6 @@ class CompoundEyeVisionPort:
         dep_pip2 = 1.0 - self.p_pip2
         self.pip2_adapt.add_((plcb_flux - self.pip2_adapt) * (1.0 - torch.exp(-dt / (40.0 / (1.0 + 2.0 * plcb_flux)))))
         self.a_mech.add_((dep_pip2 - self.a_mech) * (1.0 - math.exp(-dt / 95.0)))
-        if stochastic:
-            tremor = 0.035 * torch.randn(self.p_pip2.shape, dtype=torch.float32, device=self.device, generator=self._gen)
-        else:
-            tremor = torch.zeros_like(self.p_pip2)
         u_mech = torch.clamp(0.22 * dep_pip2 + 1.6 * torch.abs(dep_pip2 - self.a_mech) + tremor, 0.0, 2.0)
         x_tgt = cfg.micro_x_max_um * (u_mech / (u_mech + 0.14))
         tau_m_vec = torch.where(x_tgt > self.x_micro, cfg.micro_tau_rise_ms, cfg.micro_tau_relax_ms)
@@ -1803,29 +1920,8 @@ class CompoundEyeVisionPort:
             self.last_g_k_r16.copy_(g_k[:, :, 0])
             r_hist_cart = _sig(self.v_r[:, :, 0], -45.0, 7.0)
 
-        # Running 60 ms adapted histamine baseline for orphan lamina OFF disinhibition rebound
         self.r_hist_adapt.add_((r_hist_cart - self.r_hist_adapt) * (1.0 - math.exp(-dt / 60.0)))
 
-        # --- R7p (Rh3), R7y (Rh4), R8p (Rh5), R8y (Rh6), R7d (DRA), R8d (DRA) ---
-        # Receptor-level von Kries ambient illuminant normalization (tau_vk = 120 ms; Heath et al. 2020)
-        i_amb_4 = chroma6[:, :, 0:4].mean(dim=1)  # (2, 4)
-        self.vk_adapt.add_((i_amb_4 - self.vk_adapt) * (1.0 - math.exp(-dt / 120.0)))
-        if cfg.enable_dm9_color_constancy:
-            i_broad = self.vk_adapt.mean(dim=-1, keepdim=True)  # (2, 1)
-            g_vk = torch.clamp((i_broad + 0.015) / (self.vk_adapt + 0.015), 0.12, 3.5)  # (2, 4)
-            chroma_eff = torch.cat([chroma6[:, :, 0:4] * g_vk.unsqueeze(1), chroma6[:, :, 4:6]], dim=-1)
-        else:
-            chroma_eff = chroma6
-
-        n_micro_c = 0.5 * cfg.n_microvilli
-        lam_c = (cfg.phi_dark_hz + self.t_pupil.unsqueeze(-1) * cfg.phi_max_hz * chroma_eff) * (dt * 1e-3)
-        n_ready_c = torch.clamp(n_micro_c - self.q1_c - self.q2_c - self.q3_c - self.n_ref_c, min=0.0, max=n_micro_c)
-        mean_abs_c = lam_c * (n_ready_c / n_micro_c)
-        k_abs_c = torch.poisson(torch.clamp(mean_abs_c, min=0.0), generator=self._gen) if stochastic else mean_abs_c
-        k_abs_c = torch.minimum(k_abs_c, n_ready_c)
-
-        # Shared ommatidial HDR luminance adaptation across chromatic R7/R8 preserves true spectral ratios
-        # so channel-specific color constancy depends cleanly on Dm9 / von Kries adaptation (Heath et al. 2020)!
         self.a_inac_c.add_((self.c_ca_c - self.a_inac_c) * (1.0 - math.exp(-dt / 380.0)))
         c_ca_om = self.c_ca_c[:, :, 0:4].mean(dim=-1, keepdim=True).expand(-1, -1, 4)
         a_inac_om = self.a_inac_c[:, :, 0:4].mean(dim=-1, keepdim=True).expand(-1, -1, 4)
@@ -1932,13 +2028,25 @@ class CompoundEyeVisionPort:
         self.last_g_trp_r8.copy_(torch.where(self.is_yellow_col, g_trp_c[:, :, 3], g_trp_c[:, :, 2]))
 
         # Non-adapting posterior-ventral Rh6 irradiance for HBeyelet circadian entrainment (tau = 180 ms)
-        if self._pv_mask_t is not None:
-            rh6_pv = chroma6[:, self._pv_mask_t, 3].mean(dim=1)
+        if self._pv_idx_t is not None:
+            rh6_pv = chroma6[:, :, 3].index_select(1, self._pv_idx_t).mean(dim=1)
         else:
             rh6_pv = chroma6[:, :, 3].mean(dim=1)
         self.hb_irrad_lp.add_((rh6_pv - self.hb_irrad_lp) * (1.0 - math.exp(-dt / 180.0)))
 
         return r_hist_cart
+
+    @torch.no_grad()
+    def _step_photoreceptors_1ms(
+        self,
+        lum6: torch.Tensor,
+        chroma6: torch.Tensor,
+        *,
+        stochastic: bool,
+    ) -> torch.Tensor:
+        """30,000-microvillus TRP/TRPL + Shaker/Shab phototransduction + Dm9/HisCl1 color opponency."""
+        k_abs, tremor, k_abs_c = self._prepare_photoreceptor_absorptions_1ms(lum6, chroma6, stochastic=stochastic)
+        return self._advance_photoreceptors_from_absorptions_1ms(k_abs, tremor, k_abs_c, chroma6)
 
     @torch.no_grad()
     def _step_optic_lobe_1ms(self, r_hist: torch.Tensor, oa_gain: float | torch.Tensor = 1.0) -> torch.Tensor:
@@ -2122,6 +2230,7 @@ class CompoundEyeVisionPort:
         self._engine_cache_id = eid
         self._r18_cache = None
         self._vpn_cache = None
+        self._cg = None
         self._build_lptc_efference_binding(engine)
 
         preset = str(getattr(engine, "preset", "fast_75k"))
@@ -2432,6 +2541,11 @@ class CompoundEyeVisionPort:
             "orphan_chr_is_dm9": torch.as_tensor(orphan_chr_is_dm9, dtype=torch.bool, device=self.device),
             "chr_w_miss": torch.as_tensor(chr_w_miss, dtype=torch.float32, device=self.device),
             "n_orphan_chr_strict": int(n_orphan_chr_strict),
+            "out_r18_ge": torch.zeros(len(indices), dtype=torch.float32, device=self.device),
+            "out_r18_gk": torch.zeros(len(indices), dtype=torch.float32, device=self.device),
+            "out_olam_ge": torch.zeros(len(lam_idx), dtype=torch.float32, device=self.device),
+            "out_olam_gi": torch.zeros(len(lam_idx), dtype=torch.float32, device=self.device),
+            "out_ochr_gi": torch.zeros(len(orphan_chr_idx), dtype=torch.float32, device=self.device),
         }
 
     def _build_vpn_binding(self, ret: dict[str, Any], indices: np.ndarray, engine: Any = None) -> None:
@@ -2957,47 +3071,40 @@ class CompoundEyeVisionPort:
             "hb_idx": torch.as_tensor(hb_idx, dtype=torch.long, device=dev),
             "hb_side": torch.as_tensor(hb_side, dtype=torch.long, device=dev),
             "slnv_idx": torch.as_tensor(slnv_idx, dtype=torch.long, device=dev),
+            "out_vpn_ge": torch.zeros(len(indices), dtype=torch.float32, device=dev),
+            "out_vpn_gi": torch.zeros(len(indices), dtype=torch.float32, device=dev),
+            "out_vpn_gglucl": torch.zeros(len(indices), dtype=torch.float32, device=dev),
+            "out_tubu_ge": torch.zeros(len(tubu01_fb_idx), dtype=torch.float32, device=dev),
+            "out_tubu_gi": torch.zeros(len(tubu01_fb_idx), dtype=torch.float32, device=dev),
+            "out_calyx_ge": torch.zeros(len(calyx_extra_list), dtype=torch.float32, device=dev),
+            "out_calyx_gi": torch.zeros(len(calyx_extra_list), dtype=torch.float32, device=dev),
+            "out_hb_ge": torch.zeros(len(hb_idx), dtype=torch.float32, device=dev),
+            "out_slnv_ge": torch.zeros(len(slnv_idx), dtype=torch.float32, device=dev),
         }
 
     @torch.no_grad()
-    def step_1ms(
-        self,
-        engine: Any,
-        vision: np.ndarray | torch.Tensor | None = None,
-        *,
-        sky_pol_angle_rad: float | np.ndarray | None = None,
-        sky_pol_degree: float = 0.0,
-        saccade_omega_ec_rad_s: Sequence[float] | None = None,
-        head_angles_rad: Sequence[float] | None = None,
-        body_pose: Mapping[str, Any] | None = None,
-        R_head_world: np.ndarray | torch.Tensor | None = None,
-        sensory_gate: float = 1.0,
-        p1_arousal: float | torch.Tensor | None = None,
-        return_metrics: bool = True,
-    ) -> dict[str, Any]:
-        """Advance compound eye by `1 ms` and inject physiological conductances into `engine`."""
-        self._ensure_engine_bindings(engine)
-        if hasattr(engine, "oa_optic_gain"):
-            raw_oa = engine.oa_optic_gain
-            if isinstance(raw_oa, torch.Tensor):
-                oa_gain_t = raw_oa.to(device=self.device, dtype=torch.float32).reshape(())
-            else:
-                oa_gain_t = torch.tensor(float(raw_oa), dtype=torch.float32, device=self.device)
-        else:
-            oa_gain_t = self._one_t
-        sg = max(0.15, min(1.0, float(sensory_gate)))
-        ec_max_gi_t = self._inject_lptc_saccade_efference_copy(engine, saccade_omega_ec_rad_s, oa_gain=oa_gain_t)
+    def _run_vision_cascade_core(self) -> None:
+        """Deterministic, zero-RNG, CUDA-Graph-safe photoreceptor + optic-lobe + VPN conductance cascade.
 
-        lum6, chroma6 = self._parse_and_sample_vision(
-            vision,
-            sky_pol_angle_rad=sky_pol_angle_rad,
-            sky_pol_degree=sky_pol_degree,
-            head_angles_rad=head_angles_rad,
-            body_pose=body_pose,
-            R_head_world=R_head_world,
+        Reads live inputs exclusively from preallocated static buffers (`_cg_k_abs`, `_cg_tremor`,
+        `_cg_k_abs_c`, `_cg_chroma6`, `_cg_scalars`) and writes conductances exclusively into
+        static `out_*` buffers inside `_r18_cache` / `_vpn_cache`.
+        """
+        sg = self._cg_scalars[0]
+        oa_gain_t = self._cg_scalars[1]
+        p_glucl = self._cg_scalars[2]
+        p_rdl = self._cg_scalars[3]
+        pc1_has_sp = self._cg_scalars[5]
+        pc1_hz = self._cg_scalars[6]
+        p1_ext_max = self._cg_scalars[7]
+
+        self._cg_r_adapt_uninit.copy_(self.r_hist_adapt.max() < 1e-7)
+        r_hist = self._advance_photoreceptors_from_absorptions_1ms(
+            self._cg_k_abs,
+            self._cg_tremor,
+            self._cg_k_abs_c,
+            self._cg_chroma6,
         )
-        r_adapt_uninit = (self.r_hist_adapt.max() < 1e-7) if self._routing_mode == "r18" else None
-        r_hist = self._step_photoreceptors_1ms(lum6, chroma6, stochastic=self.cfg.stochastic_photons)
 
         # --- Route A: Native `full_malecns` R1-R8 + HBeyelet + Peripheral Lamina Cartridge Predictive Coding ---
         if self._routing_mode == "r18" and self._r18_cache is not None:
@@ -3007,21 +3114,16 @@ class CompoundEyeVisionPort:
             sc = self.cfg.r18_g_scale
 
             r_c6_now = _sig(self.v_r_c, -45.0, 6.0)
-            assert r_adapt_uninit is not None
+            r_adapt_uninit = self._cg_r_adapt_uninit
             self.r_hist_adapt.copy_(torch.where(r_adapt_uninit, r_hist, self.r_hist_adapt))
             self.r_c6_adapt.copy_(torch.where(r_adapt_uninit, r_c6_now, self.r_c6_adapt))
 
-            # Intra-eye wide-field Lai/Am spatial surround (2, 721) + flash-blanked temporal Weber contrast
-            # (Laughlin 1981; Srinivasan et al. 1982; Zheng et al. 2006; Joesch et al. 2010):
-            # - Positive/negative eye-wide ambient steps are subtracted unilaterally via F.relu(+-mean) so full-field
-            #   illumination jumps never invent spurious opposite-polarity transients on static regions.
             r_surr = r_hist @ self.W_lai.t()
             dr_t = r_hist - self.r_hist_adapt
             dr_eye_pos = F.relu(dr_t.mean(dim=1, keepdim=True))
             dr_eye_neg = F.relu(-dr_t.mean(dim=1, keepdim=True))
 
             sp_on = F.relu(r_hist - r_surr - 0.036)
-            # Strong-surround OFF-center dark-spot edge contrast for strictly OFF L2/L3 (Joesch et al. 2010)
             sp_spot_off = F.relu(r_surr - 1.45 * r_hist - 0.060)
             tm_on = F.relu(dr_t - dr_eye_pos - 0.038)
             on_c = (1.65 * sp_on + 0.90 * tm_on).reshape(-1)
@@ -3050,20 +3152,14 @@ class CompoundEyeVisionPort:
 
             g_exc_cap = torch.where(ch == 0, torch.full_like(g_exc, 4.5), torch.full_like(g_exc, 18.0))
             g_exc = torch.minimum(torch.clamp(g_exc * sc * sg, min=0.0), g_exc_cap)
-            # HBeyelet sustained Rh6 circadian drive (unattenuated by photoreceptor Shaker/Shab; zero sync!)
             if cache["has_hb"]:
                 hb_g = 1.85 * self.hb_irrad_lp.index_select(0, cache["side_id"])
                 g_exc = torch.where(cache["m_hb"], hb_g, g_exc)
             g_k_out = torch.clamp(g_k_out * (0.85 * sc), 0.0, 6.0)
-            engine.add_external_conductance(cache["indices"], g_exc_nS=g_exc, g_k_nS=g_k_out)
+            cache["out_r18_ge"].copy_(g_exc)
+            cache["out_r18_gk"].copy_(g_k_out)
 
-            # Peripheral lamina cartridges (L1, L2, L3, Lai, Am):
-            # - L1 (ON pathway) sits near -45 mV under gentle homeostatic Lawf1/2 cholinergic feedback (silencing
-            #   Mi1/Tm3/L5 on uniform blank frames) and hyperpolarizes via Ort Cl- on local ON contrast.
-            # - L2/L3 (strictly OFF pathway; Joesch et al. 2010) sit quiet under basal Ort Cl- in uniform/brightening
-            #   light and depolarize selectively on local OFF luminance decrements (e.g. expanding dark looming discs).
             o_idx = cache["orphan_lam_idx"]
-            o_gi_mean_t = self._zero_t
             init_mult = torch.where(r_adapt_uninit, 3.8, 1.0)
             if o_idx.numel() > 0:
                 o_fcol = cache["orphan_lam_fcol"]
@@ -3086,14 +3182,9 @@ class CompoundEyeVisionPort:
                 is_l23 = cache["orphan_is_l23"]
                 o_ge = torch.where(is_l1, ge_l1, torch.where(is_l23, ge_l23, torch.zeros_like(on_l))) * sg
                 o_gi = torch.clamp(torch.where(is_l1, gi_l1, gi_l23), 0.0, 12.0)
-                engine.add_external_conductance(o_idx, g_exc_nS=o_ge, g_inh_nS=o_gi)
-                if return_metrics:
-                    o_gi_mean_t = o_gi.mean()
+                cache["out_olam_ge"].copy_(o_ge)
+                cache["out_olam_gi"].copy_(o_gi)
 
-            # Chromatic medulla targets lacking full R7/R8 Ort coverage:
-            # - Dm9 receives tonic daylight histamine + strong local R7/R8 Ort Cl- contrast inhibition (disinhibiting aMe12->KCg-d).
-            # - Dm8a/b & Tm5c receive local contrast Ort Cl- without basal suppression.
-            # - Excitatory projection cells (Tm5a/b/Y, Tm20) receive resting Ort Cl- tone that withdraws on contrast.
             oc_idx = cache["orphan_chr_idx"]
             if oc_idx.numel() > 0:
                 c6_on_6 = torch.cat([
@@ -3124,61 +3215,32 @@ class CompoundEyeVisionPort:
                         w_miss_c * torch.clamp(init_mult * 0.28 - 0.26 * torch.clamp(6.0 * (oc_on + oc_off), 0.0, 1.0), min=0.0),
                     ),
                 )
-                engine.add_external_conductance(oc_idx, g_inh_nS=torch.clamp(oc_gi, 0.0, 12.0))
-
-            if not return_metrics:
-                return {}
-            return {
-                "routing_mode": "full_malecns_r18_hybrid",
-                "n_targets": int(cache["indices"].numel()),
-                "n_orphan_lamina_rescued": int(cache.get("n_orphan_lam_strict", o_idx.numel())),
-                "n_orphan_chromatic_rescued": int(cache.get("n_orphan_chr_strict", oc_idx.numel())),
-                "mean_g_exc_nS": float(g_exc.mean().item()) if g_exc.numel() else 0.0,
-                "max_g_exc_nS": float(g_exc.max().item()) if g_exc.numel() else 0.0,
-                "mean_g_inh_nS": float(o_gi_mean_t.item()),
-                "mean_v_photo_mv": float(self.v_r.mean().item()),
-                "mean_microsaccade_um": float(self.x_micro.mean().item()),
-                "lptc_efference_copy_max_gi_nS": float(ec_max_gi_t.item()),
-            }
+                cache["out_ochr_gi"].copy_(torch.clamp(oc_gi, 0.0, 12.0))
+            return
 
         # --- Route B: Fast Causal Optic Lobe + Expanded LC / AOTU (MeTu1-4) / Calyx -> VPN Projection ---
         r_out = self._step_optic_lobe_1ms(r_hist, oa_gain=oa_gain_t)
         if self._vpn_cache is None or self._vpn_cache["indices"].numel() == 0:
-            if not return_metrics:
-                return {}
-            return {
-                "routing_mode": "vpn",
-                "n_targets": 0,
-                "mean_g_exc_nS": 0.0,
-                "max_g_exc_nS": 0.0,
-                "mean_g_inh_nS": 0.0,
-                "mean_v_photo_mv": float(self.v_r.mean().item()),
-                "mean_microsaccade_um": float(self.x_micro.mean().item()),
-                "lptc_efference_copy_max_gi_nS": float(ec_max_gi_t.item()),
-            }
+            return
 
         cache = self._vpn_cache
-        delta_r = r_out - self.r_out_eq.view(1, 1, -1)  # (2, 721, 14)
+        delta_r = r_out - self.r_out_eq.view(1, 1, -1)
         db = self.cfg.vpn_deadband
-        # Fix Dale's-law double-negative bug: ONLY suprathreshold positive feature activation drives synapses!
         dr_pos_col = F.relu(delta_r - db).reshape(2 * N_HEX_COLS, N_OPTIC_CHANNELS)
         dr_pos_3d = dr_pos_col.view(2, N_HEX_COLS, N_OPTIC_CHANNELS)
         dr_pool = cache["P"] @ dr_pos_col
 
-        # 1. Shared local contrast/motion subunit features & surround maps
         r_on_off_sub = F.relu(delta_r[:, :, 0:4] - db).max(dim=-1).values
         r_t2_pos = F.relu(delta_r[:, :, 5] - db)
         r_mot_pos = 0.5 * (
             F.relu(delta_r[:, :, 6:10] - db).max(dim=-1).values
             + F.relu(delta_r[:, :, 10:14] - db).max(dim=-1).values
         )
-        r_local_sub = r_t2_pos + 0.65 * r_on_off_sub + 0.85 * r_mot_pos  # (2, 721)
-        r_li_surr = r_local_sub @ self.W_li.t()                          # Annular 20-70 deg Li surround (LC11)
-        r_small_2d = F.relu(r_local_sub - 1.65 * r_li_surr)              # (2, 721)
-        r_small_col = r_small_2d.reshape(2 * N_HEX_COLS, 1)
-        r_wf_bg = r_local_sub.mean(dim=1, keepdim=True)                  # (2, 1) wide-field background
+        r_local_sub = r_t2_pos + 0.65 * r_on_off_sub + 0.85 * r_mot_pos
+        r_li_surr = r_local_sub @ self.W_li.t()
+        r_small_2d = F.relu(r_local_sub - 1.65 * r_li_surr)
+        r_wf_bg = r_local_sub.mean(dim=1, keepdim=True)
 
-        # 2. Color-Constant Pale (`Tm20-Tm5b`) & Yellow (`Tm5c-Tm5a`) Opponency + Dorsal Skylight Gradient + `DRA`!
         r_c6 = _sig(self.v_r_c, -45.0, 6.0)
         r7_act = torch.where(self.is_yellow_col, r_c6[:, :, 1], r_c6[:, :, 0])
         r8_act = torch.where(self.is_yellow_col, r_c6[:, :, 3], r_c6[:, :, 2])
@@ -3190,7 +3252,7 @@ class CompoundEyeVisionPort:
         pale_blue_uv = F.relu(-opp_pale_2d)
         uv_minus_green = F.relu(opp_yellow_2d)
         green_minus_uv = F.relu(-opp_yellow_2d)
-        # Weber-normalized Dm-DRA1 polarization opponency across orthogonal untwisted R7d/R8d (Hardcastle 2021)
+
         g_r7d = self.last_g_trp_c6[:, :, 4]
         g_r8d = self.last_g_trp_c6[:, :, 5]
         dra_pol_op = ((g_r7d - g_r8d) / (g_r7d + g_r8d + 0.15)) + 1.5 * (r_c6[:, :, 4] - r_c6[:, :, 5])
@@ -3206,7 +3268,6 @@ class CompoundEyeVisionPort:
         cp_w = cache["color_pol_w"]
         g_cp_signed = (cp_w[:, 0:4] * col_pool).sum(dim=1) + (cp_w[:, 4:6] * dra_pool).sum(dim=1)
 
-        # Dorsal 15-60 deg UV/Green skylight spectral-gradient azimuth projection onto MeTu3b/3c -> TuBu07/09/10!
         if cache["metu_chroma_rows"].numel() > 0:
             sky_deg_t = self._sky_grad_deg_t
             sky_ang_t = self._sky_grad_ang_t
@@ -3218,8 +3279,6 @@ class CompoundEyeVisionPort:
             g_cp_signed = g_cp_signed.clone()
             g_cp_signed.index_add_(0, cache["metu_chroma_rows"], sky_proj)
 
-        # 3. Assemble baseline per-VPN excitatory & inhibitory conductances (14 achromatic + 15 EM chromatic/DRA channels)
-        #    + 3-level LPi GluCla opponency on LPTCs
         cd_now = torch.stack(
             [
                 self.r_dm8a,
@@ -3248,16 +3307,12 @@ class CompoundEyeVisionPort:
         )
         cd_pool = cache["P"] @ cd_pos_col
         cd_drop_pool = cache["P"] @ cd_drop_col
-        # Scope Dm8a/Dm8b/Dm9 hyperpolarization disinhibition strictly to accessory calyx VPNs
-        # so MeTu / LC4 / LPLC2 baseline thresholds stay completely unperturbed.
         cd_drop_term = torch.where(
             cache["is_calyx_vpn"],
             (cache["W_cd_neg"] * cd_drop_pool).sum(dim=1),
             self._zero_t,
         )
 
-        p_glucl = float(getattr(engine, "pharm_glucl_avail", 1.0))
-        p_rdl = float(getattr(engine, "pharm_rdl_avail", 1.0))
         lptc_mult = torch.where(cache["is_lptc"], oa_gain_t, self._one_t)
         vpn_ge = self.cfg.vpn_g_exc_gain_ns * lptc_mult * (
             (cache["W_pos"] * dr_pool).sum(dim=1)
@@ -3273,13 +3328,11 @@ class CompoundEyeVisionPort:
         vpn_g_glucl = torch.zeros_like(vpn_gi)
 
         if cache["lptc_rows"].numel() > 0:
-            # Scope 3-level Ammer (2023) + Mauss (2015) LPi GluCla filtering strictly to is_lptc rows
-            r_lpi = F.relu((self.v_lpi + 54.0) / 32.0)  # (2, 4, 721)
+            r_lpi = F.relu((self.v_lpi + 54.0) / 32.0)
             dr_lpi = F.relu(r_lpi - self.r_lpi_eq.view(1, 4, 1))
             dr_lpi_opp = dr_lpi.index_select(1, self._lpi_opp_idx)
-            dr_lpi_opp_t = dr_lpi_opp.transpose(1, 2)  # (2, 721, 4)
+            dr_lpi_opp_t = dr_lpi_opp.transpose(1, 2)
 
-            # Level 1-3: Fused presynaptic LPi->T4/T5, reciprocal LPi<->LPi & postsynaptic LPi->LPTC GluCla
             dr_t4_lptc = F.relu(dr_pos_3d[:, :, 6:10] - (1.60 * p_glucl) * dr_lpi_opp_t)
             dr_t5_lptc = F.relu(dr_pos_3d[:, :, 10:14] - (1.60 * p_glucl) * dr_lpi_opp_t)
             dr_lpi_net_t = F.relu(dr_lpi - (0.90 * p_glucl) * dr_lpi_opp).transpose(1, 2)
@@ -3291,10 +3344,9 @@ class CompoundEyeVisionPort:
             vpn_gi.index_copy_(0, cache["lptc_rows"], torch.zeros_like(ge_lptc))
             vpn_g_glucl.index_copy_(0, cache["lptc_rows"], g_glucl_lptc)
 
-        # 4. Klapoetke et al. (Nature 2017) 4-Arm Quadrant-Offset LPLC2 Radial Motion Opponency + Gaussian Angular Size!
         if cache["lplc2_rows"].numel() > 0:
-            m4_col = dr_pos_col[:, 6:10] + dr_pos_col[:, 10:14]  # (2*721, 4): [a, b, c, d]
-            p_arms = cache["P_arms_lplc2"]                       # (4, n_lplc2, 2*721)
+            m4_col = dr_pos_col[:, 6:10] + dr_pos_col[:, 10:14]
+            p_arms = cache["P_arms_lplc2"]
             opp_idx = (1, 0, 3, 2)
             arm_out_list = []
             arm_in_sum = torch.zeros_like(cache["lplc2_rows"], dtype=torch.float32)
@@ -3313,7 +3365,6 @@ class CompoundEyeVisionPort:
             vpn_ge.index_copy_(0, cache["lplc2_rows"], ge_lplc2)
             vpn_gi.index_copy_(0, cache["lplc2_rows"], gi_lplc2)
 
-        # 5. Ache et al. (Curr. Biol. 2019) Lobula-Only LC4 Differentiating Angular-Velocity d(theta)/dt Encoding!
         u_lo = 0.45 * dr_pos_3d[:, :, 3] + 0.35 * dr_pos_3d[:, :, 4] + 0.40 * dr_pos_3d[:, :, 5]
         du_lo_pos = F.relu(u_lo - self.u_lo_lp).reshape(2 * N_HEX_COLS)
         self.u_lo_lp.add_((u_lo - self.u_lo_lp) * (1.0 - math.exp(-self.cfg.dt_ms / 22.0)))
@@ -3324,9 +3375,6 @@ class CompoundEyeVisionPort:
             vpn_ge.index_copy_(0, cache["lc4_rows"], ge_lc4)
             vpn_gi.index_copy_(0, cache["lc4_rows"], gi_lc4)
 
-        # 6. LC6 (wide-arbor slow & fast OFF looming -> PVLP008/151 -> DNp02/04/06/11; Wu 2016; Morimoto 2020),
-        #    LC16 (compact-arbor sustained OFF looming retreat; Sen 2017), and
-        #    LC9 / LC31a/b (sustained/repeated looming-threat accumulators -> DNp09 freezing; Zacarias 2018)
         u_off = 0.45 * dr_pos_3d[:, :, 2] + 0.45 * dr_pos_3d[:, :, 3] + 0.35 * dr_pos_3d[:, :, 4]
         d_exp_2d = F.relu(u_off - self.u_off_fast)
         d_rec_2d = F.relu(self.u_off_fast - u_off)
@@ -3401,7 +3449,6 @@ class CompoundEyeVisionPort:
         self.u_off_lp.add_((u_off - self.u_off_lp) * (1.0 - math.exp(-self.cfg.dt_ms / 45.0)))
         self.u_off_slow.add_((u_off - self.u_off_slow) * (1.0 - math.exp(-self.cfg.dt_ms / 80.0)))
 
-        # 7. LC15 (narrow moving vertical bar; Städele et al. 2020)
         need_vbar = (cache["lc15_rows"].numel() > 0) or (cache["lc10d_rows"].numel() > 0)
         if need_vbar:
             r_v = r_local_sub @ self.W_vbar.t()
@@ -3416,11 +3463,8 @@ class CompoundEyeVisionPort:
                 vpn_ge.index_copy_(0, cache["lc15_rows"], ge_lc15)
                 vpn_gi.index_copy_(0, cache["lc15_rows"], gi_lc15)
 
-        # 8. LC18 (ultra-small <5 deg object detector; Klapoetke et al. 2022)
         if cache["lc18_rows"].numel() > 0:
             r_t2_sub = r_t2_pos + 0.45 * F.relu(delta_r[:, :, 2:4] - db).max(dim=-1).values
-            # Tight 1st-ring Li25/Li38 surround integrates transient T2 + sustained OFF interior + local motion
-            # so large looming disks (>6 deg) are vetoed while ultra-small (<5 deg) spots pass cleanly!
             r_lc18_surr_src = torch.maximum(r_t2_sub, 1.45 * torch.maximum(u_off, self.u_off_lp)) + 0.55 * r_mot_pos
             r_tight_surr = r_lc18_surr_src @ self.W_li_tight.t()
             r_med_surr_18 = r_lc18_surr_src @ self.W_li.t()
@@ -3431,7 +3475,6 @@ class CompoundEyeVisionPort:
             vpn_ge.index_copy_(0, cache["lc18_rows"], ge_lc18)
             vpn_gi.index_copy_(0, cache["lc18_rows"], gi_lc18)
 
-        # 9. LC11 (8-12 deg small dark-object bandpass + Rdl-gated oriented flanking surround; Keleş & Frye 2017)
         if cache["lc11_rows"].numel() > 0:
             r_ctr_lc11 = r_t2_pos + 0.70 * u_off + 0.45 * r_mot_pos
             s_vh_lc11 = r_ctr_lc11 @ self._W_li_lc11_vh_t
@@ -3442,7 +3485,6 @@ class CompoundEyeVisionPort:
             vpn_ge.index_copy_(0, cache["lc11_rows"], self.cfg.small_obj_gain_ns * obj_lc11)
             vpn_gi.index_copy_(0, cache["lc11_rows"], (1.6 * self.cfg.widefield_li_veto_ns * p_rdl) * veto_lc11)
 
-        # 10. LC12 (contrast-polarity-invariant ON+OFF moving object; Wu 2016; Städele 2020)
         if cache["lc12_rows"].numel() > 0:
             r_on_off_sym = (
                 0.5 * (dr_pos_3d[:, :, 0] + dr_pos_3d[:, :, 1])
@@ -3457,40 +3499,17 @@ class CompoundEyeVisionPort:
             vpn_ge.index_copy_(0, cache["lc12_rows"], ge_lc12)
             vpn_gi.index_copy_(0, cache["lc12_rows"], gi_lc12)
 
-        # 11. Subtype-Differentiated LC10a / LC10b / LC10c / LC10d / LC10e
-        # Internal male pC1 courtship arousal trace for LC10a (Hindmarsh Sten et al. Nature 2021; disabled in female mode!)
         if self.cfg.sex == "female":
             p1_state_t = self._zero_t
         else:
-            pc1_idx = cache["pc1_idx"]
-            if pc1_idx.numel() > 0 and hasattr(engine, "last_spikes"):
-                pc1_sp = engine.last_spikes
-                if isinstance(pc1_sp, torch.Tensor):
-                    pc1_hz = pc1_sp.to(device=self.device, dtype=torch.float32).index_select(0, pc1_idx).mean() * (1000.0 / self.cfg.dt_ms)
-                else:
-                    pc1_hz = torch.tensor(float(np.mean(np.asarray(pc1_sp)[pc1_idx.cpu().numpy()])) * (1000.0 / self.cfg.dt_ms), dtype=torch.float32, device=self.device)
-                q_pc1 = math.exp(-self.cfg.dt_ms / 45.0)
-                self._pc1_arousal_lp.mul_(q_pc1).add_(pc1_hz, alpha=1.0 - q_pc1)
-            p1_state_t = torch.clamp(self._pc1_arousal_lp / 25.0, 0.0, 1.0)
-            if hasattr(engine, "p1_courtship_state"):
-                raw_p1 = engine.p1_courtship_state
-                p1_eng_t = (
-                    raw_p1.to(device=self.device, dtype=torch.float32).reshape(())
-                    if isinstance(raw_p1, torch.Tensor)
-                    else torch.tensor(float(raw_p1), dtype=torch.float32, device=self.device)
-                )
-                p1_state_t = torch.maximum(p1_state_t, torch.clamp(p1_eng_t, 0.0, 1.0))
-            if p1_arousal is not None:
-                p1_arg_t = (
-                    p1_arousal.to(device=self.device, dtype=torch.float32).reshape(())
-                    if isinstance(p1_arousal, torch.Tensor)
-                    else torch.tensor(float(p1_arousal), dtype=torch.float32, device=self.device)
-                )
-                p1_state_t = torch.maximum(p1_state_t, torch.clamp(p1_arg_t, 0.0, 1.0))
+            q_pc1 = math.exp(-self.cfg.dt_ms / 45.0)
+            pc1_next = self._pc1_arousal_lp * q_pc1 + pc1_hz * (1.0 - q_pc1)
+            self._pc1_arousal_lp.copy_(torch.where(pc1_has_sp > 0.5, pc1_next, self._pc1_arousal_lp))
+            p1_state_t = torch.maximum(torch.clamp(self._pc1_arousal_lp / 25.0, 0.0, 1.0), p1_ext_max)
 
         if cache["lc10a_rows"].numel() > 0:
             lc10a_arousal = 1.0 + 0.85 * p1_state_t
-            r_prog = dr_pos_3d[:, :, 6] + dr_pos_3d[:, :, 10]  # T4a + T5a progressive F->B motion
+            r_prog = dr_pos_3d[:, :, 6] + dr_pos_3d[:, :, 10]
             r_lc10a_in = r_local_sub + 0.55 * r_prog
             r_li_med_10a = r_lc10a_in @ self.W_li_med.t()
             r_lc10a_col = F.relu(r_lc10a_in - 1.65 * r_li_med_10a).reshape(2 * N_HEX_COLS, 1)
@@ -3540,49 +3559,244 @@ class CompoundEyeVisionPort:
             vpn_ge.index_copy_(0, cache["lc10e_rows"], ge_lc10e)
             vpn_gi.index_copy_(0, cache["lc10e_rows"], gi_lc10e)
 
-        vpn_ge = torch.clamp(vpn_ge * sg, 0.0, 25.0)
-        vpn_gi = torch.clamp(vpn_gi, 0.0, 25.0)
-        vpn_g_glucl = torch.clamp(vpn_g_glucl, 0.0, 25.0)
-        engine.add_external_conductance(cache["indices"], g_exc_nS=vpn_ge, g_inh_nS=vpn_gi, g_glucl_nS=vpn_g_glucl)
+        cache["out_vpn_ge"].copy_(torch.clamp(vpn_ge * sg, 0.0, 25.0))
+        cache["out_vpn_gi"].copy_(torch.clamp(vpn_gi, 0.0, 25.0))
+        cache["out_vpn_gglucl"].copy_(torch.clamp(vpn_g_glucl, 0.0, 25.0))
 
-        # Sparse-MeTu2a fallback DRA polarization onto TuBu01 (zero CPU sync!)
-        if cache["tubu01_fb_idx"].numel() > 0 and float(sky_pol_degree) > 0.05:
+        if cache["tubu01_fb_idx"].numel() > 0:
             dra_den = torch.clamp(self.is_dra_col.sum(dim=1), min=1.0)
-            dra_c2_eye = dra_c2.sum(dim=1) / dra_den  # (2,)
-            dra_s2_eye = dra_s2.sum(dim=1) / dra_den  # (2,)
+            dra_c2_eye = dra_c2.sum(dim=1) / dra_den
+            dra_s2_eye = dra_s2.sum(dim=1) / dra_den
             tb_side = cache["tubu01_fb_side"]
             tb_sig = 6.0 * (
                 dra_c2_eye.index_select(0, tb_side) * cache["tubu01_fb_c2"]
                 + dra_s2_eye.index_select(0, tb_side) * cache["tubu01_fb_s2"]
             )
-            engine.add_external_conductance(
-                cache["tubu01_fb_idx"],
-                g_exc_nS=torch.clamp(F.relu(tb_sig) * sg, 0.0, 12.0),
-                g_inh_nS=torch.clamp(F.relu(-tb_sig), 0.0, 10.0),
-            )
+            cache["out_tubu_ge"].copy_(torch.clamp(F.relu(tb_sig) * sg, 0.0, 12.0))
+            cache["out_tubu_gi"].copy_(torch.clamp(F.relu(-tb_sig), 0.0, 10.0))
 
-        # Extra visual accessory calyx VPNs (aMe12/aMe26/MeVP41/LoVP42/MeVP36) luminance + UV-vs-Green drive;
-        # PLP095 is intentionally excluded and driven strictly via VPN -> PLP095 CSR synapses.
         if cache["calyx_extra_idx"].numel() > 0:
             lum_eye = (0.35 * dr_pos_3d[:, :, 0] + 0.35 * dr_pos_3d[:, :, 4] + 0.30 * dr_pos_3d[:, :, 3]).mean(dim=1)
             uvg_eye = (uv_minus_green - green_minus_uv).mean(dim=1)
             c_side = cache["calyx_extra_side"]
             c_drive = 1.6 * lum_eye.index_select(0, c_side) + 3.2 * cache["calyx_extra_uv"] * uvg_eye.index_select(0, c_side)
-            engine.add_external_conductance(
-                cache["calyx_extra_idx"],
-                g_exc_nS=torch.clamp(F.relu(c_drive) * sg, 0.0, 12.0),
-                g_inh_nS=torch.clamp(F.relu(-c_drive), 0.0, 10.0),
-            )
+            cache["out_calyx_ge"].copy_(torch.clamp(F.relu(c_drive) * sg, 0.0, 12.0))
+            cache["out_calyx_gi"].copy_(torch.clamp(F.relu(-c_drive), 0.0, 10.0))
 
-        # Photic circadian drive: use rescued HBeyelet neurons directly whenever present;
-        # only apply minimal dawn fallback onto s-LNv when HBeyelet is absent (never inhibit l-LNv!).
         if cache["hb_idx"].numel() > 0:
-            hb_g = torch.clamp(1.85 * self.hb_irrad_lp.index_select(0, cache["hb_side"]) * sg, 0.0, 4.5)
-            engine.add_external_conductance(cache["hb_idx"], g_exc_nS=hb_g)
+            cache["out_hb_ge"].copy_(torch.clamp(1.85 * self.hb_irrad_lp.index_select(0, cache["hb_side"]) * sg, 0.0, 4.5))
         elif cache["slnv_idx"].numel() > 0:
             hb_mean_t = self.hb_irrad_lp.mean()
-            g_slnv = torch.clamp(1.2 * hb_mean_t * sg, 0.0, 2.5).expand(cache["slnv_idx"].numel())
-            engine.add_external_conductance(cache["slnv_idx"], g_exc_nS=g_slnv)
+            cache["out_slnv_ge"].copy_(torch.clamp(1.2 * hb_mean_t * sg, 0.0, 2.5).expand(cache["slnv_idx"].numel()))
+
+    def _capture_vision_cuda_graph(self) -> bool:
+        """Capture Win32-safe CUDA Graph on a dedicated warmup stream with exact zero side effects."""
+        if self._cg_failed or (not self.cfg.use_cuda_graph) or self.device.type != "cuda":
+            return False
+        snaps = {k: getattr(self, k).clone() for k in self._state_tensor_names}
+        snap_tau = self._last_tau_bump_t.clone()
+        snap_k_abs = self._cg_k_abs.clone()
+        snap_trem = self._cg_tremor.clone()
+        snap_kc = self._cg_k_abs_c.clone()
+        snap_c6 = self._cg_chroma6.clone()
+        try:
+            stream = torch.cuda.Stream(device=self.device)
+            stream.wait_stream(torch.cuda.current_stream(self.device))
+            with torch.cuda.stream(stream):
+                for _ in range(2):
+                    self._run_vision_cascade_core()
+            torch.cuda.current_stream(self.device).wait_stream(stream)
+
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                self._run_vision_cascade_core()
+            self._cg = graph
+            ok = True
+        except RuntimeError:
+            self._cg = None
+            self._cg_failed = True
+            ok = False
+        finally:
+            for k, v in snaps.items():
+                getattr(self, k).copy_(v)
+            self._last_tau_bump_t.copy_(snap_tau)
+            self._cg_k_abs.copy_(snap_k_abs)
+            self._cg_tremor.copy_(snap_trem)
+            self._cg_k_abs_c.copy_(snap_kc)
+            self._cg_chroma6.copy_(snap_c6)
+            self._refresh_chromatic_views()
+        return ok
+
+    @torch.no_grad()
+    def step_1ms(
+        self,
+        engine: Any,
+        vision: np.ndarray | torch.Tensor | None = None,
+        *,
+        sky_pol_angle_rad: float | np.ndarray | None = None,
+        sky_pol_degree: float = 0.0,
+        saccade_omega_ec_rad_s: Sequence[float] | None = None,
+        head_angles_rad: Sequence[float] | None = None,
+        body_pose: Mapping[str, Any] | None = None,
+        R_head_world: np.ndarray | torch.Tensor | None = None,
+        sensory_gate: float = 1.0,
+        p1_arousal: float | torch.Tensor | None = None,
+        return_metrics: bool = True,
+        _preblurred: tuple[torch.Tensor, torch.Tensor | None] | None = None,
+    ) -> dict[str, Any]:
+        """Advance compound eye by `1 ms` and inject physiological conductances into `engine`."""
+        self._ensure_engine_bindings(engine)
+        if hasattr(engine, "oa_optic_gain"):
+            raw_oa = engine.oa_optic_gain
+            if isinstance(raw_oa, torch.Tensor):
+                oa_gain_t = raw_oa.to(device=self.device, dtype=torch.float32).reshape(())
+            else:
+                oa_gain_t = torch.tensor(float(raw_oa), dtype=torch.float32, device=self.device)
+        else:
+            oa_gain_t = self._one_t
+        sg = max(0.15, min(1.0, float(sensory_gate)))
+        ec_max_gi_t = self._inject_lptc_saccade_efference_copy(engine, saccade_omega_ec_rad_s, oa_gain=oa_gain_t)
+
+        lum6, chroma6 = self._parse_and_sample_vision(
+            vision,
+            sky_pol_angle_rad=sky_pol_angle_rad,
+            sky_pol_degree=sky_pol_degree,
+            head_angles_rad=head_angles_rad,
+            body_pose=body_pose,
+            R_head_world=R_head_world,
+            _preblurred=_preblurred,
+        )
+        k_abs, tremor, k_abs_c = self._prepare_photoreceptor_absorptions_1ms(
+            lum6, chroma6, stochastic=self.cfg.stochastic_photons
+        )
+        self._cg_k_abs.copy_(k_abs)
+        self._cg_tremor.copy_(tremor)
+        self._cg_k_abs_c.copy_(k_abs_c)
+        self._cg_chroma6.copy_(chroma6)
+
+        p_glucl = float(getattr(engine, "pharm_glucl_avail", 1.0))
+        p_rdl = float(getattr(engine, "pharm_rdl_avail", 1.0))
+        sky_pol_on = 1.0 if float(sky_pol_degree) > 0.05 else 0.0
+
+        self._cg_cpu_scalars[0] = sg
+        self._cg_cpu_scalars[1] = 1.0
+        self._cg_cpu_scalars[2] = p_glucl
+        self._cg_cpu_scalars[3] = p_rdl
+        self._cg_cpu_scalars[4] = sky_pol_on
+        self._cg_cpu_scalars[5] = 0.0
+        self._cg_cpu_scalars[6] = 0.0
+        self._cg_cpu_scalars[7] = 0.0
+        self._cg_scalars.copy_(self._cg_cpu_scalars, non_blocking=(self.device.type == "cuda"))
+        if isinstance(oa_gain_t, torch.Tensor):
+            self._cg_scalars[1].copy_(oa_gain_t)
+
+        if self._routing_mode == "vpn" and self._vpn_cache is not None and self.cfg.sex != "female":
+            pc1_idx = self._vpn_cache["pc1_idx"]
+            if pc1_idx.numel() > 0 and hasattr(engine, "last_spikes"):
+                pc1_sp = engine.last_spikes
+                if isinstance(pc1_sp, torch.Tensor):
+                    pc1_hz_t = pc1_sp.to(device=self.device, dtype=torch.float32).index_select(0, pc1_idx).mean() * (1000.0 / self.cfg.dt_ms)
+                else:
+                    pc1_hz_t = torch.tensor(float(np.mean(np.asarray(pc1_sp)[pc1_idx.cpu().numpy()])) * (1000.0 / self.cfg.dt_ms), dtype=torch.float32, device=self.device)
+                self._cg_scalars[5].fill_(1.0)
+                self._cg_scalars[6].copy_(pc1_hz_t)
+            p1_ext = self._zero_t
+            if hasattr(engine, "p1_courtship_state"):
+                raw_p1 = engine.p1_courtship_state
+                p1_eng_t = (
+                    raw_p1.to(device=self.device, dtype=torch.float32).reshape(())
+                    if isinstance(raw_p1, torch.Tensor)
+                    else torch.tensor(float(raw_p1), dtype=torch.float32, device=self.device)
+                )
+                p1_ext = torch.maximum(p1_ext, torch.clamp(p1_eng_t, 0.0, 1.0))
+            if p1_arousal is not None:
+                p1_arg_t = (
+                    p1_arousal.to(device=self.device, dtype=torch.float32).reshape(())
+                    if isinstance(p1_arousal, torch.Tensor)
+                    else torch.tensor(float(p1_arousal), dtype=torch.float32, device=self.device)
+                )
+                p1_ext = torch.maximum(p1_ext, torch.clamp(p1_arg_t, 0.0, 1.0))
+            self._cg_scalars[7].copy_(p1_ext)
+
+        # Execute deterministic vision cascade via Win32-safe CUDAGraph on CUDA, or eager fallback
+        if self.cfg.use_cuda_graph and self.device.type == "cuda" and (not self._cg_failed):
+            if self._cg is None:
+                self._capture_vision_cuda_graph()
+            if self._cg is not None:
+                try:
+                    self._cg.replay()
+                except RuntimeError:
+                    self._cg = None
+                    self._cg_failed = True
+                    self._run_vision_cascade_core()
+            else:
+                self._run_vision_cascade_core()
+        else:
+            self._run_vision_cascade_core()
+
+        # Inject computed conductances eagerly in Python so `engine._has_ext_input` always updates!
+        if self._routing_mode == "r18" and self._r18_cache is not None:
+            cache = self._r18_cache
+            g_exc = cache["out_r18_ge"]
+            g_k_out = cache["out_r18_gk"]
+            engine.add_external_conductance(cache["indices"], g_exc_nS=g_exc, g_k_nS=g_k_out)
+            o_idx = cache["orphan_lam_idx"]
+            o_gi = cache["out_olam_gi"]
+            if o_idx.numel() > 0:
+                engine.add_external_conductance(o_idx, g_exc_nS=cache["out_olam_ge"], g_inh_nS=o_gi)
+            oc_idx = cache["orphan_chr_idx"]
+            if oc_idx.numel() > 0:
+                engine.add_external_conductance(oc_idx, g_inh_nS=cache["out_ochr_gi"])
+            if not return_metrics:
+                return {}
+            return {
+                "routing_mode": "full_malecns_r18_hybrid",
+                "n_targets": int(cache["indices"].numel()),
+                "n_orphan_lamina_rescued": int(cache.get("n_orphan_lam_strict", o_idx.numel())),
+                "n_orphan_chromatic_rescued": int(cache.get("n_orphan_chr_strict", oc_idx.numel())),
+                "mean_g_exc_nS": float(g_exc.mean().item()) if g_exc.numel() else 0.0,
+                "max_g_exc_nS": float(g_exc.max().item()) if g_exc.numel() else 0.0,
+                "mean_g_inh_nS": float(o_gi.mean().item()) if o_idx.numel() > 0 else 0.0,
+                "mean_v_photo_mv": float(self.v_r.mean().item()),
+                "mean_microsaccade_um": float(self.x_micro.mean().item()),
+                "lptc_efference_copy_max_gi_nS": float(ec_max_gi_t.item()),
+            }
+
+        if self._vpn_cache is None or self._vpn_cache["indices"].numel() == 0:
+            if not return_metrics:
+                return {}
+            return {
+                "routing_mode": "vpn",
+                "n_targets": 0,
+                "mean_g_exc_nS": 0.0,
+                "max_g_exc_nS": 0.0,
+                "mean_g_inh_nS": 0.0,
+                "mean_v_photo_mv": float(self.v_r.mean().item()),
+                "mean_microsaccade_um": float(self.x_micro.mean().item()),
+                "lptc_efference_copy_max_gi_nS": float(ec_max_gi_t.item()),
+            }
+
+        cache = self._vpn_cache
+        vpn_ge = cache["out_vpn_ge"]
+        vpn_gi = cache["out_vpn_gi"]
+        vpn_g_glucl = cache["out_vpn_gglucl"]
+        engine.add_external_conductance(cache["indices"], g_exc_nS=vpn_ge, g_inh_nS=vpn_gi, g_glucl_nS=vpn_g_glucl)
+        if cache["tubu01_fb_idx"].numel() > 0 and float(sky_pol_degree) > 0.05:
+            engine.add_external_conductance(
+                cache["tubu01_fb_idx"],
+                g_exc_nS=cache["out_tubu_ge"],
+                g_inh_nS=cache["out_tubu_gi"],
+            )
+        if cache["calyx_extra_idx"].numel() > 0:
+            engine.add_external_conductance(
+                cache["calyx_extra_idx"],
+                g_exc_nS=cache["out_calyx_ge"],
+                g_inh_nS=cache["out_calyx_gi"],
+            )
+        if cache["hb_idx"].numel() > 0:
+            engine.add_external_conductance(cache["hb_idx"], g_exc_nS=cache["out_hb_ge"])
+        elif cache["slnv_idx"].numel() > 0:
+            engine.add_external_conductance(cache["slnv_idx"], g_exc_nS=cache["out_slnv_ge"])
 
         if not return_metrics:
             return {}

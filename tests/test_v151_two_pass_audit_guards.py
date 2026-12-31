@@ -614,4 +614,77 @@ def test_final_audit_bugfixes_cpu_guards() -> None:
     assert float(snm._c_target_buf.max().item()) >= 0.25
 
 
+def test_vision_cudagraph_eager_parity_and_preblur() -> None:
+    from flynet.inputs.vision import CompoundEyeVisionPort, VisionConfig
+
+    # 1. CPU pre-blur parity (exact match against non-preblurred path)
+    eng_c = MaleCNSEngine(preset="lite_6k", device="cpu", enable_ou_noise=False, seed=42)
+    vp_a = CompoundEyeVisionPort(device="cpu", cfg=VisionConfig(vision_arena="flat_screen", fov_deg=110.0, stochastic_photons=False, use_cuda_graph=False), seed=7)
+    vp_b = CompoundEyeVisionPort(device="cpu", cfg=VisionConfig(vision_arena="flat_screen", fov_deg=110.0, stochastic_photons=False, use_cuda_graph=False), seed=7)
+    rng = np.random.default_rng(123)
+    frame = rng.integers(0, 255, size=(72, 128, 3), dtype=np.uint8)
+    pb = vp_a.preblur_image_frame(frame)
+    assert pb is not None
+    lum_a, c6_a = vp_a._parse_and_sample_vision(frame, _preblurred=pb)
+    lum_b, c6_b = vp_b._parse_and_sample_vision(frame)
+    assert float((lum_a - lum_b).abs().max().item()) < 1e-6
+    assert float((c6_a - c6_b).abs().max().item()) < 1e-6
+    del eng_c
+
+    if not torch.cuda.is_available():
+        return
+
+    # 2. CUDA CUDAGraph vs eager parity across moving RGB frames, stochastic photons, dynamic drugs & oa_gain, reset & reload
+    eng_cg = MaleCNSEngine(preset="lite_6k", device="cuda", enable_ou_noise=False, seed=42)
+    eng_eg = MaleCNSEngine(preset="lite_6k", device="cuda", enable_ou_noise=False, seed=42)
+    vp_cg = CompoundEyeVisionPort(device="cuda", cfg=VisionConfig(vision_arena="flat_screen", fov_deg=110.0, stochastic_photons=True, use_cuda_graph=True), seed=19)
+    vp_eg = CompoundEyeVisionPort(device="cuda", cfg=VisionConfig(vision_arena="flat_screen", fov_deg=110.0, stochastic_photons=True, use_cuda_graph=False), seed=19)
+
+    for t in range(20):
+        fr = np.zeros((72, 128, 3), dtype=np.uint8)
+        cx = int(20 + t * 4)
+        fr[20:52, cx : cx + 14] = (230, 240, 255)
+        fr[48:, :] = (30, 80, 190)
+        if t == 10:
+            eng_cg.pharm_rdl_avail = 0.25
+            eng_eg.pharm_rdl_avail = 0.25
+            eng_cg.pharm_glucl_avail = 0.40
+            eng_eg.pharm_glucl_avail = 0.40
+            if hasattr(eng_cg, "oa_optic_gain") and isinstance(eng_cg.oa_optic_gain, torch.Tensor):
+                eng_cg.oa_optic_gain.fill_(1.6)
+                eng_eg.oa_optic_gain.fill_(1.6)
+        eng_cg._ext_ge.zero_(); eng_cg._ext_gi.zero_(); eng_cg._ext_g_glucl.zero_()
+        eng_eg._ext_ge.zero_(); eng_eg._ext_gi.zero_(); eng_eg._ext_g_glucl.zero_()
+        pb_t = vp_cg.preblur_image_frame(fr)
+        vp_cg.step_1ms(eng_cg, fr, return_metrics=False, _preblurred=pb_t)
+        vp_eg.step_1ms(eng_eg, fr, return_metrics=False)
+
+    torch.cuda.synchronize()
+    assert vp_cg._cg is not None and (not vp_cg._cg_failed), "Expected Win32 CUDA Graph capture to succeed!"
+    for name, a, b in [
+        ("v_r", vp_cg.v_r, vp_eg.v_r),
+        ("v_col", vp_cg.v_col, vp_eg.v_col),
+        ("v_lpi", vp_cg.v_lpi, vp_eg.v_lpi),
+        ("ext_ge", eng_cg._ext_ge, eng_eg._ext_ge),
+        ("ext_gi", eng_cg._ext_gi, eng_eg._ext_gi),
+        ("ext_glucl", eng_cg._ext_g_glucl, eng_eg._ext_g_glucl),
+    ]:
+        err = float((a - b).abs().max().item())
+        assert err < 1e-5, f"Vision CUDAGraph vs eager mismatch on {name}: max_err={err}"
+
+    # Verify reset() + state_dict_numpy reload keep exact parity and graph stays valid
+    sd = vp_cg.state_dict_numpy()
+    vp_cg.reset()
+    vp_eg.reset()
+    vp_cg.load_state_dict_numpy(sd)
+    vp_eg.load_state_dict_numpy(sd)
+    eng_cg._ext_ge.zero_(); eng_cg._ext_gi.zero_(); eng_cg._ext_g_glucl.zero_()
+    eng_eg._ext_ge.zero_(); eng_eg._ext_gi.zero_(); eng_eg._ext_g_glucl.zero_()
+    vp_cg.step_1ms(eng_cg, frame, return_metrics=False)
+    vp_eg.step_1ms(eng_eg, frame, return_metrics=False)
+    torch.cuda.synchronize()
+    assert float((vp_cg.v_col - vp_eg.v_col).abs().max().item()) < 1e-5
+    assert float((eng_cg._ext_ge - eng_eg._ext_ge).abs().max().item()) < 1e-5
+
+
 
