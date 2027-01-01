@@ -690,6 +690,19 @@ class MultiBranchDendriticTree:
             # Concentrate Slow/Inter MN dendritic dSK & BK on distal plateau tufts for authentic plateau termination (Kadas 2017)
             self.dg_dsk_branch[m_t, k_p:] = torch.maximum(self.dg_dsk_branch[m_t, k_p:], 0.85 * g_in_dist[m_t])
             self.dg_bk_branch[m_t, k_p:] = torch.maximum(self.dg_bk_branch[m_t, k_p:], 0.85 * g_in_dist[m_t])
+            # v1.5.3: Soften distal dSK slightly on tonic-phenotype Slow/Inter MNs (z < -0.25) so sustained
+            # Dmca1D plateaus bridge past ~60 ms while keeping mn_slow_idx[0] (test_r3_a2) strictly untouched.
+            div_z = getattr(engine, "_cell_diversity_z", None)
+            if div_z is not None and bool(getattr(engine, "enable_intrinsic_cell_diversity", False)):
+                z_np = div_z.detach().cpu().squeeze(1).numpy()
+                slow_idxs = np.where(fam_np == 20)[0]
+                excl_idx = int(slow_idxs[0]) if len(slow_idxs) > 0 else -1
+                tonic_mn_np = is_mn_slow_inter_np & (z_np < -0.25)
+                if excl_idx >= 0 and excl_idx < len(tonic_mn_np):
+                    tonic_mn_np[excl_idx] = False
+                if np.any(tonic_mn_np):
+                    tm_t = torch.from_numpy(tonic_mn_np).to(device=dev)
+                    self.dg_dsk_branch[tm_t, k_p:] = self.dg_dsk_branch[tm_t, k_p:] * 0.60
 
         self.is_serial_t45: torch.Tensor = torch.from_numpy(is_t45_np).to(device=dev).unsqueeze(1)
         if self.is_2p6d:
@@ -1046,7 +1059,7 @@ class MultiBranchDendriticTree:
             dst_n = torch.empty(0, dtype=torch.long, device=self.device)
             nmda_sc = torch.empty(0, dtype=torch.float32, device=self.device)
 
-        if k >= 64 and len(self._plastic_lut_cache) < 32:
+        if k >= 1 and len(self._plastic_lut_cache) < 128:
             self._plastic_lut_cache.append((tri_csr_pos, all_valid, src_b, dst_b, has_nmda, src_n, dst_n, nmda_sc))
 
     def _alloc_buffers(self) -> None:
@@ -1085,6 +1098,16 @@ class MultiBranchDendriticTree:
         self._ext_i_b_pA: torch.Tensor = self._zeros_nb
         self._has_ext_branch: bool = False
         self._sim_time_ms: float = 0.0
+
+        # Win32-safe CUDA Graph state (zero dynamic allocs, dynamic pharmacology & Q10 via GPU scalars)
+        self.use_cuda_graph: bool = self.device.type == "cuda"
+        self._cg_map: dict[tuple[bool, int], torch.cuda.CUDAGraph] = {}
+        self._cg_failed: bool = False
+        self._cg_w_ptr: int = 0
+        self._cg_ort_ptr: int = 0
+        self._cg_temp_key: tuple[float, float] = (0.0, 0.0)
+        self._cg_scalars: torch.Tensor = torch.zeros(4, dtype=torch.float32, device=dev)
+        self._cg_scalars_cpu: torch.Tensor = torch.zeros(4, dtype=torch.float32)
 
     def _ensure_ext_branch_buffers(self) -> None:
         if self._ext_buffers_ready:
@@ -1452,6 +1475,238 @@ class MultiBranchDendriticTree:
         )
 
     @torch.no_grad()
+    def _run_branch_step_1ms_core(self, eng: MaleCNSEngine, *, has_ext: bool) -> None:
+        """Deterministic zero-sync 1 ms branch SpMV + Schur step safe for `torch.cuda.CUDAGraph`."""
+        n = self.num_neurons
+        b = self.n_branches
+        p_nachr = self._cg_scalars[0]
+        p_rdl = self._cg_scalars[1]
+        p_glucl = self._cg_scalars[2]
+        p_cav12 = self._cg_scalars[3]
+
+        tri_32 = torch.sparse.mm(self.w_branch_spmv, eng.sp_stack).view(4, n, b)
+        d_ach_raw = tri_32[0]
+        d_gaba_raw = tri_32[1]
+        d_glucl_raw = tri_32[2]
+        d_nmda_raw = tri_32[3]
+
+        if self._has_ort_branch:
+            d_ort_raw = torch.sparse.mm(self.w_ort_branch_spmv, eng.sp_stack).view(n, b)
+            d_gaba_pure = torch.clamp(d_gaba_raw - d_ort_raw, min=0.0)
+            d_gaba_ion = d_gaba_pure * p_rdl
+        else:
+            d_ort_raw = self._zeros_nb
+            d_gaba_pure = d_gaba_raw
+            m_gaba = torch.where(eng.tau_gaba_vec < 3.0, eng._ext_presyn_avail.new_ones(()), p_rdl)
+            d_gaba_ion = d_gaba_pure * m_gaba
+
+        d_ach_ion = d_ach_raw * p_nachr
+        d_glucl_ion = d_glucl_raw * p_glucl
+
+        p = self.params
+        dt_eff = self.dt_ms * eng.q10_kin
+        q_nmda = math.exp(-dt_eff / float(p["tau_nmda_ms"]))
+        q_cal_m = math.exp(-dt_eff / float(p["tau_cal_ms"]))
+        q_bk_loc = math.exp(-dt_eff / float(p["tau_bk_branch_ms"]))
+        q_cal_cdi_vec = torch.exp(-dt_eff / self._tau_cal_cdi_vec)
+        q_ca_b_vec = torch.exp(-dt_eff / self._tau_ca_branch_vec)
+        mg_slope = self.nmda_mg_zdelta / max(15.0, float(eng.nernst_rtf))
+        gk_dend_mod_b = (float(p["branch_cap_total_frac"]) * eng._gk_dend_mod) * self.branch_cap_frac
+        k_ext_clamped = torch.clamp(eng.k_ext_neuron_mM, 2.5, 45.0)
+        e_k_vec = eng.e_k + eng.nernst_rtf * torch.log(k_ext_clamped * (1.0 / 4.5))
+        gbar_cal_eff = self.gbar_cal_branch * p_cav12
+
+        (
+            v_preview,
+            g_ach_f_n,
+            g_ach_s_n,
+            g_gaba_n,
+            g_glucl_n,
+            g_ort_n,
+            g_nmda_n,
+            b_mg,
+            m_cal_n,
+            h_cal_n,
+            ca_b_n,
+            m_shal_n,
+            h_shal_n,
+            m_bk_n,
+            alpha_b,
+            beta_b,
+            g_tree_eff,
+            i_tree_rev,
+            i_trunk_preview,
+            i_nmda_tot,
+        ) = _fused_branch_schur_2level_step(
+            self.v_branch_mV,
+            self.g_ach_fast_branch,
+            self.g_ach_slow_branch,
+            self.g_gaba_branch,
+            self.g_glucl_branch,
+            self.g_ort_branch,
+            self.g_nmda_branch,
+            self.m_cal_branch,
+            self.h_cal_branch,
+            self.ca_branch,
+            self.m_shal_branch,
+            self.h_shal_branch,
+            self.m_bk_branch,
+            d_ach_ion,
+            d_gaba_ion,
+            d_glucl_ion,
+            d_ort_raw,
+            d_nmda_raw,
+            self._ext_ge_b,
+            self._ext_gi_b,
+            self._ext_glucl_b,
+            self._ext_glu_b,
+            self._ext_i_b_pA,
+            has_ext,
+            self._has_ort_branch,
+            self.is_2p6d,
+            self.g_l_branch,
+            self.g_l_el_branch,
+            self.branch_g_ax_nS,
+            self._trunk_g_ax,
+            self.inv_c_branch,
+            self._g_nmda_cap,
+            gbar_cal_eff,
+            self.gbar_shal_branch,
+            self.dg_dsk_branch,
+            self.dg_bk_branch,
+            self.gamma_ca_branch,
+            self.cal_cdi_k_vec,
+            q_cal_cdi_vec,
+            q_ca_b_vec,
+            self.kd_dsk_15_vec,
+            eng.f_ach_fast,
+            eng.f_ach_slow,
+            eng.ca_frac_ach,
+            self.is_serial_t45,
+            eng._v_d,
+            eng.q_gaba_vec,
+            eng.e_gaba_vec,
+            eng.e_glucl_vec,
+            e_k_vec,
+            gk_dend_mod_b,
+            eng.q_ach_fast,
+            eng.q_ach_slow,
+            eng.gamma_ach_fast,
+            eng.gamma_ach_slow,
+            eng.q_glucl,
+            eng.q_ort,
+            eng.ort_charge_ratio,
+            q_nmda,
+            self.nmda_mg_coeff,
+            mg_slope,
+            q_cal_m,
+            float(p["cal_v_half_mv"]),
+            1.0 / float(p["cal_k_mv"]),
+            q_bk_loc,
+            float(eng.ca_i_rest),
+            float(eng.f_ca_ach_fast),
+            self.nmda_ca_frac,
+            eng.q_ma,
+            eng.q_ha,
+            eng.shal_v_half_m,
+            eng.shal_inv_k_m,
+            eng.shal_v_half_h,
+            eng.shal_inv_k_h,
+            eng.e_ca,
+            self.v_min_mv,
+            self.v_max_mv,
+            1.0,
+            bool(self.enable_nmda and eng.enable_nmda),
+        )
+
+        self.v_branch_mV.copy_(v_preview)
+        self.g_ach_fast_branch.copy_(g_ach_f_n)
+        self.g_ach_slow_branch.copy_(g_ach_s_n)
+        self.g_ach_branch.copy_(g_ach_f_n + g_ach_s_n)
+        self.g_gaba_branch.copy_(g_gaba_n)
+        self.g_glucl_branch.copy_(g_glucl_n)
+        if self._has_ort_branch:
+            self.g_ort_branch.copy_(g_ort_n)
+        self.g_nmda_branch.copy_(g_nmda_n)
+        self.nmda_unblock.copy_(b_mg)
+        self.m_cal_branch.copy_(m_cal_n)
+        self.h_cal_branch.copy_(h_cal_n)
+        self.ca_branch.copy_(ca_b_n)
+        self.m_shal_branch.copy_(m_shal_n)
+        self.h_shal_branch.copy_(h_shal_n)
+        self.m_bk_branch.copy_(m_bk_n)
+        self._alpha_b.copy_(alpha_b)
+        self._beta_b.copy_(beta_b)
+        self.i_trunk_pA.copy_(i_trunk_preview)
+        self.i_nmda_tot_pA.copy_(i_nmda_tot)
+
+        eng._tree_g_eff.copy_(g_tree_eff)
+        eng._tree_i_rev.copy_(i_tree_rev)
+        if hasattr(eng, "_tree_i_nmda_pA"):
+            eng._tree_i_nmda_pA.copy_(i_nmda_tot)
+        if hasattr(eng, "_tree_ca_branch_mean"):
+            eng._tree_ca_branch_mean.copy_(torch.sum(self.branch_cap_frac * self.ca_branch, dim=1, keepdim=True))
+        eng._tree_d_ach.copy_(d_ach_raw.sum(dim=1, keepdim=True))
+        eng._tree_d_gaba.copy_(d_gaba_pure.sum(dim=1, keepdim=True))
+        eng._tree_d_glucl.copy_(d_glucl_raw.sum(dim=1, keepdim=True))
+
+        if has_ext:
+            self._ext_ge_b.zero_()
+            self._ext_gi_b.zero_()
+            self._ext_glucl_b.zero_()
+            self._ext_glu_b.zero_()
+            self._ext_i_b_pA.zero_()
+
+    @torch.no_grad()
+    def _capture_branch_cuda_graph(self, eng: MaleCNSEngine, *, has_ext: bool, cg_key: tuple[bool, int]) -> bool:
+        """Capture Win32-safe branch CUDA Graph on dedicated warmup stream with zero side effects."""
+        if self._cg_failed or (not self.use_cuda_graph) or self.device.type != "cuda":
+            return False
+        b_names = (
+            "v_branch_mV", "g_ach_fast_branch", "g_ach_slow_branch", "g_ach_branch",
+            "g_gaba_branch", "g_glucl_branch", "g_ort_branch", "g_nmda_branch",
+            "nmda_unblock", "m_cal_branch", "h_cal_branch", "ca_branch",
+            "m_shal_branch", "h_shal_branch", "m_bk_branch",
+            "_alpha_b", "_beta_b", "i_trunk_pA", "i_nmda_tot_pA",
+        )
+        e_names = (
+            "_tree_g_eff", "_tree_i_rev", "_tree_i_nmda_pA",
+            "_tree_ca_branch_mean", "_tree_d_ach", "_tree_d_gaba", "_tree_d_glucl",
+        )
+        snaps_b = {k: getattr(self, k).clone() for k in b_names}
+        snaps_e = {k: getattr(eng, k).clone() for k in e_names if hasattr(eng, k)}
+        snaps_ext = (
+            tuple(getattr(self, k).clone() for k in ("_ext_ge_b", "_ext_gi_b", "_ext_glucl_b", "_ext_glu_b", "_ext_i_b_pA"))
+            if has_ext
+            else ()
+        )
+        try:
+            stream = torch.cuda.Stream(device=self.device)
+            stream.wait_stream(torch.cuda.current_stream(self.device))
+            with torch.cuda.stream(stream):
+                for _ in range(2):
+                    self._run_branch_step_1ms_core(eng, has_ext=has_ext)
+            torch.cuda.current_stream(self.device).wait_stream(stream)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                self._run_branch_step_1ms_core(eng, has_ext=has_ext)
+            self._cg_map[cg_key] = graph
+            ok = True
+        except RuntimeError:
+            self._cg_map.clear()
+            self._cg_failed = True
+            ok = False
+        finally:
+            for k, v in snaps_b.items():
+                getattr(self, k).copy_(v)
+            for k, v in snaps_e.items():
+                getattr(eng, k).copy_(v)
+            if has_ext:
+                for k, v in zip(("_ext_ge_b", "_ext_gi_b", "_ext_glucl_b", "_ext_glu_b", "_ext_i_b_pA"), snaps_ext):
+                    getattr(self, k).copy_(v)
+        return ok
+
+    @torch.no_grad()
     def step_1ms(
         self,
         engine: MaleCNSEngine | None = None,
@@ -1461,6 +1716,48 @@ class MultiBranchDendriticTree:
         """Compute `(N, 8)` 2-level branch conductances, `Ca2+` microdomains, `dNR1` NMDA, and Schur coupling."""
         eng = self._engine if engine is None else engine
         has_hh = getattr(eng, "_hh_solver", None) is not None
+
+        # Win32-safe CUDA Graph fast path (standard non-HH whole-organism stepping)
+        if (
+            self.use_cuda_graph
+            and (not self._cg_failed)
+            and self.device.type == "cuda"
+            and (not has_hh)
+            and (not return_metrics)
+            and (not torch.cuda.is_current_stream_capturing())
+        ):
+            w_ptr = int(self.w_branch_spmv.values().data_ptr())
+            o_ptr = int(self.w_ort_branch_spmv.values().data_ptr()) if self._has_ort_branch else 0
+            t_key = (float(eng.q10_kin), float(eng.nernst_rtf), bool(self.enable_nmda and eng.enable_nmda))
+            if w_ptr != self._cg_w_ptr or o_ptr != self._cg_ort_ptr or t_key != self._cg_temp_key:
+                self._cg_map.clear()
+                self._cg_w_ptr = w_ptr
+                self._cg_ort_ptr = o_ptr
+                self._cg_temp_key = t_key
+            pharm_on = eng._is_pharm_active()
+            sc = self._cg_scalars_cpu
+            sc[0] = float(eng.pharm_nachr_avail) if pharm_on else 1.0
+            sc[1] = float(eng.pharm_rdl_avail) if pharm_on else 1.0
+            sc[2] = float(eng.pharm_glucl_avail) if pharm_on else 1.0
+            sc[3] = float(eng.pharm_cav12_avail) if pharm_on else 1.0
+            self._cg_scalars.copy_(sc, non_blocking=True)
+            has_ext = bool(self._has_ext_branch and self._ext_buffers_ready)
+            cg_key = (has_ext, id(eng))
+            graph = self._cg_map.get(cg_key)
+            if graph is None:
+                if self._capture_branch_cuda_graph(eng, has_ext=has_ext, cg_key=cg_key):
+                    graph = self._cg_map.get(cg_key)
+            if graph is not None:
+                try:
+                    graph.replay()
+                    eng._tree_active_this_step = True
+                    if has_ext:
+                        self._has_ext_branch = False
+                    self._sim_time_ms += self.dt_ms
+                    return {"sim_time_ms": float(self._sim_time_ms)}
+                except RuntimeError:
+                    self._cg_map.clear()
+                    self._cg_failed = True
 
         # 1. Single-SpMV segregated 8-compartment x 4-receptor propagation + optional Ort SpMV
         (

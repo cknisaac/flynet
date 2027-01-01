@@ -3770,7 +3770,13 @@ class MuJoCoFlyBodyPort:
             / 15.0
         )
         if self.enable_cs_feedback:
-            s_cs_comb = 0.55 * s_tr + 0.30 * s_fe + 2.0 * u_ul
+            # Damp rapid unloading burst when releasing back toward rest / during active extension
+            # so press release does not trigger a closed-loop stretch/unloading rebound double-tap.
+            t_ft_flx = self.muscle_torque_uNmm[:, 2]
+            t_ft_ext = self.muscle_torque_uNmm[:, 3]
+            ext_release = np.clip((t_ft_ext - t_ft_flx) / (np.abs(t_ft_ext) + np.abs(t_ft_flx) + 1.0), 0.0, 1.0)
+            ul_gain = np.where((ext_release > 0.15) | (forces_uN < 0.25 * self._cs_peak_force_6), 0.65, 1.35)
+            s_cs_comb = 0.55 * s_tr + 0.30 * s_fe + ul_gain * u_ul
             g[:, 7] = 1.95 * (s_cs_comb / (2.8 + s_cs_comb))
         else:
             g[:, 7] = 0.0

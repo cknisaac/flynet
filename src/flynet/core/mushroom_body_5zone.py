@@ -1430,8 +1430,13 @@ class MushroomBody5Zone(nn.Module):
             "t5": torch.empty(self.n_edges, dtype=dtype, device=dev),
             "b1": torch.empty(self.n_edges, dtype=torch.bool, device=dev),
         }
-        self._cg_scalars_cpu: torch.Tensor = torch.zeros(20, dtype=dtype, device="cpu")
-        self._cg_scalars: torch.Tensor = torch.zeros(20, dtype=dtype, device=dev)
+        self._cg_scalars_cpu: torch.Tensor = torch.zeros(31, dtype=dtype, device="cpu")
+        self._cg_scalars: torch.Tensor = torch.zeros(31, dtype=dtype, device=dev)
+        self._cg_atp_t: torch.Tensor = torch.ones((), dtype=dtype, device=dev)
+        self._cg_pdf_t: torch.Tensor = torch.full((), 0.60, dtype=dtype, device=dev)
+        self._cg_full_map: dict[tuple[bool, int], torch.cuda.CUDAGraph] = {}
+        self._cg_full_failed: bool = False
+        self._cg_full_ptrs: tuple[int, ...] = ()
         self._enable_cuda_graph: bool = (dev.type == "cuda") and (self.n_edges > 0)
         self._cuda_graph: torch.cuda.CUDAGraph | None = None
         self._cuda_graph_failed: bool = False
@@ -1660,6 +1665,309 @@ class MushroomBody5Zone(nn.Module):
         self.mult_buf.copy_((w_eff / self.w_init).clamp_min(0.0))
 
     @torch.no_grad()
+    def _run_mb_full_step_core(self, eng: Any, *, do_edge_update: bool, has_an_bg: bool) -> None:
+        """Full 1 ms MB pre-cascade + optional edge cascade + CSR push, safe for `torch.cuda.CUDAGraph`."""
+        dt = self.dt_s
+        p = self.params
+        cg_s = self._cg_scalars
+        p_cav12 = cg_s[20]
+        p_ca_rel = cg_s[21]
+        p_da_synth = cg_s[22]
+        p_nachr = cg_s[23]
+        p_5ht_bath = cg_s[24]
+        dope_camp = cg_s[25]
+        ecdysone_ltm_gain = cg_s[26]
+        e20_deg_factor = cg_s[27]
+        circ_mb = cg_s[28]
+        q_replay_use = cg_s[29]
+
+        atp_gate_t = self._cg_atp_t.clamp(0.0, 1.0)
+        r_pdf_t = self._cg_pdf_t.clamp(0.0, 1.2)
+        g_metab_t = atp_gate_t * cg_s[30]
+
+        gated_sp = eng.last_spikes
+        kc_sp = gated_sp.index_select(0, self.kc_global_i)
+        dan_sp = gated_sp.index_select(0, self.dan_global_i)
+
+        if self._dpm_l_idx_t.numel() > 0:
+            dpm_l_t = eng.graded_release.index_select(0, self._dpm_l_idx_t).mean()
+        else:
+            dpm_l_t = self._dpm_rel_buf.new_zeros(())
+        if self._dpm_r_idx_t.numel() > 0:
+            dpm_r_t = eng.graded_release.index_select(0, self._dpm_r_idx_t).mean()
+        else:
+            dpm_r_t = dpm_l_t
+        self._dpm_rel_buf[0] = dpm_l_t
+        self._dpm_rel_buf[1] = dpm_r_t
+        dpm_rel = self._dpm_rel_buf
+
+        self.kc_act_trace.mul_(self.q_kc_act).add_(kc_sp)
+        self.kc_machrb_trace.mul_(self.q_machrb).add_(kc_sp)
+        g_mb = torch.sparse.mm(self.w_machrb_csr, self.kc_machrb_trace.unsqueeze(1)).squeeze(1)
+        self.gk_machrb_kc.copy_(g_mb)
+        if hasattr(eng, "gk_machrb") and eng.gk_machrb.shape[0] == self.n_kc:
+            eng.gk_machrb.copy_((0.025 * g_mb).unsqueeze(1))
+        self.kc_ca_supp_factor.copy_(1.0 / (1.0 + float(p["k_machrb_ca"]) * g_mb))
+        self.kc_gio_camp_factor.copy_(1.0 / (1.0 + float(p["k_gio_camp"]) * g_mb))
+
+        da_sc = torch.mv(self.sz_mbon_pool, self.c_da_mbon).view(2, NUM_MB_COMPARTMENTS) if self.n_mbon > 0 else self._dpm_rel_buf.new_zeros((2, NUM_MB_COMPARTMENTS))
+        apl_d2_supp = 1.0 / (1.0 + float(p["apl_dop2r_supp"]) * (da_sc / (da_sc + 0.08)))
+        kc_act_lr = torch.stack((
+            (kc_sp * self._kc_l_mask_f).sum() / self._kc_l_cnt,
+            (kc_sp * self._kc_r_mask_f).sum() / self._kc_r_cnt,
+        ))
+        self.apl_zone_g[:, 0].mul_(self.q_apl_zone).add_(kc_act_lr, alpha=1.0 - self.q_apl_zone)
+        self.apl_zone_g[:, 1:].mul_(self.q_apl_zone).add_(kc_act_lr.unsqueeze(1) * apl_d2_supp, alpha=1.0 - self.q_apl_zone)
+        if self.apl_global_i.numel() > 0 and self.n_mbon > 0:
+            da_apl_hemi = da_sc.mean(dim=1).index_select(0, self._apl_side_lr_t)
+            gk_apl_d2 = torch.clamp(0.85 * (da_apl_hemi - 0.04).clamp_min(0.0), max=1.5)
+            eng._gk_extra_ext.index_add_(0, self.apl_global_i, gk_apl_d2.unsqueeze(1))
+
+        d1_loc = (self.c_da_kc * self.c_da_kc) / (self.c_da_kc * self.c_da_kc + float(p["ec50_d1_uM"]) ** 2)
+        d2_loc = self.c_da_kc / (self.c_da_kc + float(p["ec50_d2_uM"]))
+        zone_mod = self.zone_cable_att * (1.0 + 0.22 * d1_loc) / (1.0 + 0.18 * d2_loc)
+        if hasattr(eng, "v_siz_mV") and hasattr(eng, "v_th"):
+            kc_vs = eng.v_siz_mV.index_select(0, self.kc_global_i)
+            kc_vth = eng.v_th.squeeze(1).index_select(0, self.kc_global_i)
+            sub_ca = 0.12 * self.kc_is_ab_f * torch.clamp((kc_vs - (kc_vth - 1.5)) * (1.0 / 1.5), 0.0, 1.0)
+            kc_ca_drive = (kc_sp + sub_ca) * self.kc_ca_supp_factor
+        else:
+            kc_ca_drive = kc_sp * self.kc_ca_supp_factor
+        ca_in = (kc_ca_drive.unsqueeze(1) * zone_mod) * p_cav12
+        self.kc_zone_ca.mul_(self.q_ca).add_(ca_in)
+        diff_c = float(p["zone_axial_diff"])
+        if diff_c > 0.0:
+            self.kc_zone_ca.addmm_(self.kc_zone_ca, self.comp_axial_lap, alpha=diff_c).clamp_min_(0.0)
+        cam_up = self.kc_zone_cam + (1.0 - self.q_cam_on) * (self.kc_zone_ca - self.kc_zone_cam)
+        cam_dn = self.q_cam_off * self.kc_zone_cam + (1.0 - self.q_cam_off) * self.kc_zone_ca
+        self.kc_zone_cam.copy_(torch.where(self.kc_zone_ca > self.kc_zone_cam, cam_up, cam_dn))
+
+        u0 = float(p["da_u0"])
+        s_rel = dan_sp.clamp(0.0, 1.0)
+        u_next = (u0 + self.q_da_fac * (self.dan_u - u0) + u0 * (1.0 - self.dan_u) * s_rel).clamp(u0, 1.0)
+        self.dan_dop2r_trace.mul_(self.q_dop2r_girk).add_(dan_sp)
+        self.gk_dan_dop2r.copy_(torch.mv(self.w_dan_dan, self.dan_dop2r_trace))
+        if self.n_dan > 0:
+            eng._gk_extra_ext.index_add_(0, self.dan_global_i, self.gk_dan_dop2r.unsqueeze(1))
+
+        if self._has_w_kd and self.w_kd_csr is not None:
+            ach_ax_d = torch.sparse.mm(self.w_kd_csr, self.kc_act_trace.unsqueeze(1)).squeeze(1) * p_nachr
+            ax_sq = ach_ax_d * ach_ax_d
+            local_evoked = float(p["kc_dan_axo_local"]) * (ax_sq / (ax_sq + 0.09))
+            fac_axo = 1.0 + float(p["kc_dan_axo_fac"]) * ach_ax_d.clamp(0.0, 1.5)
+        else:
+            local_evoked = self._dpm_rel_buf.new_zeros(self.n_dan)
+            fac_axo = self._dpm_rel_buf.new_ones(self.n_dan)
+
+        autorec_brake = 1.0 / (1.0 + 0.35 * self.gk_dan_dop2r)
+        da_rel_scale = p_da_synth * p_ca_rel
+        release_d = (float(p["gamma_da_uM"]) * da_rel_scale) * u_next * self.dan_x * autorec_brake * (dan_sp * fac_axo + local_evoked)
+        x_next = (1.0 - self.q_da_rec * (1.0 - self.dan_x) - u_next * self.dan_x * s_rel).clamp(0.0, 1.0)
+        self.dan_u.copy_(u_next)
+        self.dan_x.copy_(x_next)
+
+        if self.n_dan > 0:
+            ppl1_cnt = self.dan_ppl1_mask.sum().clamp_min(1.0)
+            ppl1_inst_hz = (dan_sp * self.dan_ppl1_mask).sum() / (ppl1_cnt * dt)
+            self.ppl1_fast_hz.mul_(self.q_ppl1_fast).add_(ppl1_inst_hz, alpha=1.0 - self.q_ppl1_fast)
+            self.ppl1_slow_hz.mul_(self.q_ppl1_slow).add_(ppl1_inst_hz, alpha=1.0 - self.q_ppl1_slow)
+            pam_cnt = self.dan_pam_mask.sum().clamp_min(1.0)
+            pam_inst_hz = (dan_sp * self.dan_pam_mask).sum() / (pam_cnt * dt)
+            self.pam_fast_hz.mul_(self.q_ppl1_fast).add_(pam_inst_hz, alpha=1.0 - self.q_ppl1_fast)
+            pam_nonsoc_cnt = self.dan_pam_nonsoc_mask.sum().clamp_min(1.0)
+            pam_nonsoc_inst_hz = (dan_sp * self.dan_pam_nonsoc_mask).sum() / (pam_nonsoc_cnt * dt)
+            self.pam_nonsoc_fast_hz.mul_(self.q_mbon_rpe).add_(pam_nonsoc_inst_hz, alpha=1.0 - self.q_mbon_rpe)
+
+        inv_dt = 1.0 / dt
+        if self.soc_hub_global_i.numel() > 0:
+            self.soc_hub_rate_hz.mul_(self.q_mbon_rpe).add_(eng.last_spikes.index_select(0, self.soc_hub_global_i).mean() * inv_dt, alpha=1.0 - self.q_mbon_rpe)
+        if self.fbn_block_global_i.numel() > 0:
+            self.fbn_block_rate_hz.mul_(self.q_mbon_rpe).add_(eng.last_spikes.index_select(0, self.fbn_block_global_i).mean() * inv_dt, alpha=1.0 - self.q_mbon_rpe)
+        if self.fbn_omiss_ppl1_global_i.numel() > 0:
+            self.fbn_omiss_rate_hz.mul_(self.q_mbon_rpe).add_(eng.last_spikes.index_select(0, self.fbn_omiss_ppl1_global_i).mean() * inv_dt, alpha=1.0 - self.q_mbon_rpe)
+        if self.lhon_app_global_i.numel() > 0:
+            self.lhon_app_rate_hz.mul_(self.q_lhon_rate).add_(eng.last_spikes.index_select(0, self.lhon_app_global_i).mean() * inv_dt, alpha=1.0 - self.q_lhon_rate)
+        if self.lhon_avd_global_i.numel() > 0:
+            self.lhon_avd_rate_hz.mul_(self.q_lhon_rate).add_(eng.last_spikes.index_select(0, self.lhon_avd_global_i).mean() * inv_dt, alpha=1.0 - self.q_lhon_rate)
+
+        if self.n_mbon > 0 and self.n_dan > 0:
+            mbon_sp = eng.last_spikes.index_select(0, self.mbon_global_i)
+            self.mbon_rate_hz.mul_(self.q_mbon_rpe).add_(mbon_sp * inv_dt, alpha=1.0 - self.q_mbon_rpe)
+            self.mbon_base_hz.mul_(0.9998).add_(self.mbon_rate_hz, alpha=0.0002)
+            if self.mbon11_loc.numel() > 0:
+                r11_l = self.mbon_rate_hz.index_select(0, self.mbon11_l_loc).mean() if self._has_mbon11_l else self.mbon_rate_hz.index_select(0, self.mbon11_loc).mean()
+                r11_r = self.mbon_rate_hz.index_select(0, self.mbon11_r_loc).mean() if self._has_mbon11_r else r11_l
+                self.mvp2_rate_lr_hz[0] = r11_l
+                self.mvp2_rate_lr_hz[1] = r11_r
+                self.mvp2_shunt_mbon.zero_()
+                da_b11 = self.da_base_mbon.index_select(0, self.mbon11_loc)
+                da_f11 = self.c_da_mbon.index_select(0, self.mbon11_loc)
+                da_eff11 = torch.maximum(da_b11, float(p["mvp2_dop2r_fast_mix"]) * da_f11)
+                gk_d2_mvp2 = float(p["mvp2_dop2r_gk_max_ns"]) * (da_eff11 / (da_eff11 + 0.06))
+                eng._gk_extra_ext.index_add_(0, self.mbon11_global_i, gk_d2_mvp2.unsqueeze(1))
+            if self.mbon12_loc.numel() > 0:
+                r12_l = self.mbon_rate_hz.index_select(0, self.mbon12_l_loc).mean() if self._has_mbon12_l else self.mbon_rate_hz.index_select(0, self.mbon12_loc).mean()
+                r12_r = self.mbon_rate_hz.index_select(0, self.mbon12_r_loc).mean() if self._has_mbon12_r else r12_l
+                self.mbon12_recon_lr[0] = torch.clamp(r12_l / 18.0, 0.02, 1.5)
+                self.mbon12_recon_lr[1] = torch.clamp(r12_r / 18.0, 0.02, 1.5)
+            r_app = self.mbon_rate_hz.index_select(0, self.mbon_app_loc).mean() if self.mbon_app_loc.numel() else mbon_sp.new_zeros(())
+            r_avd = self.mbon_rate_hz.index_select(0, self.mbon_avd_loc).mean() if self.mbon_avd_loc.numel() else mbon_sp.new_zeros(())
+            self.mbon_app_rate_hz.copy_(r_app.reshape(1))
+            self.mbon_avd_rate_hz.copy_(r_avd.reshape(1))
+            v_app_inst = torch.clamp((r_app - r_avd - 1.1) / 6.5, 0.0, 1.5)
+            v_avd_inst = torch.clamp((r_avd - r_app - 1.1) / 6.5, 0.0, 1.5)
+            self.v_app_fast.mul_(self.q_v_fast).add_(v_app_inst, alpha=1.0 - self.q_v_fast)
+            self.v_app_slow.mul_(self.q_v_slow).add_(v_app_inst, alpha=1.0 - self.q_v_slow)
+            self.v_avd_fast.mul_(self.q_v_fast).add_(v_avd_inst, alpha=1.0 - self.q_v_fast)
+            self.v_avd_slow.mul_(self.q_v_slow).add_(v_avd_inst, alpha=1.0 - self.q_v_slow)
+            self.v_app_block.zero_()
+            self.v_avd_block.zero_()
+            self.dan_rpe_brake.fill_(1.0)
+            if has_an_bg and self.n_dan > 0:
+                eng._ext_ge.index_add_(0, self.dan_global_i, (0.22 * eng.an_broadcast_gains[2]).expand(self.n_dan).unsqueeze(1))
+
+        k_diff = float(p["ddat_k_diff_s"])
+        j_da_m = torch.mv(self.w_dan_mbon, release_d)
+        v_ddat_m = self.mbon_ddat_vmax * self.c_da_mbon / (self.mbon_ddat_km + self.c_da_mbon)
+        clr_m = (v_ddat_m + k_diff * self.c_da_mbon) * dt
+        self.c_da_mbon.add_(j_da_m).sub_(clr_m).clamp_min_(0.0)
+
+        j_da_k_15c = torch.sparse.mm(self.w_dan_kc_15c_csr, release_d.unsqueeze(1)).view(self.n_kc, NUM_MB_COMPARTMENTS)
+        v_ddat_k = self.kc_ddat_vmax * self.c_da_kc / (self.kc_ddat_km + self.c_da_kc)
+        clr_k = (v_ddat_k + k_diff * self.c_da_kc) * dt
+        self.c_da_kc.add_(j_da_k_15c).sub_(clr_k).clamp_min_(0.0)
+
+        self._da_base_m_prev.copy_(self.da_base_mbon)
+        self._da_base_k_prev.copy_(self.da_base_kc)
+        self.da_base_mbon.mul_(self.q_da_base).add_(self.c_da_mbon, alpha=1.0 - self.q_da_base)
+        self.da_base_kc.mul_(self.q_da_base).add_(self.c_da_kc, alpha=1.0 - self.q_da_base)
+
+        k_d2r = float(p["k_dop2r_ec50_uM"])
+        self.dop2r_tonic_mbon.copy_(self._da_base_m_prev / (self._da_base_m_prev + k_d2r))
+        k_surp = float(p["k_surp_uM"])
+        da_surp = (self.c_da_mbon - self._da_base_m_prev).abs()
+        self.recall_gate_mbon.copy_(k_surp / (k_surp + da_surp))
+
+        rcam_15 = self.kc_zone_cam / (self.kc_zone_cam + 0.35)
+        da_sq = self.c_da_kc * self.c_da_kc
+        d1_15 = da_sq / (da_sq + float(p["ec50_d1_uM"]) ** 2)
+        i_trial_kc = (rcam_15 * d1_15).max(dim=1).values
+        self.kc_replay_tag.mul_(q_replay_use).add_(i_trial_kc * (1.0 - self.kc_replay_tag), alpha=min(1.0, 1.8 * dt)).clamp_(0.0, 1.0)
+
+        ras_tgt = i_trial_kc / (i_trial_kc + 0.10)
+        ras_up = self.kc_csw_pre * self.q_csw_pre_on + ras_tgt * (1.0 - self.q_csw_pre_on)
+        ras_dn = self.kc_csw_pre * self.q_csw_pre
+        self.kc_csw_pre.copy_(torch.where(ras_tgt > self.kc_csw_pre, ras_up, ras_dn))
+
+        des_tgt = i_trial_kc / (i_trial_kc + 0.004)
+        des_up = self.kc_csw_desens * self.q_csw_desens_on + des_tgt * (1.0 - self.q_csw_desens_on)
+        des_dn = self.kc_csw_desens * self.q_csw_desens_off
+        self.kc_csw_desens.copy_(torch.where(des_tgt > self.kc_csw_desens, des_up, des_dn))
+
+        csw_phosphatase_gate = 1.0 / (1.0 + float(p["csw_massed_supp"]) * (i_trial_kc * i_trial_kc))
+        csw_fresh = torch.sigmoid((0.54 - self.kc_csw_desens) / 0.035)
+        erk_target = 2.35 * self.kc_csw_pre * csw_phosphatase_gate * csw_fresh
+        self.kc_perk.mul_(self.q_erk).add_(erk_target, alpha=1.0 - self.q_erk)
+
+        perk_wave = torch.clamp(self.kc_perk - 0.10, min=0.0, max=0.28) * csw_phosphatase_gate * self.kc_is_orb2_f
+        creb_gain_eff = (
+            float(p["creb_gain_s"])
+            * self._ltm_rate_scale
+            * (0.55 + 0.75 * r_pdf_t)
+            * ecdysone_ltm_gain
+            * (0.15 + 0.85 * g_metab_t)
+        )
+        self.kc_creb.mul_(self.q_creb).add_(perk_wave * (creb_gain_eff * dt))
+        creb_exc = torch.clamp(self.kc_creb - float(p["creb_spaced_thresh"]), min=0.0)
+        creb_4 = (creb_exc * creb_exc) ** 2
+        spaced_raw = creb_4 / (creb_4 + 0.12 ** 4)
+        spaced_orb2a = spaced_raw * g_metab_t
+        basal_seed = float(p["basal_orb2a_seed"])
+        orb2a_target = torch.clamp(basal_seed + (1.0 - basal_seed) * spaced_orb2a * ecdysone_ltm_gain, 0.0, 1.0)
+        self.kc_orb2a_seed.copy_(torch.maximum(self.kc_orb2a_seed * self.q_creb, orb2a_target))
+
+        mean_spaced_t = (spaced_raw * self.kc_is_orb2_f).max() if self.n_kc > 0 else self.kc_zone_cam.new_zeros(())
+        if self.n_dan > 0:
+            mp1_cnt = self.dan_mp1_mask.sum().clamp_min(1.0)
+            mp1_hz_t = (self.dan_rate_hz * self.dan_mp1_mask).sum() / mp1_cnt
+            mp1_act_t = torch.clamp((mp1_hz_t - 4.0) / 14.0, 0.0, 1.0)
+        else:
+            mp1_act_t = self.kc_zone_cam.new_zeros(())
+        self._mp1_osc_gate_t.copy_(mean_spaced_t * mp1_act_t * g_metab_t)
+
+        inst_hz = dan_sp / dt
+        self.dan_rate_hz.mul_(self.q_dan_rate).add_(inst_hz, alpha=1.0 - self.q_dan_rate)
+        exc_hz = (self.dan_rate_hz - float(p["dan_r_base_hz"])).clamp_min(0.0) * self.dan_nos_mask
+        self.dan_nos.mul_(self.q_nos).add_(exc_hz, alpha=1.0 - self.q_nos)
+        no_drive_d = self.dan_nos / (float(p["k_no_half_hz"]) + self.dan_nos)
+        no_drive_m = torch.mv(self.w_dan_mbon, no_drive_d)
+        self.cgmp_mbon.mul_(self.q_cgmp).add_(no_drive_m, alpha=1.0 - self.q_cgmp)
+
+        dpm_h = float(p["dpm_grade_half"])
+        dpm_drv = dpm_rel / (dpm_rel + dpm_h)
+        self.dpm_5ht.mul_(self.q_dpm_5ht).add_(dpm_drv, alpha=1.0 - self.q_dpm_5ht)
+        self.dpm_amn.mul_(self.q_dpm_amn).add_(dpm_drv, alpha=1.0 - self.q_dpm_amn)
+        self._dpm_5ht_eff.copy_(self.dpm_5ht + p_5ht_bath)
+
+        if do_edge_update:
+            cg_s[0].copy_(atp_gate_t)
+            cg_s[2].copy_(float(p["k_rut"]) * circ_mb * dope_camp)
+            cg_s[3].copy_(self.k_orb2_deg * torch.clamp(1.30 - 0.50 * r_pdf_t, 0.65, 1.35) * e20_deg_factor)
+            cg_s[17].copy_(g_metab_t)
+            self._run_edge_cascade_eager()
+            eng.apply_kc_mbon_multipliers(self.mult_buf)
+
+    @torch.no_grad()
+    def _capture_mb_full_cuda_graph(self, eng: Any, cg_key: tuple[bool, int], *, has_an_bg: bool) -> bool:
+        do_edge_update, _ = cg_key
+        snaps = {k: getattr(self, k).clone() for k in self._DYNAMIC_BUFFER_NAMES}
+        snaps_extra = (
+            self._da_base_m_prev.clone(),
+            self._da_base_k_prev.clone(),
+            self._dpm_5ht_eff.clone(),
+            self._dpm_rel_buf.clone(),
+            self._mp1_osc_gate_t.clone(),
+        )
+        snaps_eng: dict[str, torch.Tensor] = {}
+        for en in ("gk_machrb", "_ext_ge", "_gk_extra_ext"):
+            if hasattr(eng, en):
+                snaps_eng[en] = getattr(eng, en).clone()
+        snap_w_tri = eng.w_tri_gpu.values().index_select(0, eng.km_csr_pos).clone() if (do_edge_update and hasattr(eng, "km_csr_pos") and eng.km_csr_pos.numel() > 0) else None
+        dt_tree = getattr(eng, "_dendrite_tree", None)
+        snap_tree_vals = dt_tree.w_branch_spmv.values().clone() if (do_edge_update and dt_tree is not None) else None
+        try:
+            stream = torch.cuda.Stream(device=self.edge_w.device)
+            stream.wait_stream(torch.cuda.current_stream(self.edge_w.device))
+            with torch.cuda.stream(stream):
+                for _ in range(2):
+                    self._run_mb_full_step_core(eng, do_edge_update=do_edge_update, has_an_bg=has_an_bg)
+            torch.cuda.current_stream(self.edge_w.device).wait_stream(stream)
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g):
+                self._run_mb_full_step_core(eng, do_edge_update=do_edge_update, has_an_bg=has_an_bg)
+            self._cg_full_map[cg_key] = g
+            ok = True
+        except RuntimeError:
+            self._cg_full_map.clear()
+            self._cg_full_failed = True
+            ok = False
+        finally:
+            for k, v in snaps.items():
+                getattr(self, k).copy_(v)
+            self._da_base_m_prev.copy_(snaps_extra[0])
+            self._da_base_k_prev.copy_(snaps_extra[1])
+            self._dpm_5ht_eff.copy_(snaps_extra[2])
+            self._dpm_rel_buf.copy_(snaps_extra[3])
+            self._mp1_osc_gate_t.copy_(snaps_extra[4])
+            for en, v in snaps_eng.items():
+                getattr(eng, en).copy_(v)
+            if snap_w_tri is not None:
+                eng.w_tri_gpu.values().index_copy_(0, eng.km_csr_pos, snap_w_tri)
+            if snap_tree_vals is not None and dt_tree is not None:
+                dt_tree.w_branch_spmv.values().copy_(snap_tree_vals)
+        return ok
+
+    @torch.no_grad()
     def step_1ms(
         self,
         engine: Any = None,
@@ -1670,12 +1978,14 @@ class MushroomBody5Zone(nn.Module):
         da_mbon_override: torch.Tensor | None = None,
         dpm_5ht_override: torch.Tensor | None = None,
         atp_ltm_gate: float = 1.0,
+        atp_ltm_gate_t: torch.Tensor | None = None,
         mbon12_gate_override: float | None = None,
         sleep_stage: int = 0,
         replay_ripple_wave: float = 0.0,
         zt_hour: float | None = None,
         clock_amp: float = 0.0,
         pdf_occ: float = 0.60,
+        pdf_occ_t: torch.Tensor | None = None,
         ecdysone_20e: float = 0.12,
         hunger_drive: float | None = None,
         dnpf_level: float | None = None,
@@ -1689,6 +1999,133 @@ class MushroomBody5Zone(nn.Module):
         dev = self.edge_w.device
         dt = self.dt_s
         p = self.params
+
+        # Full-step Win32-safe CUDA Graph fast path (eliminates ~140 eager pre-cascade kernels/ms + D2H syncs!)
+        if (
+            self._enable_cuda_graph
+            and (not self._cg_full_failed)
+            and dev.type == "cuda"
+            and eng is not None
+            and kc_spikes is None
+            and dan_spikes is None
+            and dpm_release is None
+            and da_mbon_override is None
+            and dpm_5ht_override is None
+            and mbon12_gate_override is None
+            and (not bool(getattr(eng, "_has_ext_presyn_block", False)))
+            and (not torch.cuda.is_current_stream_capturing())
+        ):
+            is_ph_fn = getattr(eng, "_is_pharm_active", None)
+            pharm_on = bool(is_ph_fn()) if callable(is_ph_fn) else bool(getattr(eng, "_pharm_active", False))
+            e20_f = float(ecdysone_20e)
+            if abs(e20_f - 0.12) <= 1e-9:
+                dope_camp = 1.0
+                ecdysone_ltm_gain = 1.0
+                e20_deg_factor = 1.0
+            else:
+                e20_exc = max(0.0, min(1.0, (e20_f - 0.12) / 0.88))
+                dope_camp = 1.0 + 0.25 * e20_exc
+                ecdysone_ltm_gain = max(0.65, min(1.85, 1.0 + 0.85 * (e20_f - 0.12) / 0.88))
+                e20_deg_factor = 1.0 - 0.15 * e20_exc
+            if zt_hour is not None and clock_amp > 1e-4:
+                d_zt = ((float(zt_hour) - 15.0 + 12.0) % 24.0) - 12.0
+                circ_mb = 0.74 + 0.58 * max(0.0, min(1.0, float(clock_amp))) * math.exp(-(d_zt * d_zt) / (2.0 * 3.8 * 3.8))
+            else:
+                circ_mb = 1.0
+            self._step_counter += 1
+            k_upd = max(1, int(self.edge_update_interval_ms))
+            do_edge_update = (k_upd <= 1) or ((self._step_counter % k_upd) == 0)
+            sc = self._cg_scalars_cpu
+            sc[0] = max(0.0, min(1.0, float(atp_ltm_gate)))
+            sc[1] = (3.2 * max(0.0, float(replay_ripple_wave))) if int(sleep_stage) == 3 else 0.0
+            sc[2] = float(p["k_rut"]) * circ_mb * dope_camp
+            sc[3] = self.k_orb2_deg * max(0.65, min(1.35, 1.30 - 0.50 * max(0.0, min(1.2, float(pdf_occ))))) * e20_deg_factor
+            sc[4] = dt * float(k_upd)
+            sc[5] = self.q_d1_des ** k_upd if k_upd > 1 else self.q_d1_des
+            sc[6] = self.q_occ_on ** k_upd if k_upd > 1 else self.q_occ_on
+            sc[7] = self.q_occ_off ** k_upd if k_upd > 1 else self.q_occ_off
+            sc[8] = self.q_efwd ** k_upd if k_upd > 1 else self.q_efwd
+            sc[9] = -(self.dt_ms * float(k_upd)) / float(p["tau_etrace_ms"])
+            sc[10] = self.q_camp ** k_upd if k_upd > 1 else self.q_camp
+            sc[11] = self.q_gq_up ** k_upd if k_upd > 1 else self.q_gq_up
+            sc[12] = self.q_gq_dn ** k_upd if k_upd > 1 else self.q_gq_dn
+            sc[13] = self.q_ip3_up ** k_upd if k_upd > 1 else self.q_ip3_up
+            sc[14] = self.q_ip3_dn ** k_upd if k_upd > 1 else self.q_ip3_dn
+            sc[15] = self.q_rac1 ** k_upd if k_upd > 1 else self.q_rac1
+            sc[16] = self.q_lab ** k_upd if k_upd > 1 else self.q_lab
+            if energy_reserve is None:
+                starve_factor = 1.0
+            else:
+                e_half = float(p["starve_ltm_e_half"])
+                e_slope = max(1e-6, float(p["starve_ltm_e_slope"]))
+                z_e = max(-40.0, min(40.0, (float(energy_reserve) - e_half) / e_slope))
+                starve_factor = 1.0 / (1.0 + math.exp(-z_e))
+            if energy_reserve is None and dnpf_level is None:
+                g_ap = 1.0
+                g_m = 1.0
+            else:
+                s_slp = 1.0 if int(sleep_stage) >= 1 else 0.0
+                rip_f = max(0.0, float(replay_ripple_wave))
+                if energy_reserve is not None:
+                    f_fed = max(0.0, min(1.0, (float(energy_reserve) - 0.35) / 0.25))
+                else:
+                    f_fed = 1.0 - max(0.0, min(1.0, float(dnpf_level)))
+                npf_c = max(0.0, min(1.0, float(dnpf_level))) if dnpf_level is not None else (1.0 - f_fed)
+                g_ap = f_fed * (0.10 + 1.90 * s_slp * (1.0 + 0.8 * rip_f)) + 0.15 * (1.0 - f_fed)
+                g_m = 0.10 + 2.20 * npf_c * (1.0 - 0.70 * f_fed) + 0.45 * s_slp * (1.0 - npf_c)
+            sc[17] = sc[0] * starve_factor
+            sc[18] = g_ap
+            sc[19] = g_m
+            sc[30] = starve_factor
+            sc[20] = float(getattr(eng, "pharm_cav12_avail", 1.0)) if pharm_on else 1.0
+            sc[21] = float(getattr(eng, "pharm_ca_rel_avail", 1.0)) if pharm_on else 1.0
+            sc[22] = float(getattr(eng, "pharm_da_synth_scale", 1.0)) if pharm_on else 1.0
+            sc[23] = float(getattr(eng, "pharm_nachr_avail", 1.0)) if pharm_on else 1.0
+            sc[24] = max(0.0, float(getattr(eng, "pharm_5ht_bath", 0.0))) if pharm_on else 0.0
+            sc[25] = dope_camp
+            sc[26] = ecdysone_ltm_gain
+            sc[27] = e20_deg_factor
+            sc[28] = circ_mb
+            sc[29] = 1.0 if int(sleep_stage) == 3 else self.q_replay_tag
+            self._cg_scalars.copy_(sc, non_blocking=True)
+            if atp_ltm_gate_t is not None:
+                self._cg_atp_t.copy_(atp_ltm_gate_t.reshape(()).to(device=dev, dtype=torch.float32))
+            else:
+                self._cg_atp_t.fill_(float(sc[0]))
+            if pdf_occ_t is not None:
+                self._cg_pdf_t.copy_(pdf_occ_t.reshape(()).to(device=dev, dtype=torch.float32))
+            else:
+                self._cg_pdf_t.fill_(max(0.0, min(1.2, float(pdf_occ))))
+            an_bg = getattr(eng, "an_broadcast_gains", None)
+            has_an_bg = bool(an_bg is not None and an_bg.numel() >= 3)
+            ptrs = self._cascade_tensor_ptrs() + (int(eng.w_tri_gpu.values().data_ptr()), int(eng._ext_ge.data_ptr()), int(eng._gk_extra_ext.data_ptr()))
+            if ptrs != self._cg_full_ptrs:
+                self._cg_full_map.clear()
+                self._cg_full_ptrs = ptrs
+            cg_key = (do_edge_update, id(eng))
+            g_full = self._cg_full_map.get(cg_key)
+            if g_full is None:
+                if self._capture_mb_full_cuda_graph(eng, cg_key, has_an_bg=has_an_bg):
+                    g_full = self._cg_full_map.get(cg_key)
+            if g_full is not None:
+                try:
+                    g_full.replay()
+                    if hasattr(eng, "gk_machrb") and eng.gk_machrb.shape[0] == self.n_kc:
+                        eng.enable_machrb = True
+                    if self.n_dan > 0 or (self.apl_global_i.numel() > 0 and self.n_mbon > 0) or (self.n_mbon > 0 and self.mbon11_loc.numel() > 0):
+                        eng._has_gk_ext = True
+                    if has_an_bg and self.n_mbon > 0 and self.n_dan > 0:
+                        eng._has_ext_input = True
+                    return self.mult_buf
+                except RuntimeError:
+                    self._cg_full_map.clear()
+                    self._cg_full_failed = True
+            self._step_counter -= 1
+
+        if atp_ltm_gate_t is not None:
+            atp_ltm_gate = float(atp_ltm_gate_t.item())
+        if pdf_occ_t is not None:
+            pdf_occ = float(pdf_occ_t.item())
 
         gated_sp = eng.presyn_gated_spikes_1d() if (eng is not None and hasattr(eng, "presyn_gated_spikes_1d")) else (eng.last_spikes if eng is not None else None)
         if kc_spikes is None:

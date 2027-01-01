@@ -687,4 +687,201 @@ def test_vision_cudagraph_eager_parity_and_preblur() -> None:
     assert float((eng_cg._ext_ge - eng_eg._ext_ge).abs().max().item()) < 1e-5
 
 
+def test_engine_and_dendrites_cudagraph_eager_parity() -> None:
+    """Win32-safe CUDAGraph parity for MaleCNSEngine + MultiBranchDendriticTree across OU noise, drugs & homeostasis."""
+    if not torch.cuda.is_available():
+        return
+    from flynet.core.dendritic_3d_cables import MultiBranchDendriticTree
+
+    eng_cg = MaleCNSEngine(preset="lite_6k", device="cuda", enable_ou_noise=True, enable_siz_homeostasis=True, seed=42)
+    eng_eg = MaleCNSEngine(preset="lite_6k", device="cuda", enable_ou_noise=True, enable_siz_homeostasis=True, seed=42)
+    dt_cg = MultiBranchDendriticTree(eng_cg)
+    dt_eg = MultiBranchDendriticTree(eng_eg)
+    eng_cg.use_cuda_graph = True
+    dt_cg.use_cuda_graph = True
+    eng_eg.use_cuda_graph = False
+    dt_eg.use_cuda_graph = False
+
+    idx_stim = torch.arange(0, 64, dtype=torch.long, device="cuda")
+    for t in range(55):
+        if t == 15:
+            eng_cg.pharm_rdl_avail = 0.35
+            eng_eg.pharm_rdl_avail = 0.35
+            eng_cg.pharm_oa_bath = 0.20
+            eng_eg.pharm_oa_bath = 0.20
+            eng_cg._pharm_active = True
+            eng_eg._pharm_active = True
+        if t % 3 == 0:
+            eng_cg.add_external_conductance(idx_stim, g_exc_nS=2.5, g_inh_nS=0.4)
+            eng_eg.add_external_conductance(idx_stim, g_exc_nS=2.5, g_inh_nS=0.4)
+        dt_cg.step_1ms(eng_cg, return_metrics=False)
+        dt_eg.step_1ms(eng_eg, return_metrics=False)
+        eng_cg.step_1ms()
+        eng_eg.step_1ms()
+
+    torch.cuda.synchronize()
+    assert len(eng_cg._cg_map) >= 1 and (not eng_cg._cg_failed), "Expected engine CUDAGraph capture!"
+    assert len(dt_cg._cg_map) >= 1 and (not dt_cg._cg_failed), "Expected dendrite CUDAGraph capture!"
+    for name, a, b in [
+        ("v_dend_mV", eng_cg.v_dend_mV, eng_eg.v_dend_mV),
+        ("v_siz_mV", eng_cg.v_siz_mV, eng_eg.v_siz_mV),
+        ("last_spikes", eng_cg.last_spikes, eng_eg.last_spikes),
+        ("v_branch_mV", dt_cg.v_branch_mV, dt_eg.v_branch_mV),
+        ("ca_branch", dt_cg.ca_branch, dt_eg.ca_branch),
+    ]:
+        err = float((a - b).abs().max().item())
+        tol = 0.0 if name == "last_spikes" else 5e-5  # <= ~10 float32 ULPs at -60 mV (rel < 8e-7) from atomic index_add_ order
+        assert err <= tol, f"Engine/Dendrite CUDAGraph vs eager mismatch on {name}: max_err={err}"
+
+
+def test_mb_and_pan_plasticity_cudagraph_eager_parity() -> None:
+    """Win32-safe full-step CUDAGraph parity for MushroomBody5Zone + PanCNSPlasticity (incl. LAL->DN & babble)."""
+    if not torch.cuda.is_available():
+        return
+    from flynet.core.mushroom_body_5zone import MushroomBody5Zone
+    from flynet.core.pan_cns_plasticity import PanCNSPlasticity
+
+    eng_cg = MaleCNSEngine(preset="lite_6k", device="cuda", enable_ou_noise=True, seed=42)
+    eng_eg = MaleCNSEngine(preset="lite_6k", device="cuda", enable_ou_noise=True, seed=42)
+    mb_cg = MushroomBody5Zone(eng_cg)
+    mb_eg = MushroomBody5Zone(eng_eg)
+    pan_cg = PanCNSPlasticity(eng_cg)
+    pan_eg = PanCNSPlasticity(eng_eg)
+
+    for p in (pan_cg, pan_eg):
+        p.enable_lal_dn_plasticity = True
+        p.enable_opponent_z_wait = True
+        p.exploration_babble_ns = 0.35
+
+    mb_cg._enable_cuda_graph = True
+    pan_cg.use_cuda_graph = True
+    mb_eg._enable_cuda_graph = False
+    pan_eg.use_cuda_graph = False
+
+    idx_kc = torch.as_tensor(eng_cg.resolve_indices("KC")[:32], dtype=torch.long, device="cuda")
+    idx_pam = torch.as_tensor(eng_cg.resolve_indices("PAM")[:16], dtype=torch.long, device="cuda")
+    idx_ppl = torch.as_tensor(eng_cg.resolve_indices("PPL1")[:8], dtype=torch.long, device="cuda")
+
+    for t in range(25):
+        if idx_kc.numel() > 0:
+            eng_cg.add_external_conductance(idx_kc, g_exc_nS=4.5)
+            eng_eg.add_external_conductance(idx_kc, g_exc_nS=4.5)
+        if t < 12 and idx_pam.numel() > 0:
+            eng_cg.add_external_conductance(idx_pam, g_exc_nS=5.0)
+            eng_eg.add_external_conductance(idx_pam, g_exc_nS=5.0)
+        if t >= 12 and idx_ppl.numel() > 0:
+            eng_cg.add_external_conductance(idx_ppl, g_exc_nS=5.0)
+            eng_eg.add_external_conductance(idx_ppl, g_exc_nS=5.0)
+        eng_cg.step_1ms()
+        eng_eg.step_1ms()
+        atp_cg = torch.tensor(0.95, dtype=torch.float32, device="cuda")
+        pdf_cg = torch.tensor(0.65, dtype=torch.float32, device="cuda")
+        mb_cg.step_1ms(eng_cg, atp_ltm_gate_t=atp_cg, pdf_occ_t=pdf_cg, energy_reserve=0.46, dnpf_level=0.35)
+        mb_eg.step_1ms(eng_eg, atp_ltm_gate=0.95, pdf_occ=0.65, energy_reserve=0.46, dnpf_level=0.35)
+        ka_cg = mb_cg.c_da_kc.max(dim=1).values
+        ka_eg = mb_eg.c_da_kc.max(dim=1).values
+        pan_cg.step_1ms(eng_cg, sugar_input=(0.6 if t < 12 else 0.0), ka_local_da=ka_cg, return_metrics=False)
+        pan_eg.step_1ms(eng_eg, sugar_input=(0.6 if t < 12 else 0.0), ka_local_da=ka_eg, return_metrics=False)
+
+    torch.cuda.synchronize()
+    assert len(mb_cg._cg_full_map) >= 1 and (not mb_cg._cg_full_failed), "Expected MB full-step CUDAGraph!"
+    assert len(pan_cg._cg_step_map) >= 1 and (not pan_cg._cg_failed), "Expected PanCNS CUDAGraph!"
+    for name, a, b in [
+        ("mb.mult_buf", mb_cg.mult_buf, mb_eg.mult_buf),
+        ("pan.lal_mult", pan_cg.lal_mult, pan_eg.lal_mult),
+        ("pan.op_mult", pan_cg.op_mult, pan_eg.op_mult),
+        ("pan.fbi_mult", pan_cg.fbi_mult, pan_eg.fbi_mult),
+        ("eng.v_dend_mV", eng_cg.v_dend_mV, eng_eg.v_dend_mV),
+        ("eng.last_spikes", eng_cg.last_spikes, eng_eg.last_spikes),
+    ]:
+        if a.numel() == 0:
+            continue
+        err = float((a - b).abs().max().item())
+        if name == "eng.last_spikes":
+            tol = 0.0
+        elif name == "eng.v_dend_mV":
+            tol = 1e-4  # <= ~1.6e-6 rel at -60 mV from CUDA atomic index_add_ order across 25 steps
+        else:
+            tol = 1e-5
+        assert err <= tol, f"MB/PanCNS CUDAGraph vs eager mismatch on {name}: max_err={err}"
+
+
+def test_pan_cns_4_quadrant_opponent_credit_assignment_and_jump_arc() -> None:
+    """Verify 4-quadrant opponent learning (Jump+Sugar LTP, Jump+Pain LTD, Wait+Sugar LTD, Wait+Pain LTP) + 450 ms jump arc."""
+    from flynet.core.pan_cns_plasticity import PanCNSPlasticity
+
+    eng = MaleCNSEngine(preset="lite_6k", device="cpu", seed=7)
+    pan = PanCNSPlasticity(eng)
+    pan.enable_lal_dn_plasticity = True
+    pan.enable_opponent_z_wait = True
+    assert pan.params["reaff_elig_tau_ms"] == pytest.approx(450.0)
+    if pan.n_lal_edges == 0:
+        return
+
+    def _run_quadrant(*, acted: bool, reward: float) -> float:
+        pan.reset_state(reset_weights=True)
+        pan.lal_e_pre.fill_(25.0)
+        if acted:
+            pan.lal_z_act.fill_(0.60)
+            pan.lal_reaff_post.zero_()  # Simulates landing at ~420 ms when fast 85 ms reaff_post decayed to 0!
+        else:
+            pan.lal_z_act.zero_()
+            pan.lal_reaff_post.zero_()
+        before = float(pan.lal_mult.mean().item())
+        pan._apply_circuit_updates(eng, valence_override=reward, ka_local_da=None)
+        return float(pan.lal_mult.mean().item()) - before
+
+    d_jump_sugar = _run_quadrant(acted=True, reward=+0.8)
+    d_jump_pain = _run_quadrant(acted=True, reward=-0.8)
+    d_wait_sugar = _run_quadrant(acted=False, reward=+0.8)
+    d_wait_pain = _run_quadrant(acted=False, reward=-0.8)
+
+    assert d_jump_sugar > 0.0, f"Jump+Sugar should potentiate, got {d_jump_sugar}"
+    assert d_jump_pain < 0.0, f"Jump+Pain should depress, got {d_jump_pain}"
+    assert d_wait_sugar < 0.0, f"Wait+Sugar should depress, got {d_wait_sugar}"
+    assert d_wait_pain > 0.0, f"Wait+Pain should sensitize escape (LTP), got {d_wait_pain}"
+
+
+def test_glia_full_cudagraph_eager_parity() -> None:
+    """Verify unified full-step glia CUDAGraph matches eager routing (incl. _auto_dend_mask/_auto_siz_mask) to < 1e-6."""
+    import torch
+    from flynet.core.glia_metabolism_sleep import GliaMetabolismSleepEngine
+
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA unavailable")
+
+    eng_cg = MaleCNSEngine(preset="fast_75k", device="cuda", seed=19)
+    eng_eg = MaleCNSEngine(preset="fast_75k", device="cuda", seed=19)
+    glia_cg = GliaMetabolismSleepEngine(eng_cg)
+    glia_eg = GliaMetabolismSleepEngine(eng_eg)
+    glia_cg._cg_disabled = False
+    glia_eg._cg_disabled = True
+
+    idx_stim = torch.as_tensor(eng_cg.resolve_indices("KC")[:64], dtype=torch.long, device="cuda")
+    for t in range(20):
+        if idx_stim.numel() > 0:
+            eng_cg.add_external_conductance(idx_stim, g_exc_nS=4.0)
+            eng_eg.add_external_conductance(idx_stim, g_exc_nS=4.0)
+        glia_cg.step_1ms(eng_cg, return_metrics=False)
+        glia_eg.step_1ms(eng_eg, return_metrics=False)
+        eng_cg.step_1ms()
+        eng_eg.step_1ms()
+
+    torch.cuda.synchronize()
+    assert len(glia_cg._cg_full_map) >= 1, "Expected unified full-step glia CUDAGraph!"
+    for name, a, b in [
+        ("eng._ext_i_s_pA", eng_cg._ext_i_s_pA, eng_eg._ext_i_s_pA),
+        ("eng._ext_i_d_pA", eng_cg._ext_i_d_pA, eng_eg._ext_i_d_pA),
+        ("glia.atp", glia_cg.atp, glia_eg.atp),
+        ("glia.g_katp_nS", glia_cg.g_katp_nS, glia_eg.g_katp_nS),
+        ("glia.k_ext_mM", glia_cg.k_ext_mM, glia_eg.k_ext_mM),
+        ("glia._sleep_pressure", glia_cg._sleep_pressure, glia_eg._sleep_pressure),
+    ]:
+        err = float((a - b).abs().max().item())
+        assert err < 1e-6, f"Glia full-step CUDAGraph vs eager mismatch on {name}: max_err={err}"
+
+
+
+
+
 

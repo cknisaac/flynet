@@ -848,9 +848,12 @@ class GliaMetabolismSleepEngine:
         self._glia_post_in_gpu = torch.zeros(16, dtype=torch.float32, device=dev)
         self._cg_pre: Any = None
         self._cg_post: Any = None
+        self._cg_full_map: dict[tuple[bool, int], Any] = {}
         self._cg_eng: Any = None
         self._cg_disabled: bool = dev.type != "cuda"
         self._i_total_pA = torch.zeros(n, dtype=torch.float32, device=dev)
+        self._cg_full_scalars_cpu = torch.zeros(9, dtype=torch.float32)
+        self._cg_full_scalars_gpu = torch.zeros(9, dtype=torch.float32, device=dev)
 
         self.reset_state()
 
@@ -1627,6 +1630,151 @@ class GliaMetabolismSleepEngine:
             i_damp_pA = g_damp_eff * (self._e_k - v_dn)
             self._i_total_pA.index_add_(0, self.arousal_dn_indices, i_damp_pA * write_scale_t)
 
+    def _run_glia_full_step_core(self, eng: MaleCNSEngine, *, sleep_rec_mult: float) -> None:
+        """Full 1 ms glia pre + TorchScript ATP/K_ATP + post BBB/sleep + engine current injection (CUDA-Graph-safe)."""
+        p = self.params
+        dt_ms = self.dt_ms
+        self._run_glia_pre_subtypes(eng, cpu_skip_zero_spill=False)
+        v_act, mean_atp_spend, mean_atp_def = _fused_glia_neuron_step(
+            eng.last_spikes,
+            eng.graded_release,
+            self._g_syn_1d_buf,
+            eng.v_soma_mV,
+            eng.v_dend_mV,
+            self._is_graded,
+            self._inv_g_ld_norm,
+            self._neuron_region_id,
+            self._delta_ek_active_buf,
+            self._g_k_leak,
+            self._shuttle_for_atp_buf,
+            self.atp,
+            self.g_katp_nS,
+            self._g_katp_max,
+            self._c_eff_over_dt,
+            self._inv_c_eff_dt,
+            self._i_total_pA,
+            float(p["k_graded_weight"]),
+            float(p["atp_cost_spike"]),
+            float(p["atp_cost_graded"]) * dt_ms,
+            float(p["atp_cost_syn"]) * dt_ms,
+            float(p["atp_recovery_rate_ms"]) * sleep_rec_mult * dt_ms,
+            float(p["atp_rest"]),
+            float(p["atp_floor"]),
+            float(p["katp_atp_thresh"]),
+            self._e_k,
+        )
+        self._v_act_buf.copy_(v_act)
+        self._mean_atp_spend_buf.copy_(mean_atp_spend.unsqueeze(0))
+        self._mean_atp_def_buf.copy_(mean_atp_def.unsqueeze(0))
+        self._run_glia_post_bbb_sleep(eng)
+        if (
+            hasattr(eng, "_ext_i_s_pA")
+            and hasattr(eng, "_ext_i_d_pA")
+            and hasattr(eng, "_auto_dend_mask")
+            and hasattr(eng, "_auto_siz_mask")
+        ):
+            col_ws = self._i_total_pA.unsqueeze(1) * self._glia_post_in_gpu[10]
+            eng._ext_i_d_pA.addcmul_(col_ws, eng._auto_dend_mask)
+            eng._ext_i_s_pA.addcmul_(col_ws, eng._auto_siz_mask)
+
+    def _capture_full_cuda_graph(self, eng: MaleCNSEngine, *, eff_sleeping: bool) -> bool:
+        """Capture Win32-safe single-replay full-step CUDA Graph for glia (pre + fused ATP + post + current add)."""
+        if self._cg_disabled or self.device.type != "cuda":
+            return False
+        if not (
+            hasattr(eng, "_ext_i_s_pA")
+            and hasattr(eng, "_ext_i_d_pA")
+            and hasattr(eng, "_auto_dend_mask")
+            and hasattr(eng, "_auto_siz_mask")
+        ):
+            return False
+        p = self.params
+        sleep_rec_mult = float(p["atp_sleep_recovery_mult"]) if eff_sleeping else 1.0
+        snaps = (
+            self.alg_glu_ext.clone(),
+            self.alg_gaba_ext.clone(),
+            self.astro_ca.clone(),
+            self.spatzle_cytokine.clone(),
+            self.k_ext_mM.clone(),
+            self.k_neuropil_mM.clone(),
+            self.delta_ek_mV.clone(),
+            self.pg_clock_phase.clone(),
+            self.spg_mg_i.clone(),
+            self.spg_mdr65.clone(),
+            self.pg_tret1_expr.clone(),
+            self.g_lactate.clone(),
+            self._dfb_rate_hz.clone(),
+            self._ros_load.clone(),
+            self._glia_lipid_ros.clone(),
+            self._sleep_pressure.clone(),
+            self._sandman_surf.clone(),
+            self.g_sandman_nS.clone(),
+            self.er5_sw_state.clone(),
+            self._er5_aux_t.clone(),
+            self.atp.clone(),
+            self.g_katp_nS.clone(),
+            self._i_total_pA.clone(),
+            self._v_act_buf.clone(),
+            self._mean_atp_spend_buf.clone(),
+            self._mean_atp_def_buf.clone(),
+        )
+        saved_pre15 = self._glia_pre_in_gpu[15].clone()
+        saved_post10 = self._glia_post_in_gpu[10].clone()
+        try:
+            self._glia_pre_in_gpu[15] = 0.0
+            self._glia_post_in_gpu[10] = 0.0
+            stream = torch.cuda.Stream(device=self.device)
+            stream.wait_stream(torch.cuda.current_stream(self.device))
+            with torch.cuda.stream(stream):
+                for _ in range(2):
+                    self._run_glia_full_step_core(eng, sleep_rec_mult=sleep_rec_mult)
+            torch.cuda.current_stream(self.device).wait_stream(stream)
+
+            g_full = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g_full):
+                self._run_glia_full_step_core(eng, sleep_rec_mult=sleep_rec_mult)
+            self._cg_full_map[(bool(eff_sleeping), id(eng))] = g_full
+            self._cg_eng = eng
+            ok = True
+        except RuntimeError:
+            self._cg_full_map.clear()
+            ok = False
+        finally:
+            self._glia_pre_in_gpu[15].copy_(saved_pre15)
+            self._glia_post_in_gpu[10].copy_(saved_post10)
+            (
+                s_glu, s_gaba, s_aca, s_spz, s_ke, s_kn, s_dek, s_pcp,
+                s_mg, s_mdr, s_tr, s_lac, s_dfb, s_ros, s_lip, s_sp, s_snd, s_gsnd,
+                s_er5_sw, s_er5_aux, s_atp, s_gkatp, s_itot, s_vact, s_ms, s_md,
+            ) = snaps
+            self.alg_glu_ext.copy_(s_glu)
+            self.alg_gaba_ext.copy_(s_gaba)
+            self.astro_ca.copy_(s_aca)
+            self.spatzle_cytokine.copy_(s_spz)
+            self.k_ext_mM.copy_(s_ke)
+            self.k_neuropil_mM.copy_(s_kn)
+            self.delta_ek_mV.copy_(s_dek)
+            self.pg_clock_phase.copy_(s_pcp)
+            self.spg_mg_i.copy_(s_mg)
+            self.spg_mdr65.copy_(s_mdr)
+            self.pg_tret1_expr.copy_(s_tr)
+            self.g_lactate.copy_(s_lac)
+            self._dfb_rate_hz.copy_(s_dfb)
+            self._ros_load.copy_(s_ros)
+            self._glia_lipid_ros.copy_(s_lip)
+            self._sleep_pressure.copy_(s_sp)
+            self._sandman_surf.copy_(s_snd)
+            self.g_sandman_nS.copy_(s_gsnd)
+            self.er5_sw_state.copy_(s_er5_sw)
+            self._er5_aux_t.copy_(s_er5_aux)
+            self.atp.copy_(s_atp)
+            self.g_katp_nS.copy_(s_gkatp)
+            self._i_total_pA.copy_(s_itot)
+            self._v_act_buf.copy_(s_vact)
+            self._mean_atp_spend_buf.copy_(s_ms)
+            self._mean_atp_def_buf.copy_(s_md)
+        return ok
+
     def _capture_cuda_graphs(self, eng: MaleCNSEngine) -> bool:
         """Capture Win32-safe CUDA Graphs for the pre- and post-fused glial ODE blocks (zero side effects)."""
         if self._cg_disabled or self.device.type != "cuda":
@@ -1733,6 +1881,7 @@ class GliaMetabolismSleepEngine:
         ecdysone_20e: float = 0.12,
         visual_wake_drive: float = 0.0,
         return_metrics: bool = True,
+        sync_interval_ms: int = 10,
     ) -> dict[str, float]:
         """Advance 4-subtype glia (`ALG/EG/CG/PG-SPG`), ATP shuttle, emergent ER5 slow waves & Nemuri/Hsp70 by 1 ms."""
         eng = self._engine if engine is None else engine
@@ -1750,9 +1899,10 @@ class GliaMetabolismSleepEngine:
         self._last_hsp70_level = hsp70_v
         self._last_chill_coma = coma_v
 
-        # Autonomous hysteretic wake <-> sleep state machine (zero extra CUDA syncs: 1 packed 3-float read / 10 ms!)
+        # Autonomous hysteretic wake <-> sleep state machine (zero extra CUDA syncs: 1 packed 3-float read / sync_interval_ms!)
         step_idx = int(round(self._sim_time_ms / max(dt_ms, 1e-6)))
-        if self.device.type == "cpu" or (step_idx % 10) == 0:
+        s_int = max(1, int(sync_interval_ms))
+        if self.device.type == "cpu" or (step_idx % s_int) == 0:
             sync_vals = (
                 torch.stack((self._sleep_pressure[0], self._er5_aux_t[2], self._er5_aux_t[3]))
                 .detach()
@@ -1879,65 +2029,88 @@ class GliaMetabolismSleepEngine:
         self._glia_pre_in_gpu.copy_(pre_c, non_blocking=True)
         self._glia_post_in_gpu.copy_(post_c, non_blocking=True)
 
-        use_cg = False
-        if (not self._cg_disabled) and self.device.type == "cuda":
-            if self._cg_pre is None or self._cg_eng is not eng:
-                use_cg = self._capture_cuda_graphs(eng)
-                # Always restore live write_scale=1.0 values even if capture fell back to eager
-                self._glia_pre_in_gpu.copy_(pre_c, non_blocking=True)
-                self._glia_post_in_gpu.copy_(post_c, non_blocking=True)
+        # Unified single-replay full-step CUDAGraph on CUDA (pre + TorchScript ATP/K_ATP + post + current add!)
+        used_full_cg = False
+        if (not self._cg_disabled) and self.device.type == "cuda" and (not torch.cuda.is_current_stream_capturing()):
+            if self._cg_eng is not eng:
+                self._cg_full_map.clear()
+                self._cg_pre = None
+                self._cg_post = None
+            fk = (bool(eff_sleeping), id(eng))
+            g_full = self._cg_full_map.get(fk)
+            if g_full is None:
+                if self._capture_full_cuda_graph(eng, eff_sleeping=bool(eff_sleeping)):
+                    g_full = self._cg_full_map.get(fk)
+            if g_full is not None:
+                try:
+                    g_full.replay()
+                    used_full_cg = True
+                    eng._glia_injected_ek_leak = True
+                    eng._has_ext_input = True
+                except RuntimeError:
+                    self._cg_full_map.clear()
+                    used_full_cg = False
+
+        if not used_full_cg:
+            use_cg = False
+            if (not self._cg_disabled) and self.device.type == "cuda":
+                if self._cg_pre is None or self._cg_eng is not eng:
+                    use_cg = self._capture_cuda_graphs(eng)
+                    # Always restore live write_scale=1.0 values even if capture fell back to eager
+                    self._glia_pre_in_gpu.copy_(pre_c, non_blocking=True)
+                    self._glia_post_in_gpu.copy_(post_c, non_blocking=True)
+                else:
+                    use_cg = True
+
+            # 1. Pre-fused 4-subtype glial ODEs (CUDAGraph on CUDA, eager on CPU)
+            if use_cg:
+                self._cg_pre.replay()
             else:
-                use_cg = True
+                self._run_glia_pre_subtypes(eng, cpu_skip_zero_spill=(self.device.type == "cpu"))
 
-        # 1. Pre-fused 4-subtype glial ODEs (CUDAGraph on CUDA, eager on CPU)
-        if use_cg:
-            self._cg_pre.replay()
-        else:
-            self._run_glia_pre_subtypes(eng, cpu_skip_zero_spill=(self.device.type == "cpu"))
+            # 2. Untouched TorchScript-fused O(N) ATP, K_ATP & Nernst [K+]_o current kernel!
+            sleep_rec_mult = float(p["atp_sleep_recovery_mult"]) if eff_sleeping else 1.0
+            v_act, mean_atp_spend, mean_atp_def = _fused_glia_neuron_step(
+                eng.last_spikes,
+                eng.graded_release,
+                self._g_syn_1d_buf,
+                eng.v_soma_mV,
+                eng.v_dend_mV,
+                self._is_graded,
+                self._inv_g_ld_norm,
+                self._neuron_region_id,
+                self._delta_ek_active_buf,
+                self._g_k_leak,
+                self._shuttle_for_atp_buf,
+                self.atp,
+                self.g_katp_nS,
+                self._g_katp_max,
+                self._c_eff_over_dt,
+                self._inv_c_eff_dt,
+                self._i_total_pA,
+                float(p["k_graded_weight"]),
+                float(p["atp_cost_spike"]),
+                float(p["atp_cost_graded"]) * dt_ms,
+                float(p["atp_cost_syn"]) * dt_ms,
+                float(p["atp_recovery_rate_ms"]) * sleep_rec_mult * dt_ms,
+                float(p["atp_rest"]),
+                float(p["atp_floor"]),
+                float(p["katp_atp_thresh"]),
+                self._e_k,
+            )
+            self._v_act_buf.copy_(v_act)
+            self._mean_atp_spend_buf.copy_(mean_atp_spend.unsqueeze(0))
+            self._mean_atp_def_buf.copy_(mean_atp_def.unsqueeze(0))
 
-        # 2. Untouched TorchScript-fused O(N) ATP, K_ATP & Nernst [K+]_o current kernel!
-        sleep_rec_mult = float(p["atp_sleep_recovery_mult"]) if eff_sleeping else 1.0
-        v_act, mean_atp_spend, mean_atp_def = _fused_glia_neuron_step(
-            eng.last_spikes,
-            eng.graded_release,
-            self._g_syn_1d_buf,
-            eng.v_soma_mV,
-            eng.v_dend_mV,
-            self._is_graded,
-            self._inv_g_ld_norm,
-            self._neuron_region_id,
-            self._delta_ek_active_buf,
-            self._g_k_leak,
-            self._shuttle_for_atp_buf,
-            self.atp,
-            self.g_katp_nS,
-            self._g_katp_max,
-            self._c_eff_over_dt,
-            self._inv_c_eff_dt,
-            self._i_total_pA,
-            float(p["k_graded_weight"]),
-            float(p["atp_cost_spike"]),
-            float(p["atp_cost_graded"]) * dt_ms,
-            float(p["atp_cost_syn"]) * dt_ms,
-            float(p["atp_recovery_rate_ms"]) * sleep_rec_mult * dt_ms,
-            float(p["atp_rest"]),
-            float(p["atp_floor"]),
-            float(p["katp_atp_thresh"]),
-            self._e_k,
-        )
-        self._v_act_buf.copy_(v_act)
-        self._mean_atp_spend_buf.copy_(mean_atp_spend.unsqueeze(0))
-        self._mean_atp_def_buf.copy_(mean_atp_def.unsqueeze(0))
-
-        # 3. Post-fused PG/SPG BBB, Tret1-1, lactate, ROS/Sandman & decoupled dFB/ExR1/ER5 block
-        if use_cg:
-            self._cg_post.replay()
-        else:
-            self._run_glia_post_bbb_sleep(eng)
-            if self.device.type == "cpu":
-                self._last_bbb_perm = float((1.0 - 0.72 * self.spg_mdr65[0]).clamp(0.25, 1.0).item())
-                self._last_delta_power = float(self._er5_aux_t[2].item())
-                self._last_er5_sw_hz = float(self._er5_aux_t[3].item())
+            # 3. Post-fused PG/SPG BBB, Tret1-1, lactate, ROS/Sandman & decoupled dFB/ExR1/ER5 block
+            if use_cg:
+                self._cg_post.replay()
+            else:
+                self._run_glia_post_bbb_sleep(eng)
+                if self.device.type == "cpu":
+                    self._last_bbb_perm = float((1.0 - 0.72 * self.spg_mdr65[0]).clamp(0.25, 1.0).item())
+                    self._last_delta_power = float(self._er5_aux_t[2].item())
+                    self._last_er5_sw_hz = float(self._er5_aux_t[3].item())
 
         # Deep-Sleep Stage 2 (~0.5 Hz) Proboscis-Extension Sleep (PES) convective pumping (van Alphen Sci. Adv. 2021)
         if stage == 2 and self.mn9_pes_indices.numel() > 0:
@@ -1945,12 +2118,13 @@ class GliaMetabolismSleepEngine:
             if pes_phase < 0.22:
                 eng.add_external_conductance(self.mn9_pes_indices, g_exc_nS=1.65)
 
-        # Inject vectorized glial + metabolic + sleep currents into `MaleCNSEngine` (fast global path when available!)
-        eng._glia_injected_ek_leak = True
-        if hasattr(eng, "add_global_current_pA"):
-            eng.add_global_current_pA(self._i_total_pA)
-        else:
-            eng.add_external_current_pA(self._all_idx, self._i_total_pA)
+        if not used_full_cg:
+            # Inject vectorized glial + metabolic + sleep currents into `MaleCNSEngine` (fast global path when available!)
+            eng._glia_injected_ek_leak = True
+            if hasattr(eng, "add_global_current_pA"):
+                eng.add_global_current_pA(self._i_total_pA)
+            else:
+                eng.add_external_current_pA(self._all_idx, self._i_total_pA)
         self._sim_time_ms += dt_ms
 
         return self.summary_metrics() if return_metrics else {}

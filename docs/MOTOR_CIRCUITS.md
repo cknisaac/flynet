@@ -194,3 +194,22 @@ Closing the `FeCO/CS` proprioceptive loop **improves** simultaneous chord reliab
 - **`400 ms` sustained hold (`T3_R`) + 3 concurrent taps (`T3_L`, `T1_L`, `T1_R`):** Closed-loop held `T3_R` with `hold_fraction = 0.087` (`onset = 18.0 ms`, tonic decay without sustained burst gating) while `T1_L` executed a clean **`1:1` concurrent tap** (`15.0 ms`), `T3_L` double/triple-bounced (`3` ON/OFF at `16.0 ms`), and `T1_R` fired early (`2` ON/OFF). Pure neural: `hold_fraction = 0.070`, `T1_L` clean `1:1` (`24.0 ms`), `T3_L` `2` ON/OFF (`14.0 ms`), `T1_R` missed (`0/0`).
 
 > **Bottom line for `full_malecns` 4-key motor capability:** The intact `164,587`-neuron connectome delivers **clean, simultaneous 4-corner-key chording (`4/4` strict zero-crosstalk, `99.3%` force retention, `7 ms` spread) at only `209.3 MB` VRAM**, `12/13` total multi-key chord hits, and `10 Hz` closed-loop (`15 Hz` open-loop) release-verified rapid tapping on `T3_L` (`100%` pulse hit rate through `6–8 Hz` on `T1_L`/`T3_R`). Remaining motor bottlenecks are (1) phasic rebound double-bounces & tonic hold decay on single/paired DNs, and (2) spontaneous stance bursting on mesothoracic `T2_L/T2_R`.
+
+---
+
+## 6. `FlyNet v1.5.3` — Bilateral EM Completeness Scaling, Intrinsic Motor Heterogeneity & Rebound Damping
+
+Applied strictly on engine-owned tensors without mutating `tables_np` or bumping `CACHE_SCHEMA_VERSION == 5` (and verified bit-identically across `sync_tables_to_engine` and `FlyNet.save()`/`load()`):
+
+1. **Bilateral EM Proofreading Completeness Scaling (`src/flynet/core/malecns_engine.py`):**
+   - Compensates severe unilateral proofreading PSD truncation (notably `T1_R`, which has ~20× fewer direct brain-to-neck wires than `T2_L` in raw `MaleCNS v1.0`) when a leg pool/tier falls below `0.80×` its contralateral homolog median (`kappa = clip((g_max / g_side)^0.65, 1.0, 1.80)`), scaling all three NT blocks (`ACh`, `GABA`, `GluClα`) identically per MN to preserve exact `E/I` log-ratio.
+   - Equalizes under-proofread slow `Ti_flex` `g_tonic_ach` up to `min(other_med, 1.15 × cur)`.
+   - Cloned CPU `w_tri_data` into `engine.w_tri_gpu` so engine-side scaling and plasticity never alias `engine.tables_np["w_tri_data"]`.
+2. **Deterministic Within-Animal Intrinsic Cell Diversity (`enable_intrinsic_cell_diversity=True`, `individual_seed=None`):**
+   - Uses a `SplitMix64` hash over `body_ids` on spiking motor/premotor/non-GF DN families `[12, 13, 16, 18, 19, 22, 23]` (explicitly excluding `ALPN`, `KC/MBON/DAN`, `PFNa`, Giant Fiber `DNp01`, escape/flight family `21`, sensory, graded non-spiking neurons, and slow tonic leg MNs family `20` to preserve `B6a` `R_in` ordering and `P1.1` rest silence).
+   - Decorrelates passive `τ_m`, staggers tonic-vs-phasic `dg_dsk`/`dg_kcnq`, `τ_dsk`/`τ_kcnq` (`_q_dsk_vec`, `_q_kcnq_vec`), `gbar_nap`/`gbar_cal`, `fam 22` slow `nAChR` fraction `f_ach_slow`, `STP` (`u_stp_0`, `tau_rec_stp`, `_stp_x_floor_vec`), and mild tier-ordered `v_th` (`±0.22 mV` with rest-silence floors).
+   - Vectorized `q_dsk`, `q_kcnq`, `cat_rel_gain`, and `stp_x_floor` inside `_fused_unipolar_3comp_step`, improving sustained late-window (`150–400 ms`) premotor pool hold firing (`tests/test_v153_biological_credit.py`).
+3. **Post-Inhibition & Rapid-Unloading Rebound Damping:**
+   - Damped `Ca-alpha1T` rebound (`0.35×` `gbar_cat`, `_cat_rel_gain_vec = 0.10`) on motor/premotor/non-GF DN families `[16, 18, 19, 22, 23]` while leaving `PFNa` (`fam 10`) and `CX/MB/sensory` neurons untouched.
+   - Softened distal `dg_dsk_branch` (`×0.60`) on tonic-phenotype `fam 19/20` MNs (`z < -0.25`, excluding `slow_idxs[0]` for `test_r3_a2` invariance) inside both `MultiBranchDendriticTree` and `sync_tables_to_engine`.
+   - Damped Campaniform Sensilla rapid-unloading burst `u_ul` gain (`0.65` during active extension / force returning below `0.25×peak`, `1.35` otherwise; down from `2.0`) in both `HeadlessVNCMotorPort` and `MuJoCoFlyBodyPort`.

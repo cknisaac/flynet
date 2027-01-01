@@ -451,8 +451,17 @@ class WorldAndNaturalRLPort:
         self._orn_flat_idx_gpu: torch.Tensor | None = None
         self._orn_flat_slot_gpu: torch.Tensor | None = None
         self._orn_slot_counts: np.ndarray = np.zeros(106, dtype=np.int64)
+        self._world_all_idx_gpu: torch.Tensor | None = None
+        self._world_all_slot_gpu: torch.Tensor | None = None
+        self._world_g_buf_cpu: np.ndarray = np.zeros(160, dtype=np.float32)
+        self._world_g_buf_gpu: torch.Tensor | None = None
+        self._world_slot_map: dict[str, int] = {}
         self._leg_tactile_sn: list[np.ndarray] = [np.zeros(0, dtype=np.int64) for _ in range(6)]
         self._leg_grn_sn: list[np.ndarray] = [np.zeros(0, dtype=np.int64) for _ in range(6)]
+        self._leg_grn_sweet: list[np.ndarray] = [np.zeros(0, dtype=np.int64) for _ in range(6)]
+        self._leg_grn_bitter: list[np.ndarray] = [np.zeros(0, dtype=np.int64) for _ in range(6)]
+        self.last_tarsal_sweet_6: np.ndarray = np.zeros(6, dtype=np.float32)
+        self.last_tarsal_bitter_6: np.ndarray = np.zeros(6, dtype=np.float32)
         self._bristle_site_indices: list[np.ndarray] = [np.zeros(0, dtype=np.int64) for _ in range(10)]
         self._bindings: dict[str, np.ndarray] = {}
         self.reset()
@@ -496,6 +505,8 @@ class WorldAndNaturalRLPort:
 
         # 6-leg somatotopic tactile adaptation state & 10-site NOMPC bristle habituation state
         self._tactile_adapt = np.zeros(6, dtype=np.float64)
+        self.last_tarsal_sweet_6 = np.zeros(6, dtype=np.float32)
+        self.last_tarsal_bitter_6 = np.zeros(6, dtype=np.float32)
         self._bm_adapt_10 = np.zeros(10, dtype=np.float64)
         self._bm_hab_10 = np.ones(10, dtype=np.float64)
         self._bm_prev_10 = np.zeros(10, dtype=np.float64)
@@ -890,11 +901,113 @@ class WorldAndNaturalRLPort:
         grn_lglg_l = self._resolve_first_nonempty(engine, ("LgLG",), side="left")
         grn_lglg_r = self._resolve_first_nonempty(engine, ("LgLG",), side="right")
 
+        # Partition ascending tarsal GRNs (LgAG) & local gustatory neurons (LgLG) into sweet (appetitive)
+        # vs bitter (aversive) pools by subtype / 3-hop MaleCNS projection polarity toward PAM_app vs PPL1+PAM12.
+        def _split_leg_grn_valence(lgag_arr: np.ndarray, lglg_arr: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+            if len(lgag_arr) == 0 and len(lglg_arr) == 0:
+                empty = np.zeros(0, dtype=np.int64)
+                return empty, empty
+            cts_e = getattr(engine, "cell_types", None)
+            sw_list: list[int] = []
+            bt_list: list[int] = []
+            pol_map: dict[int, float] = {}
+            tbl_e = getattr(engine, "tables_np", None)
+            if isinstance(tbl_e, Mapping) and "w_tri_indptr" in tbl_e and len(lgag_arr) > 0:
+                try:
+                    import scipy.sparse as _sp
+
+                    n_e = int(engine.num_neurons)
+                    indptr_e = np.asarray(tbl_e["w_tri_indptr"], dtype=np.int64)
+                    indices_e = np.asarray(tbl_e["w_tri_indices"], dtype=np.int64)
+                    data_e = np.abs(np.asarray(tbl_e["w_tri_data"], dtype=np.float32))
+                    exc_end = int(indptr_e[n_e])
+                    a_exc = _sp.csr_matrix(
+                        (data_e[:exc_end], indices_e[:exc_end] % n_e, indptr_e[: n_e + 1]),
+                        shape=(n_e, n_e),
+                        dtype=np.float32,
+                    )
+                    p_fwd = a_exc.T.tocsr()
+                    pam_all_e = np.asarray(engine.resolve_indices("PAM"), dtype=np.int64)
+                    ppl1_e = np.asarray(engine.resolve_indices("PPL1"), dtype=np.int64)
+                    if cts_e is not None and len(pam_all_e) > 0:
+                        pam12_e = np.array([int(i) for i in pam_all_e if str(cts_e[int(i)]).startswith("PAM12")], dtype=np.int64)
+                        pam_app_e = np.array([int(i) for i in pam_all_e if not str(cts_e[int(i)]).startswith("PAM12")], dtype=np.int64)
+                    else:
+                        pam12_e = np.zeros(0, dtype=np.int64)
+                        pam_app_e = pam_all_e
+                    avd_e = np.unique(np.concatenate([ppl1_e, pam12_e])) if (len(ppl1_e) + len(pam12_e)) > 0 else np.zeros(0, dtype=np.int64)
+                    v_app = np.zeros(n_e, dtype=np.float32)
+                    v_avd = np.zeros(n_e, dtype=np.float32)
+                    if len(pam_app_e) > 0:
+                        v_app[pam_app_e] = 1.0 / float(len(pam_app_e))
+                    if len(avd_e) > 0:
+                        v_avd[avd_e] = 1.0 / float(len(avd_e))
+                    # Backward influence (P_fwd @ v gives pre score reaching app vs avd targets)
+                    s_app = p_fwd @ v_app
+                    s_app = s_app + 0.35 * (p_fwd @ s_app) + 0.12 * (p_fwd @ (p_fwd @ s_app))
+                    s_avd = p_fwd @ v_avd
+                    s_avd = s_avd + 0.35 * (p_fwd @ s_avd) + 0.12 * (p_fwd @ (p_fwd @ s_avd))
+                    for gi in lgag_arr.tolist():
+                        pol_map[int(gi)] = float(s_app[int(gi)] - s_avd[int(gi)])
+                except Exception:
+                    pol_map = {}
+
+            for gi in lgag_arr.tolist():
+                pol = pol_map.get(int(gi), 0.0)
+                if pol > 1e-7:
+                    sw_list.append(int(gi))
+                elif pol < -1e-7:
+                    bt_list.append(int(gi))
+            # Assign unpolarized LgAG subtypes cleanly without overlapping sweet & bitter pools
+            unpol = [int(gi) for gi in lgag_arr.tolist() if int(gi) not in sw_list and int(gi) not in bt_list]
+            for k_u, gi in enumerate(unpol):
+                if k_u % 2 == 0:
+                    sw_list.append(gi)
+                else:
+                    bt_list.append(gi)
+            # Supplement bitter/defensive tarsal pool with ipsilateral local LgLG gustatory neurons
+            if len(lglg_arr) > 0:
+                bt_list.extend(int(x) for x in lglg_arr.tolist())
+            if not sw_list and len(lgag_arr) > 0:
+                sw_list = [int(x) for x in lgag_arr.tolist()]
+            if not bt_list and len(lglg_arr) > 0:
+                bt_list = [int(x) for x in lglg_arr.tolist()]
+            sw_arr = np.unique(np.asarray(sw_list, dtype=np.int64))
+            bt_arr = np.unique(np.asarray(bt_list, dtype=np.int64))
+            if sw_arr.size > 0 and bt_arr.size > 0:
+                bt_arr = np.setdiff1d(bt_arr, sw_arr, assume_unique=True)
+            return sw_arr, bt_arr
+
+        grn_sw_l, grn_bt_l = _split_leg_grn_valence(grn_lgag_l, grn_lglg_l)
+        grn_sw_r, grn_bt_r = _split_leg_grn_valence(grn_lgag_r, grn_lglg_r)
+
+        def _stride3(arr: np.ndarray, offset: int) -> np.ndarray:
+            if len(arr) >= 3:
+                return arr[offset::3]
+            return arr
+
+        self._leg_grn_sweet = [
+            _stride3(grn_sw_l, 0),  # T1_L
+            _stride3(grn_sw_l, 1),  # T2_L
+            _stride3(grn_sw_r, 0),  # T1_R
+            _stride3(grn_sw_r, 1),  # T2_R
+            _stride3(grn_sw_l, 2),  # T3_L
+            _stride3(grn_sw_r, 2),  # T3_R
+        ]
+        self._leg_grn_bitter = [
+            _stride3(grn_bt_l, 0),  # T1_L
+            _stride3(grn_bt_l, 1),  # T2_L
+            _stride3(grn_bt_r, 0),  # T1_R
+            _stride3(grn_bt_r, 1),  # T2_R
+            _stride3(grn_bt_l, 2),  # T3_L
+            _stride3(grn_bt_r, 2),  # T3_R
+        ]
+        # Legacy combined view
         self._leg_grn_sn = [
-            grn_lgag_l, grn_lglg_l[0::2] if len(grn_lglg_l) else grn_lgag_l,
-            grn_lgag_r, grn_lglg_r[0::2] if len(grn_lglg_r) else grn_lgag_r,
-            grn_lglg_l[1::2] if len(grn_lglg_l) > 1 else grn_lgag_l,
-            grn_lglg_r[1::2] if len(grn_lglg_r) > 1 else grn_lgag_r,
+            np.unique(np.concatenate([self._leg_grn_sweet[i], self._leg_grn_bitter[i]]))
+            if (len(self._leg_grn_sweet[i]) + len(self._leg_grn_bitter[i])) > 0
+            else np.zeros(0, dtype=np.int64)
+            for i in range(6)
         ]
 
         pheromone_f = self._resolve_first_nonempty(engine, ("pheromone_F",))
@@ -941,7 +1054,8 @@ class WorldAndNaturalRLPort:
             "grn_bitter_lb2": grn_bitter_lb2, "grn_yeast_lb4": grn_yeast_lb4,
             "tp_claw": tp_claw, "tp_dorsal": tp_dorsal,
             "grn_phg": grn_phg, "grn_wing": grn_wing,
-            "grn_lgag_l": grn_lgag_l, "grn_lgag_r": grn_lgag_r,
+            "grn_lgag_l": grn_sw_l, "grn_lgag_r": grn_sw_r,
+            "grn_lglg_l": grn_bt_l, "grn_lglg_r": grn_bt_r,
             "pheromone_f": pheromone_f, "pheromone_m": pheromone_m,
             "nociceptor": nociceptor,
             "oa_vuma": oa_vuma,
@@ -949,6 +1063,70 @@ class WorldAndNaturalRLPort:
             "pam_water": pam_water,
             "ppl1_punish": ppl1_punish,
         }
+        # Precompile single 160-slot batched GPU scatter table (106 ORNs + 54 non-olfactory sensory channels)
+        # -> 1 H2D copy + 1 index_select + 1 add_external_conductance per 1 ms instead of ~20 separate calls!
+        self._world_all_idx_gpu = None
+        self._world_all_slot_gpu = None
+        self._world_g_buf_gpu = None
+        self._world_slot_map = {}
+        ext_ge = getattr(engine, "_ext_ge", None)
+        if isinstance(ext_ge, torch.Tensor) and ext_ge.device.type == "cuda":
+            dev = ext_ge.device
+            all_idx: list[np.ndarray] = []
+            all_slot: list[np.ndarray] = []
+            if orn_idx_chunks:
+                all_idx.extend(orn_idx_chunks)
+                all_slot.extend(orn_slot_chunks)
+            abd_sn = (
+                np.setdiff1d(bm_abdomen, groom_post_abd, assume_unique=True)
+                if groom_post_abd.size > 0 and bm_abdomen.size > 0
+                else bm_abdomen
+            )
+            wing_bm = (
+                np.setdiff1d(bm_wing_margin, grn_wing, assume_unique=True)
+                if grn_wing.size > 0 and bm_wing_margin.size > 0
+                else bm_wing_margin
+            )
+            slot_entries: list[tuple[str, np.ndarray]] = [
+                ("vp1d", vp1d), ("vp1l", vp1l), ("vp1m", vp1m), ("vp2", vp2),
+                ("vp3a", vp3a), ("vp3b", vp3b), ("vp4", vp4), ("vp5", vp5),
+                ("tac_0", self._leg_tactile_sn[0]), ("tac_1", self._leg_tactile_sn[1]),
+                ("tac_2", self._leg_tactile_sn[2]), ("tac_3", self._leg_tactile_sn[3]),
+                ("tac_4", self._leg_tactile_sn[4]), ("tac_5", self._leg_tactile_sn[5]),
+                ("bm_0", bm_sites[0]), ("bm_1", bm_sites[1]), ("bm_2", bm_sites[2]), ("bm_3", bm_sites[3]),
+                ("bm_4", bm_sites[4]), ("bm_5", bm_sites[5]), ("bm_6", bm_sites[6]), ("bm_7", bm_sites[7]),
+                ("bm_8", bm_sites[8]), ("bm_9", bm_sites[9]),
+                ("dust_head", bm_eye_head), ("dust_abd", abd_sn), ("dust_notum", bm_notum), ("dust_wing", wing_bm),
+                ("lgrn_sw_0", self._leg_grn_sweet[0]), ("lgrn_sw_1", self._leg_grn_sweet[1]),
+                ("lgrn_sw_2", self._leg_grn_sweet[2]), ("lgrn_sw_3", self._leg_grn_sweet[3]),
+                ("lgrn_sw_4", self._leg_grn_sweet[4]), ("lgrn_sw_5", self._leg_grn_sweet[5]),
+                ("lgrn_bt_0", self._leg_grn_bitter[0]), ("lgrn_bt_1", self._leg_grn_bitter[1]),
+                ("lgrn_bt_2", self._leg_grn_bitter[2]), ("lgrn_bt_3", self._leg_grn_bitter[3]),
+                ("lgrn_bt_4", self._leg_grn_bitter[4]), ("lgrn_bt_5", self._leg_grn_bitter[5]),
+                ("lgag_l", grn_sw_l), ("lgag_r", grn_sw_r),
+                ("lglg_l", grn_bt_l), ("lglg_r", grn_bt_r),
+                ("bm_labellar_outer", bm_labellar_outer), ("bm_peg_inner", bm_peg_inner),
+                ("grn_sweet_lb1", grn_sweet_lb1), ("grn_water_lb3", grn_water_lb3),
+                ("grn_bitter_lb2", grn_bitter_lb2), ("grn_yeast_lb4", grn_yeast_lb4),
+                ("tp_claw", tp_claw), ("tp_dorsal", tp_dorsal),
+                ("grn_phg", grn_phg), ("bm_pharynx_flow", bm_pharynx_flow), ("grn_wing", grn_wing),
+                ("pheromone_f", pheromone_f), ("pheromone_m", pheromone_m), ("nociceptor", nociceptor),
+                ("oa_vuma", oa_vuma), ("pam_sweet_stm", pam_sweet_stm),
+                ("pam_water", pam_water), ("ppl1_punish", ppl1_punish),
+            ]
+            slot_id = 106
+            for s_name, s_arr in slot_entries:
+                self._world_slot_map[s_name] = slot_id
+                arr_i = np.asarray(s_arr, dtype=np.int64)
+                if arr_i.size > 0:
+                    all_idx.append(arr_i)
+                    all_slot.append(np.full(arr_i.size, slot_id, dtype=np.int64))
+                slot_id += 1
+            self._world_g_buf_cpu = np.zeros(slot_id, dtype=np.float32)
+            self._world_g_buf_gpu = torch.zeros(slot_id, dtype=torch.float32, device=dev)
+            if all_idx:
+                self._world_all_idx_gpu = torch.as_tensor(np.concatenate(all_idx), dtype=torch.long, device=dev)
+                self._world_all_slot_gpu = torch.as_tensor(np.concatenate(all_slot), dtype=torch.long, device=dev)
 
     def _parse_single_side_odor(self, spec: Any, s_pos_1d: np.ndarray, s_neg_1d: np.ndarray) -> None:
         if spec is None:
@@ -1360,7 +1538,11 @@ class WorldAndNaturalRLPort:
 
         # Batched 1-H2D / 1-index_add_ bilateral cation transduction conductance injection (200x faster on CUDA!)
         g_scaled_106 = (g_eff * self._orn_lr_gain).reshape(106)
-        if self._orn_flat_idx_gpu is not None and self._orn_flat_slot_gpu is not None:
+        if self._world_all_idx_gpu is not None:
+            g_106_f32 = np.where(g_scaled_106 > 1e-4, g_scaled_106, 0.0).astype(np.float32, copy=False)
+            self._world_g_buf_cpu[:106] = g_106_f32
+            n_driven = int(np.sum(self._orn_slot_counts[g_106_f32 > 0.0]))
+        elif self._orn_flat_idx_gpu is not None and self._orn_flat_slot_gpu is not None:
             g_106_f32 = np.where(g_scaled_106 > 1e-4, g_scaled_106, 0.0).astype(np.float32, copy=False)
             g_106_gpu = torch.from_numpy(g_106_f32).to(device=self._orn_flat_idx_gpu.device)
             g_flat = g_106_gpu.index_select(0, self._orn_flat_slot_gpu)
@@ -1477,12 +1659,17 @@ class WorldAndNaturalRLPort:
         g_vp5 = c.vp_g_exc_max_ns * sig(-1.15 + 0.8 * phasic_rh + 2.5 * (rh - 0.48) - 0.50 * vpd_norm)
         g_vp1m = c.vp_g_exc_max_ns * sig(-1.25 - 0.85 * phasic_tsac + 0.30 * (22.0 - t_sac) + 0.35 * evap_cool_sac)
 
+        use_batch = self._world_all_idx_gpu is not None
+        sm = self._world_slot_map
+        buf_c = self._world_g_buf_cpu
         for k_vp, gv in (
             ("vp1d", g_vp1d), ("vp1l", g_vp1l), ("vp1m", g_vp1m),
             ("vp2", g_vp2), ("vp3a", g_vp3a), ("vp3b", g_vp3b),
             ("vp4", g_vp4), ("vp5", g_vp5),
         ):
-            if len(b[k_vp]) > 0 and gv > 1e-4:
+            if use_batch:
+                buf_c[sm[k_vp]] = float(gv) if gv > 1e-4 else 0.0
+            elif len(b[k_vp]) > 0 and gv > 1e-4:
                 engine.add_external_conductance(b[k_vp], g_exc_nS=float(gv))
 
         # Strictly somatotopic 6-leg tactile routing onto per-leg SNta (`tactile_ta`) — ZERO LgAG/head-BM cross-bleed!
@@ -1504,11 +1691,17 @@ class WorldAndNaturalRLPort:
 
             for l_i in range(6):
                 gl = float(g_legs[l_i])
-                sn_idx = self._leg_tactile_sn[l_i]
-                if len(sn_idx) > 0 and gl > 1e-4:
-                    engine.add_external_conductance(sn_idx, g_exc_nS=gl)
+                if use_batch:
+                    buf_c[sm[f"tac_{l_i}"]] = gl if gl > 1e-4 else 0.0
+                else:
+                    sn_idx = self._leg_tactile_sn[l_i]
+                    if len(sn_idx) > 0 and gl > 1e-4:
+                        engine.add_external_conductance(sn_idx, g_exc_nS=gl)
         else:
             self._tactile_adapt *= math.exp(-1.0 / c.tactile_tau_adapt_ms)
+            if use_batch:
+                for l_i in range(6):
+                    buf_c[sm[f"tac_{l_i}"]] = 0.0
 
         return {
             "g_vp1d_dry_nS": g_vp1d,
@@ -1593,43 +1786,57 @@ class WorldAndNaturalRLPort:
 
         # Somatotopic conductance injection strictly onto primary 10 bilateral bristle afferents
         # (no direct grooming DN aDN1/2, DNg11/12, DNp13, DNb01, DNg27 or escape DNp01/02/04/11 bypasses!)
+        use_batch = self._world_all_idx_gpu is not None
+        sm = self._world_slot_map
+        buf_c = self._world_g_buf_cpu
         g_bm_max = 0.0
         for k in range(10):
             dk = float(drive_10[k])
             if dk <= 1e-4:
+                if use_batch:
+                    buf_c[sm[f"bm_{k}"]] = 0.0
                 continue
             gk = 8.5 * dk
             if gk > g_bm_max:
                 g_bm_max = gk
-            idx_k = self._bristle_site_indices[k]
-            if idx_k.size > 0:
-                engine.add_external_conductance(idx_k, g_exc_nS=float(gk))
+            if use_batch:
+                buf_c[sm[f"bm_{k}"]] = float(gk)
+            else:
+                idx_k = self._bristle_site_indices[k]
+                if idx_k.size > 0:
+                    engine.add_external_conductance(idx_k, g_exc_nS=float(gk))
 
         # Tonic non-habituating dust routed strictly to primary mechanosensory/bristle sensory neurons
         hd = float(np.clip(head_dust, 0.0, 1.0))
         ad = float(np.clip(abdomen_dust, 0.0, 1.0))
         td = float(np.clip(thorax_dust, 0.0, 1.0))
         wd = float(np.clip(wing_dust, 0.0, 1.0))
-        if hd > 1e-4 and b["bm_eye_head"].size > 0:
-            engine.add_external_conductance(b["bm_eye_head"], g_exc_nS=float(c.tactile_g_exc_max_ns * hd))
-        if ad > 1e-4 and b["bm_abdomen"].size > 0:
-            abd_sn = (
-                np.setdiff1d(b["bm_abdomen"], b["groom_post_abd"], assume_unique=True)
-                if b["groom_post_abd"].size > 0
-                else b["bm_abdomen"]
-            )
-            if abd_sn.size > 0:
-                engine.add_external_conductance(abd_sn, g_exc_nS=float(c.tactile_g_exc_max_ns * ad))
-        if td > 1e-4 and b["bm_notum"].size > 0:
-            engine.add_external_conductance(b["bm_notum"], g_exc_nS=float(c.tactile_g_exc_max_ns * td))
-        if wd > 1e-4 and b["bm_wing_margin"].size > 0:
-            wing_bm = (
-                np.setdiff1d(b["bm_wing_margin"], b["grn_wing"], assume_unique=True)
-                if b["grn_wing"].size > 0
-                else b["bm_wing_margin"]
-            )
-            if wing_bm.size > 0:
-                engine.add_external_conductance(wing_bm, g_exc_nS=float(c.tactile_g_exc_max_ns * wd))
+        if use_batch:
+            buf_c[sm["dust_head"]] = float(c.tactile_g_exc_max_ns * hd) if hd > 1e-4 else 0.0
+            buf_c[sm["dust_abd"]] = float(c.tactile_g_exc_max_ns * ad) if ad > 1e-4 else 0.0
+            buf_c[sm["dust_notum"]] = float(c.tactile_g_exc_max_ns * td) if td > 1e-4 else 0.0
+            buf_c[sm["dust_wing"]] = float(c.tactile_g_exc_max_ns * wd) if wd > 1e-4 else 0.0
+        else:
+            if hd > 1e-4 and b["bm_eye_head"].size > 0:
+                engine.add_external_conductance(b["bm_eye_head"], g_exc_nS=float(c.tactile_g_exc_max_ns * hd))
+            if ad > 1e-4 and b["bm_abdomen"].size > 0:
+                abd_sn = (
+                    np.setdiff1d(b["bm_abdomen"], b["groom_post_abd"], assume_unique=True)
+                    if b["groom_post_abd"].size > 0
+                    else b["bm_abdomen"]
+                )
+                if abd_sn.size > 0:
+                    engine.add_external_conductance(abd_sn, g_exc_nS=float(c.tactile_g_exc_max_ns * ad))
+            if td > 1e-4 and b["bm_notum"].size > 0:
+                engine.add_external_conductance(b["bm_notum"], g_exc_nS=float(c.tactile_g_exc_max_ns * td))
+            if wd > 1e-4 and b["bm_wing_margin"].size > 0:
+                wing_bm = (
+                    np.setdiff1d(b["bm_wing_margin"], b["grn_wing"], assume_unique=True)
+                    if b["grn_wing"].size > 0
+                    else b["bm_wing_margin"]
+                )
+                if wing_bm.size > 0:
+                    engine.add_external_conductance(wing_bm, g_exc_nS=float(c.tactile_g_exc_max_ns * wd))
 
         # Escape DNs (DNp01/02/04/11) are driven strictly via mechanosensory/visual -> DN CSR pathways.
         g_esc = 0.0
@@ -1654,6 +1861,8 @@ class WorldAndNaturalRLPort:
         sour_acid: float,
         carbonation: float,
         tarsal_taste: np.ndarray | Sequence[float] | None,
+        tarsal_sweet: np.ndarray | Sequence[float] | None = None,
+        tarsal_bitter: np.ndarray | Sequence[float] | None = None,
         female_pheromone_7_11_hd: float,
         male_pheromone_7_t: float,
         heat_nociception: float,
@@ -1734,24 +1943,93 @@ class WorldAndNaturalRLPort:
             leg_gates = np.ones(6, dtype=np.float64)
             leg_gates[: min(6, raw_lg.size)] = raw_lg[: min(6, raw_lg.size)]
 
-        if tarsal_taste is not None:
-            tt = np.clip(np.nan_to_num(np.asarray(tarsal_taste, dtype=np.float64).reshape(-1), nan=0.0, posinf=1.0, neginf=0.0), 0.0, 1.0)
-            for l_i in range(min(6, tt.size)):
+        use_batch = self._world_all_idx_gpu is not None
+        sm = self._world_slot_map
+        buf_c = self._world_g_buf_cpu
+        if use_batch:
+            for l_i in range(6):
+                buf_c[sm[f"lgrn_sw_{l_i}"]] = 0.0
+                buf_c[sm[f"lgrn_bt_{l_i}"]] = 0.0
+            buf_c[sm["lgag_l"]] = 0.0
+            buf_c[sm["lgag_r"]] = 0.0
+            buf_c[sm["lglg_l"]] = 0.0
+            buf_c[sm["lglg_r"]] = 0.0
+
+        # Resolve per-leg sweet (Gr5a+) and bitter (Gr66a+) tarsal vectors with backward compatibility
+        sw_leg6: np.ndarray | None = None
+        bt_leg6: np.ndarray | None = None
+        if tarsal_sweet is not None:
+            raw_sw = np.clip(np.nan_to_num(np.asarray(tarsal_sweet, dtype=np.float64).reshape(-1), nan=0.0, posinf=1.0, neginf=0.0), 0.0, 1.0)
+            sw_leg6 = np.zeros(6, dtype=np.float64)
+            sw_leg6[: min(6, raw_sw.size)] = raw_sw[: min(6, raw_sw.size)]
+        if tarsal_bitter is not None:
+            raw_bt = np.clip(np.nan_to_num(np.asarray(tarsal_bitter, dtype=np.float64).reshape(-1), nan=0.0, posinf=1.0, neginf=0.0), 0.0, 1.0)
+            bt_leg6 = np.zeros(6, dtype=np.float64)
+            bt_leg6[: min(6, raw_bt.size)] = raw_bt[: min(6, raw_bt.size)]
+        if tarsal_taste is not None and (sw_leg6 is None or bt_leg6 is None):
+            tt_raw = np.clip(np.nan_to_num(np.asarray(tarsal_taste, dtype=np.float64), nan=0.0, posinf=1.0, neginf=0.0), 0.0, 1.0)
+            if tt_raw.ndim == 2 and tt_raw.shape[1] >= 2:
+                if sw_leg6 is None:
+                    sw_leg6 = np.zeros(6, dtype=np.float64)
+                    sw_leg6[: min(6, tt_raw.shape[0])] = tt_raw[: min(6, tt_raw.shape[0]), 0]
+                if bt_leg6 is None:
+                    bt_leg6 = np.zeros(6, dtype=np.float64)
+                    bt_leg6[: min(6, tt_raw.shape[0])] = tt_raw[: min(6, tt_raw.shape[0]), 1]
+            else:
+                tt_1d = tt_raw.reshape(-1)
+                if sw_leg6 is None:
+                    sw_leg6 = np.zeros(6, dtype=np.float64)
+                    sw_leg6[: min(6, tt_1d.size)] = tt_1d[: min(6, tt_1d.size)]
+
+        self.last_tarsal_sweet_6.fill(0.0)
+        self.last_tarsal_bitter_6.fill(0.0)
+        if sw_leg6 is not None or bt_leg6 is not None:
+            for l_i in range(6):
                 gate_i = float(leg_gates[l_i]) if leg_gates is not None else 1.0
-                g_leg = float(c.grn_g_exc_max_ns * tt[l_i] * gate_i)
-                if g_leg > 1e-4 and len(self._leg_grn_sn[l_i]) > 0:
-                    engine.add_external_conductance(self._leg_grn_sn[l_i], g_exc_nS=g_leg)
+                if sw_leg6 is not None:
+                    sv = float(sw_leg6[l_i] * gate_i)
+                    self.last_tarsal_sweet_6[l_i] = sv
+                    g_sw = float(c.grn_g_exc_max_ns * sv)
+                    if use_batch:
+                        buf_c[sm[f"lgrn_sw_{l_i}"]] = g_sw if g_sw > 1e-4 else 0.0
+                    elif g_sw > 1e-4 and len(self._leg_grn_sweet[l_i]) > 0:
+                        engine.add_external_conductance(self._leg_grn_sweet[l_i], g_exc_nS=g_sw)
+                if bt_leg6 is not None:
+                    bv = float(bt_leg6[l_i] * gate_i)
+                    self.last_tarsal_bitter_6[l_i] = bv
+                    g_bt = float(c.grn_g_exc_max_ns * bv)
+                    if use_batch:
+                        buf_c[sm[f"lgrn_bt_{l_i}"]] = g_bt if g_bt > 1e-4 else 0.0
+                    elif g_bt > 1e-4 and len(self._leg_grn_bitter[l_i]) > 0:
+                        engine.add_external_conductance(self._leg_grn_bitter[l_i], g_exc_nS=g_bt)
         else:
-            tarsal_chem = max(self._sweet_state, self._water_state, self._bitter_state, self._amino_state, self._low_salt_state)
-            if tarsal_chem > 1e-4:
-                gate_l = float(max(leg_gates[0], leg_gates[1], leg_gates[4])) if leg_gates is not None else 1.0
-                gate_r = float(max(leg_gates[2], leg_gates[3], leg_gates[5])) if leg_gates is not None else 1.0
-                g_tl = float(0.80 * c.grn_g_exc_max_ns * tarsal_chem * gate_l)
-                g_tr = float(0.80 * c.grn_g_exc_max_ns * tarsal_chem * gate_r)
-                if len(b["grn_lgag_l"]) > 0 and g_tl > 1e-4:
-                    engine.add_external_conductance(b["grn_lgag_l"], g_exc_nS=g_tl)
-                if len(b["grn_lgag_r"]) > 0 and g_tr > 1e-4:
-                    engine.add_external_conductance(b["grn_lgag_r"], g_exc_nS=g_tr)
+            # Separate appetitive vs aversive tarsal GRN channels (never pool bitter into sweet LgAG!)
+            tarsal_app = max(self._sweet_state, self._water_state, self._amino_state, self._low_salt_state)
+            tarsal_avd = self._bitter_state
+            gate_l = float(max(leg_gates[0], leg_gates[1], leg_gates[4])) if leg_gates is not None else 1.0
+            gate_r = float(max(leg_gates[2], leg_gates[3], leg_gates[5])) if leg_gates is not None else 1.0
+            if tarsal_app > 1e-4:
+                g_tl = float(0.80 * c.grn_g_exc_max_ns * tarsal_app * gate_l)
+                g_tr = float(0.80 * c.grn_g_exc_max_ns * tarsal_app * gate_r)
+                if use_batch:
+                    buf_c[sm["lgag_l"]] = g_tl if g_tl > 1e-4 else 0.0
+                    buf_c[sm["lgag_r"]] = g_tr if g_tr > 1e-4 else 0.0
+                else:
+                    if len(b["grn_lgag_l"]) > 0 and g_tl > 1e-4:
+                        engine.add_external_conductance(b["grn_lgag_l"], g_exc_nS=g_tl)
+                    if len(b["grn_lgag_r"]) > 0 and g_tr > 1e-4:
+                        engine.add_external_conductance(b["grn_lgag_r"], g_exc_nS=g_tr)
+            if tarsal_avd > 1e-4:
+                g_bl = float(0.80 * c.grn_g_exc_max_ns * tarsal_avd * gate_l)
+                g_br = float(0.80 * c.grn_g_exc_max_ns * tarsal_avd * gate_r)
+                if use_batch:
+                    buf_c[sm["lglg_l"]] = g_bl if g_bl > 1e-4 else 0.0
+                    buf_c[sm["lglg_r"]] = g_br if g_br > 1e-4 else 0.0
+                else:
+                    if len(b["grn_lglg_l"]) > 0 and g_bl > 1e-4:
+                        engine.add_external_conductance(b["grn_lglg_l"], g_exc_nS=g_bl)
+                    if len(b["grn_lglg_r"]) > 0 and g_br > 1e-4:
+                        engine.add_external_conductance(b["grn_lglg_r"], g_exc_nS=g_br)
 
         #    - Organ 2 & 3: External labellar bristles (`LB1..4` + `BM_Taste` NOMPC) & inner taste pegs (`tpGRN` + `TPMN1/2`)
         #      (Jeong et al. 2016; Sánchez-Alcañiz et al. 2017; Zhou et al. 2019)
@@ -1810,7 +2088,9 @@ class WorldAndNaturalRLPort:
             ("bm_pharynx_flow", g_aphm),
             ("grn_wing", g_wing_grn),
         ):
-            if len(b[key_b]) > 0 and gv > 1e-4:
+            if use_batch:
+                buf_c[sm[key_b]] = float(gv) if gv > 1e-4 else 0.0
+            elif len(b[key_b]) > 0 and gv > 1e-4:
                 engine.add_external_conductance(b[key_b], g_exc_nS=float(gv))
 
         # 6. Foreleg/Wing Contact Pheromones (`ppk25+` F-cells vs `ppk23+/ppk25-` M-cells) & True Nociceptors
@@ -1819,12 +2099,17 @@ class WorldAndNaturalRLPort:
         g_pher_m = c.pheromone_g_exc_max_ns * self._pher_m_state * foreleg_gate
         g_noci = c.noci_g_exc_max_ns * self._noci_state
 
-        if len(b["pheromone_f"]) > 0 and g_pher_f > 1e-4:
-            engine.add_external_conductance(b["pheromone_f"], g_exc_nS=float(g_pher_f))
-        if len(b["pheromone_m"]) > 0 and g_pher_m > 1e-4:
-            engine.add_external_conductance(b["pheromone_m"], g_exc_nS=float(g_pher_m))
-        if len(b["nociceptor"]) > 0 and g_noci > 1e-4:
-            engine.add_external_conductance(b["nociceptor"], g_exc_nS=float(g_noci))
+        if use_batch:
+            buf_c[sm["pheromone_f"]] = float(g_pher_f) if g_pher_f > 1e-4 else 0.0
+            buf_c[sm["pheromone_m"]] = float(g_pher_m) if g_pher_m > 1e-4 else 0.0
+            buf_c[sm["nociceptor"]] = float(g_noci) if g_noci > 1e-4 else 0.0
+        else:
+            if len(b["pheromone_f"]) > 0 and g_pher_f > 1e-4:
+                engine.add_external_conductance(b["pheromone_f"], g_exc_nS=float(g_pher_f))
+            if len(b["pheromone_m"]) > 0 and g_pher_m > 1e-4:
+                engine.add_external_conductance(b["pheromone_m"], g_exc_nS=float(g_pher_m))
+            if len(b["nociceptor"]) > 0 and g_noci > 1e-4:
+                engine.add_external_conductance(b["nociceptor"], g_exc_nS=float(g_noci))
 
         # 7. Sub-Saturating Modality-Partitioned Ascending Reinforcement (`OA-VUMa -> PAM_STM`, `PAM_water`, `PPL1`)
         #    Deletes the indiscriminate 2,164-cell `idx_SEZ` & 1,846-cell `idx_AN` clamps!
@@ -1846,19 +2131,30 @@ class WorldAndNaturalRLPort:
             g_pam_sweet = c.dan_pam_sweet_stm_ns * self._us_sweet_stm
             g_pam_water = c.dan_pam_water_ns * self._us_water_stm
             g_ppl1 = c.dan_ppl1_punish_ns * self._us_punish
-            if len(b["oa_vuma"]) > 0 and self._us_sweet_stm > 1e-4:
-                engine.add_external_conductance(b["oa_vuma"], g_exc_nS=float(2.4 * self._us_sweet_stm))
-            if len(b["pam_sweet_stm"]) > 0 and g_pam_sweet > 1e-4:
-                engine.add_external_conductance(b["pam_sweet_stm"], g_exc_nS=float(g_pam_sweet))
-            if len(b["pam_water"]) > 0 and g_pam_water > 1e-4:
-                engine.add_external_conductance(b["pam_water"], g_exc_nS=float(g_pam_water))
-            if len(b["ppl1_punish"]) > 0 and g_ppl1 > 1e-4:
-                engine.add_external_conductance(b["ppl1_punish"], g_exc_nS=float(g_ppl1))
+            if use_batch:
+                buf_c[sm["oa_vuma"]] = float(2.4 * self._us_sweet_stm) if self._us_sweet_stm > 1e-4 else 0.0
+                buf_c[sm["pam_sweet_stm"]] = float(g_pam_sweet) if g_pam_sweet > 1e-4 else 0.0
+                buf_c[sm["pam_water"]] = float(g_pam_water) if g_pam_water > 1e-4 else 0.0
+                buf_c[sm["ppl1_punish"]] = float(g_ppl1) if g_ppl1 > 1e-4 else 0.0
+            else:
+                if len(b["oa_vuma"]) > 0 and self._us_sweet_stm > 1e-4:
+                    engine.add_external_conductance(b["oa_vuma"], g_exc_nS=float(2.4 * self._us_sweet_stm))
+                if len(b["pam_sweet_stm"]) > 0 and g_pam_sweet > 1e-4:
+                    engine.add_external_conductance(b["pam_sweet_stm"], g_exc_nS=float(g_pam_sweet))
+                if len(b["pam_water"]) > 0 and g_pam_water > 1e-4:
+                    engine.add_external_conductance(b["pam_water"], g_exc_nS=float(g_pam_water))
+                if len(b["ppl1_punish"]) > 0 and g_ppl1 > 1e-4:
+                    engine.add_external_conductance(b["ppl1_punish"], g_exc_nS=float(g_ppl1))
         else:
             # Default: zero direct US -> DAN bypass; primary GRNs/nociceptors recruit DANs via SEZ/VNC CSR pathways.
             g_pam_sweet = 0.0
             g_pam_water = 0.0
             g_ppl1 = 0.0
+            if use_batch:
+                buf_c[sm["oa_vuma"]] = 0.0
+                buf_c[sm["pam_sweet_stm"]] = 0.0
+                buf_c[sm["pam_water"]] = 0.0
+                buf_c[sm["ppl1_punish"]] = 0.0
 
         return {
             "g_grn_sweet_nS": g_lb1,
@@ -1896,6 +2192,8 @@ class WorldAndNaturalRLPort:
         sour_acid: float = 0.0,
         carbonation: float = 0.0,
         tarsal_taste: np.ndarray | Sequence[float] | None = None,
+        tarsal_sweet: np.ndarray | Sequence[float] | None = None,
+        tarsal_bitter: np.ndarray | Sequence[float] | None = None,
         female_pheromone_7_11_hd: float = 0.0,
         male_pheromone_7_t: float = 0.0,
         heat_nociception: float = 0.0,
@@ -1918,6 +2216,7 @@ class WorldAndNaturalRLPort:
         jh_or47b_gain: float = 1.0,
         leg_contact_gates: Sequence[float] | np.ndarray | None = None,
         custom_currents_pA: Mapping[int | str, float] | None = None,
+        return_metrics: bool = True,
     ) -> dict[str, Any]:
         """Advance stereo olfaction, 7-VP thermo/hygro, somatotopic touch, 5-organ taste & natural RL by `1 ms`."""
         self._ensure_engine_bindings(engine)
@@ -1961,6 +2260,8 @@ class WorldAndNaturalRLPort:
             sour_acid=sour_acid,
             carbonation=carbonation,
             tarsal_taste=tarsal_taste,
+            tarsal_sweet=tarsal_sweet,
+            tarsal_bitter=tarsal_bitter,
             female_pheromone_7_11_hd=female_pheromone_7_11_hd,
             male_pheromone_7_t=male_pheromone_7_t,
             heat_nociception=heat_nociception,
@@ -1975,6 +2276,11 @@ class WorldAndNaturalRLPort:
             leg_contact_gates=leg_contact_gates,
         )
 
+        if self._world_all_idx_gpu is not None and self._world_g_buf_gpu is not None:
+            self._world_g_buf_gpu.copy_(torch.from_numpy(self._world_g_buf_cpu), non_blocking=True)
+            g_flat_all = self._world_g_buf_gpu.index_select(0, self._world_all_slot_gpu)
+            engine.add_external_conductance(self._world_all_idx_gpu, g_exc_nS=g_flat_all)
+
         n_custom = 0
         if custom_currents_pA:
             for key, current_val in custom_currents_pA.items():
@@ -1988,6 +2294,9 @@ class WorldAndNaturalRLPort:
                 if len(idx) > 0:
                     engine.add_external_current_pA(idx, cur)
                     n_custom += len(idx)
+
+        if not return_metrics:
+            return {}
 
         return {
             **olf_info,

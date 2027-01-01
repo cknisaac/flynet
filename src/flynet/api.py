@@ -781,6 +781,8 @@ class FlyNet:
         sky_grad_angle_rad: float = 0.0,
         wind_fwd: float = 0.0,
         wind_lat: float = 0.0,
+        tarsal_sweet_6: np.ndarray | Sequence[float] | None = None,
+        tarsal_bitter_6: np.ndarray | Sequence[float] | None = None,
         step_pharmacology: bool = True,
         _read_vision_sky_grad: bool = False,
     ) -> torch.Tensor:
@@ -898,6 +900,7 @@ class FlyNet:
                 ecdysone_20e=e20_lvl,
                 visual_wake_drive=vis_wake,
                 return_metrics=False,
+                sync_interval_ms=10,
             )
             eff_sleeping = bool(is_sleeping or self.glia.autonomous_sleeping)
 
@@ -930,39 +933,53 @@ class FlyNet:
 
         need_oa_sync = self.config.body != "dn_direct" and hasattr(self.engine, "c_oa_vuma1")
         need_sky_sync = bool(_read_vision_sky_grad) and hasattr(self.vision_port, "_sky_grad_deg_t") and hasattr(self.vision_port, "_sky_grad_ang_t")
+        is_cuda_core = self.engine.device.type == "cuda"
         if self.mb is not None:
             k_upd = max(1, int(self.mb.edge_update_interval_ms))
             need_atp = (self.glia is not None) and (((self.mb._step_counter + 1) % k_upd) == 0)
             need_pdf = self.peptides is not None
-            # Pack ATP gate, PDF occupancy, c_oa_vuma1, and skylight gradient into ONE GPU->CPU transfer per ms!
-            sync_ts: list[torch.Tensor] = []
-            sync_tags: list[str] = []
-            if need_atp:
-                sync_ts.append(self.glia._compute_atp_ltm_gate_tensor().reshape(()).to(dtype=torch.float32))
-                sync_tags.append("atp")
-            if need_pdf:
-                sync_ts.append(self.peptides.r_occ[2].reshape(()).to(dtype=torch.float32))
-                sync_tags.append("pdf")
-            if need_oa_sync:
-                sync_ts.append(self.engine.c_oa_vuma1.reshape(()).to(dtype=torch.float32))
-                sync_tags.append("oa")
-            if need_sky_sync:
-                sync_ts.append(self.vision_port._sky_grad_deg_t.reshape(()).to(device=self.engine.device, dtype=torch.float32))
-                sync_tags.append("sky_d")
-                sync_ts.append(self.vision_port._sky_grad_ang_t.reshape(()).to(device=self.engine.device, dtype=torch.float32))
-                sync_tags.append("sky_a")
-            sync_vals: dict[str, float] = {}
-            if sync_ts:
-                packed = torch.stack(sync_ts).detach().cpu().tolist()
-                for tag_k, v_k in zip(sync_tags, packed):
-                    sync_vals[tag_k] = float(v_k)
-            atp_g = sync_vals.get("atp", 1.0)
-            pdf_v = sync_vals.get("pdf", self.viscera.pdf_level if self.viscera is not None else 0.60)
-            if need_oa_sync:
-                self._last_oa_vuma1_f = sync_vals.get("oa", 0.0)
-            if "sky_d" in sync_vals:
-                sky_grad_degree = sync_vals["sky_d"]
-                sky_grad_angle_rad = sync_vals["sky_a"]
+            atp_g_t: torch.Tensor | None = None
+            pdf_v_t: torch.Tensor | None = None
+            sky_d_t: torch.Tensor | None = None
+            if is_cuda_core:
+                # Zero-sync GPU tensor handoff directly into MB & PanCNS CUDAGraphs (eliminates mid-step D2H stall!)
+                if need_atp:
+                    atp_g_t = self.glia._compute_atp_ltm_gate_tensor().reshape(()).to(dtype=torch.float32)
+                if need_pdf:
+                    pdf_v_t = self.peptides.r_occ[2].reshape(()).to(dtype=torch.float32)
+                if need_sky_sync:
+                    sky_d_t = self.vision_port._sky_grad_deg_t.reshape(()).to(device=self.engine.device, dtype=torch.float32)
+                atp_g = 1.0
+                pdf_v = self.viscera.pdf_level if self.viscera is not None else 0.60
+            else:
+                sync_ts: list[torch.Tensor] = []
+                sync_tags: list[str] = []
+                if need_atp:
+                    sync_ts.append(self.glia._compute_atp_ltm_gate_tensor().reshape(()).to(dtype=torch.float32))
+                    sync_tags.append("atp")
+                if need_pdf:
+                    sync_ts.append(self.peptides.r_occ[2].reshape(()).to(dtype=torch.float32))
+                    sync_tags.append("pdf")
+                if need_oa_sync:
+                    sync_ts.append(self.engine.c_oa_vuma1.reshape(()).to(dtype=torch.float32))
+                    sync_tags.append("oa")
+                if need_sky_sync:
+                    sync_ts.append(self.vision_port._sky_grad_deg_t.reshape(()).to(device=self.engine.device, dtype=torch.float32))
+                    sync_tags.append("sky_d")
+                    sync_ts.append(self.vision_port._sky_grad_ang_t.reshape(()).to(device=self.engine.device, dtype=torch.float32))
+                    sync_tags.append("sky_a")
+                sync_vals: dict[str, float] = {}
+                if sync_ts:
+                    packed = torch.stack(sync_ts).detach().cpu().tolist()
+                    for tag_k, v_k in zip(sync_tags, packed):
+                        sync_vals[tag_k] = float(v_k)
+                atp_g = sync_vals.get("atp", 1.0)
+                pdf_v = sync_vals.get("pdf", self.viscera.pdf_level if self.viscera is not None else 0.60)
+                if need_oa_sync:
+                    self._last_oa_vuma1_f = sync_vals.get("oa", 0.0)
+                if "sky_d" in sync_vals:
+                    sky_grad_degree = sync_vals["sky_d"]
+                    sky_grad_angle_rad = sync_vals["sky_a"]
 
             zt_mb = self.viscera.circadian_hour if self.viscera is not None else None
             clk_amp = self.viscera.circadian_clock_amplitude if self.viscera is not None else 0.0
@@ -973,34 +990,43 @@ class FlyNet:
             self.mb.step_1ms(
                 self.engine,
                 atp_ltm_gate=float(atp_g),
+                atp_ltm_gate_t=atp_g_t,
                 sleep_stage=slp_stage,
                 replay_ripple_wave=ripple_w,
                 zt_hour=zt_mb,
                 clock_amp=clk_amp,
                 pdf_occ=float(pdf_v),
+                pdf_occ_t=pdf_v_t,
                 ecdysone_20e=float(e20_mb),
                 hunger_drive=h_mb,
                 dnpf_level=dnpf_mb,
                 energy_reserve=eres_mb,
             )
         elif need_oa_sync or need_sky_sync:
-            sync_ts_light: list[torch.Tensor] = []
-            sync_tags_light: list[str] = []
-            if need_oa_sync:
-                sync_ts_light.append(self.engine.c_oa_vuma1.reshape(()).to(dtype=torch.float32))
-                sync_tags_light.append("oa")
-            if need_sky_sync:
-                sync_ts_light.append(self.vision_port._sky_grad_deg_t.reshape(()).to(device=self.engine.device, dtype=torch.float32))
-                sync_tags_light.append("sky_d")
-                sync_ts_light.append(self.vision_port._sky_grad_ang_t.reshape(()).to(device=self.engine.device, dtype=torch.float32))
-                sync_tags_light.append("sky_a")
-            packed_light = torch.stack(sync_ts_light).detach().cpu().tolist()
-            vals_light = {tag_k: float(v_k) for tag_k, v_k in zip(sync_tags_light, packed_light)}
-            if need_oa_sync:
-                self._last_oa_vuma1_f = vals_light["oa"]
-            if "sky_d" in vals_light:
-                sky_grad_degree = vals_light["sky_d"]
-                sky_grad_angle_rad = vals_light["sky_a"]
+            sky_d_t = None
+            if is_cuda_core:
+                if need_sky_sync:
+                    sky_d_t = self.vision_port._sky_grad_deg_t.reshape(()).to(device=self.engine.device, dtype=torch.float32)
+            else:
+                sync_ts_light: list[torch.Tensor] = []
+                sync_tags_light: list[str] = []
+                if need_oa_sync:
+                    sync_ts_light.append(self.engine.c_oa_vuma1.reshape(()).to(dtype=torch.float32))
+                    sync_tags_light.append("oa")
+                if need_sky_sync:
+                    sync_ts_light.append(self.vision_port._sky_grad_deg_t.reshape(()).to(device=self.engine.device, dtype=torch.float32))
+                    sync_tags_light.append("sky_d")
+                    sync_ts_light.append(self.vision_port._sky_grad_ang_t.reshape(()).to(device=self.engine.device, dtype=torch.float32))
+                    sync_tags_light.append("sky_a")
+                packed_light = torch.stack(sync_ts_light).detach().cpu().tolist()
+                vals_light = {tag_k: float(v_k) for tag_k, v_k in zip(sync_tags_light, packed_light)}
+                if need_oa_sync:
+                    self._last_oa_vuma1_f = vals_light["oa"]
+                if "sky_d" in vals_light:
+                    sky_grad_degree = vals_light["sky_d"]
+                    sky_grad_angle_rad = vals_light["sky_a"]
+        else:
+            sky_d_t = None
 
         if self.pan_plasticity is not None:
             ka_da = self.mb.c_da_kc.max(dim=1).values if self.mb is not None else None
@@ -1015,21 +1041,25 @@ class FlyNet:
                 sky_pol_degree=sky_pol_degree,
                 sky_pol_angle_rad=sky_pol_angle_rad,
                 sky_grad_degree=sky_grad_degree,
+                sky_grad_deg_t=sky_d_t,
                 sky_grad_angle_rad=sky_grad_angle_rad,
                 wind_fwd=wind_fwd,
                 wind_lat=wind_lat,
+                tarsal_sweet_6=tarsal_sweet_6,
+                tarsal_bitter_6=tarsal_bitter_6,
                 ka_local_da=ka_da,
                 return_metrics=False,
             )
 
         # Synaptic Homeostasis Hypothesis (SHY; Bushey, Tononi & Cirelli Science 2011) slow-wave downscaling!
-        if eff_sleeping and self.glia is not None and self.glia.delta_wave_power > 1e-4:
-            dt_s_1 = self.config.dt_ms * 1e-3
-            dp = self.glia.delta_wave_power
-            if self.mb is not None:
-                self.mb.apply_shy_sleep_downscaling(dp, dt_s_1)
-            if self.pan_plasticity is not None:
-                self.pan_plasticity.apply_shy_sleep_downscaling(dp, dt_s_1)
+        if eff_sleeping and self.glia is not None:
+            dp = float(self.glia._last_delta_power) if is_cuda_core else self.glia.delta_wave_power
+            if dp > 1e-4:
+                dt_s_1 = self.config.dt_ms * 1e-3
+                if self.mb is not None:
+                    self.mb.apply_shy_sleep_downscaling(dp, dt_s_1)
+                if self.pan_plasticity is not None:
+                    self.pan_plasticity.apply_shy_sleep_downscaling(dp, dt_s_1)
         return spikes
 
     @torch.no_grad()
@@ -1059,6 +1089,8 @@ class FlyNet:
         carbonation: float | None = None,
         caloric_density: float | None = None,
         tarsal_taste: np.ndarray | Sequence[float] | None = None,
+        tarsal_sweet: np.ndarray | Sequence[float] | None = None,
+        tarsal_bitter: np.ndarray | Sequence[float] | None = None,
         female_pheromone_7_11_hd: float | None = None,
         male_pheromone_7_t: float | None = None,
         cva_pheromone: float | None = None,
@@ -1095,6 +1127,8 @@ class FlyNet:
             ("carbonation", carbonation),
             ("caloric_density", caloric_density),
             ("tarsal_taste", tarsal_taste),
+            ("tarsal_sweet", tarsal_sweet),
+            ("tarsal_bitter", tarsal_bitter),
             ("female_pheromone_7_11_hd", female_pheromone_7_11_hd),
             ("male_pheromone_7_t", male_pheromone_7_t),
             ("cva_pheromone", cva_pheromone),
@@ -1183,9 +1217,10 @@ class FlyNet:
         vel_scale = 0.08 if is_mujoco else 1.0
 
         # Pre-upload & corneal-PSF pre-blur unchanged video frames once per outer `fly.step()` call
-        # so multi-substep calls (e.g. 16-17 ms @ 60 Hz) never repeat 8 F.conv2d ops & H2D copies!
+        # so multi-substep calls (e.g. 16-17 ms @ 60 Hz) never repeat 8 F.conv2d ops, H2D copies, or 17 ocelli D2H downloads!
         s_vis_dev: Any = s.vision
         vis_preblur: tuple[torch.Tensor, torch.Tensor | None] | None = None
+        pre_ocelli_3: np.ndarray | None = None
         if s.vision is not None:
             if isinstance(s.vision, torch.Tensor):
                 s_vis_dev = s.vision.detach().to(device=dev)
@@ -1193,6 +1228,8 @@ class FlyNet:
                 s_vis_dev = torch.as_tensor(np.asarray(s.vision), device=dev)
             if n_substeps > 1 and hasattr(self.vision_port, "preblur_image_frame"):
                 vis_preblur = self.vision_port.preblur_image_frame(s_vis_dev)
+            if s.ocelli is None and last_pose.get("head_world_rotmat", None) is None:
+                pre_ocelli_3 = self.ocelli_port.extract_dorsal_irradiance(vision=s.vision)
 
         for _ in range(n_substeps):
             self.pharmacology.step_1ms(self.engine)
@@ -1227,10 +1264,11 @@ class FlyNet:
                 )
                 read_vis_sky = hasattr(self.vision_port, "_sky_grad_deg_t") and hasattr(self.vision_port, "_sky_grad_ang_t")
             if s.vision is not None or s.ocelli is not None:
+                use_pre_oc = pre_ocelli_3 is not None and r_head_w is None
                 self.ocelli_port.step_1ms(
                     self.engine,
-                    ocelli=s.ocelli,
-                    vision=s_vis_dev,
+                    ocelli=pre_ocelli_3 if use_pre_oc else s.ocelli,
+                    vision=None if use_pre_oc else s_vis_dev,
                     body_pose=last_pose,
                     R_head_world=r_head_w,
                 )
@@ -1314,6 +1352,8 @@ class FlyNet:
                 sour_acid=s.sour_acid,
                 carbonation=s.carbonation,
                 tarsal_taste=s.tarsal_taste,
+                tarsal_sweet=s.tarsal_sweet,
+                tarsal_bitter=s.tarsal_bitter,
                 female_pheromone_7_11_hd=s.female_pheromone_7_11_hd,
                 male_pheromone_7_t=s.male_pheromone_7_t,
                 heat_nociception=s.heat_nociception,
@@ -1335,6 +1375,7 @@ class FlyNet:
                 ant_angles_rad=ant_angles,
                 leg_contact_gates=leg_gates,
                 custom_currents_pA=s.custom_currents_pA,
+                return_metrics=False,
             )
             self.opto.step_1ms(self.engine, sample_probes=False)
             # v1.6.0: Bristle touch propagates strictly through primary mechanosensory afferents
@@ -1385,6 +1426,8 @@ class FlyNet:
                 sky_grad_angle_rad=sky_grad_ang,
                 wind_fwd=w_fwd,
                 wind_lat=w_lat,
+                tarsal_sweet_6=self.world_port.last_tarsal_sweet_6,
+                tarsal_bitter_6=self.world_port.last_tarsal_bitter_6,
                 step_pharmacology=False,
                 _read_vision_sky_grad=read_vis_sky,
             )
@@ -1411,16 +1454,28 @@ class FlyNet:
             if motor_out.body_pose:
                 last_pose = motor_out.body_pose
                 self._last_body_pose = last_pose
+            if dev.type == "cuda" and need_body_oa and hasattr(self.body_port, "last_engine_oa_vuma1"):
+                self._last_oa_vuma1_f = float(self.body_port.last_engine_oa_vuma1)
             self._last_v_fwd = float(np.clip(motor_out.forward * vel_scale, -1.5, 1.5))
             self._last_v_lat = float(np.clip(-motor_out.lateral * vel_scale, -1.5, 1.5))
 
         assert motor_out is not None
+        need_oa_tel_sync = (
+            dev.type == "cuda"
+            and need_body_oa
+            and not hasattr(self.body_port, "last_engine_oa_vuma1")
+            and hasattr(self.engine, "c_oa_vuma1")
+        )
         tel_tensors = [total_spikes_t, mbon_app_t, mbon_avd_t] + [dn_sums_t[k] for k in self._dn_telemetry_names]
+        if need_oa_tel_sync:
+            tel_tensors.append(self.engine.c_oa_vuma1.reshape(()).to(dtype=torch.float32))
         tel_vals = torch.stack(tel_tensors).detach().cpu().tolist()
         total_spikes = int(round(tel_vals[0]))
         mbon_app_spikes = float(tel_vals[1])
         mbon_avd_spikes = float(tel_vals[2])
         dn_spike_sums = {k: float(tel_vals[3 + i]) for i, k in enumerate(self._dn_telemetry_names)}
+        if need_oa_tel_sync:
+            self._last_oa_vuma1_f = float(tel_vals[-1])
 
         telemetry = self._build_telemetry(
             n_substeps=n_substeps,
@@ -1496,12 +1551,21 @@ class FlyNet:
             self._last_v_fwd = float(np.clip(m_rest.forward * vs_rest, -1.5, 1.5))
             self._last_v_lat = float(np.clip(-m_rest.lateral * vs_rest, -1.5, 1.5))
 
+        need_oa_rest_sync = (
+            dev.type == "cuda"
+            and self.config.body != "dn_direct"
+            and hasattr(self.engine, "c_oa_vuma1")
+        )
         tel_tensors = [total_spikes_t, mbon_app_t, mbon_avd_t] + [dn_sums_t[k] for k in self._dn_telemetry_names]
+        if need_oa_rest_sync:
+            tel_tensors.append(self.engine.c_oa_vuma1.reshape(()).to(dtype=torch.float32))
         tel_vals = torch.stack(tel_tensors).detach().cpu().tolist()
         total_spikes = int(round(tel_vals[0]))
         mbon_app_spikes = float(tel_vals[1])
         mbon_avd_spikes = float(tel_vals[2])
         dn_spike_sums = {k: float(tel_vals[3 + i]) for i, k in enumerate(self._dn_telemetry_names)}
+        if need_oa_rest_sync:
+            self._last_oa_vuma1_f = float(tel_vals[-1])
 
         return self._build_telemetry(
             n_substeps=n_ms,
@@ -1690,7 +1754,7 @@ class FlyNet:
         eng_sd = self.engine.state_dict()
         arrays: dict[str, np.ndarray] = {
             "meta__schema_version": np.array([2], dtype=np.int32),
-            "meta__flynet_version": np.array(["1.5.2"]),
+            "meta__flynet_version": np.array(["1.5.3"]),
             "meta__preset": np.array([str(eng_sd["preset"])]),
             "meta__sex": np.array([str(self.config.sex)]),
             "meta__num_neurons": np.array([int(eng_sd["num_neurons"])], dtype=np.int64),

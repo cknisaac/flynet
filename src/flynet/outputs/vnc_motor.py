@@ -504,6 +504,8 @@ class HeadlessVNCMotorPort:
         self._readout_union_idx = np.empty(0, dtype=np.int64)
         self._readout_idx_gpu: Any | None = None
         self._compact_spikes_buf = np.empty(0, dtype=np.float64)
+        self._oa_vuma1_synced: bool = False
+        self.last_engine_oa_vuma1: float = 0.0
 
         self._mn_buf = np.zeros((6, 12, 3), dtype=np.float64)
         self._ttm_buf = np.zeros(6, dtype=np.float64)
@@ -542,7 +544,7 @@ class HeadlessVNCMotorPort:
         dev = getattr(self._engine, "device", None) if self._engine is not None else None
         self._readout_idx_gpu = _build_readout_tensor(self._readout_union_idx, device=dev)
 
-    def _spikes_to_numpy_1d(self, spikes: Any) -> np.ndarray:
+    def _spikes_to_numpy_1d(self, spikes: Any, *, engine: Any | None = None) -> np.ndarray:
         if spikes is None:
             return np.empty(0, dtype=np.float64)
         if hasattr(spikes, "detach"):
@@ -565,7 +567,18 @@ class HeadlessVNCMotorPort:
                     idx_sel = _build_readout_tensor(valid_u, device=spikes.device)
                 else:
                     idx_sel = idx_t
-                vals = spikes.reshape(-1).index_select(0, idx_sel).detach().cpu().numpy()
+                oa_t_eng = getattr(engine if engine is not None else self._engine, "c_oa_vuma1", None)
+                if oa_t_eng is not None and getattr(oa_t_eng, "device", None) == spikes.device:
+                    import torch
+                    both = torch.cat(
+                        [spikes.reshape(-1).index_select(0, idx_sel), oa_t_eng.reshape(1).to(dtype=spikes.dtype)],
+                        dim=0,
+                    ).detach().cpu().numpy()
+                    vals = both[:-1]
+                    self.last_engine_oa_vuma1 = float(both[-1])
+                    self._oa_vuma1_synced = True
+                else:
+                    vals = spikes.reshape(-1).index_select(0, idx_sel).detach().cpu().numpy()
                 self._compact_spikes_buf[valid_u] = vals
                 return self._compact_spikes_buf[: min(n, self._compact_spikes_buf.size)]
             return spikes.detach().numpy().ravel().astype(np.float64, copy=False)
@@ -1143,7 +1156,11 @@ class HeadlessVNCMotorPort:
         self._cs_strain_dir_vec_6x2[:, 0] = np.tanh((0.5 * raw_load + 0.25 * (f[:, 0] - f[:, 1])) / 5.0)
         self._cs_strain_dir_vec_6x2[:, 1] = np.tanh((tau_ft_abs * np.sign(f[:, 2] - f[:, 3]) + 0.5 * tau_cxtr_pos) / 15.0)
         if self.enable_cs_feedback:
-            s_cs_comb = 0.55 * s_tr + 0.30 * s_fe + 2.0 * u_ul
+            # Damp rapid unloading burst when releasing back toward rest / during active extension
+            # so press release does not trigger a closed-loop stretch/unloading rebound double-tap.
+            ext_release = np.clip((f[:, 3] - f[:, 2]) / (np.abs(f[:, 3]) + np.abs(f[:, 2]) + 1.0), 0.0, 1.0)
+            ul_gain = np.where((ext_release > 0.15) | (raw_load < 0.25 * self._cs_peak_force_6), 0.65, 1.35)
+            s_cs_comb = 0.55 * s_tr + 0.30 * s_fe + ul_gain * u_ul
             g[:, 7] = 1.95 * (s_cs_comb / (2.8 + s_cs_comb))
         else:
             g[:, 7] = 0.0
@@ -1165,11 +1182,27 @@ class HeadlessVNCMotorPort:
 
         g_vec = delayed_g.ravel()[self._sn_flat_ch].astype(np.float32, copy=False)
         if not self._sn_has_dups:
-            eng.add_external_conductance(self._sn_flat_idx, g_exc_nS=g_vec)
+            sn_idx_gpu = getattr(self, "_sn_flat_idx_gpu", None)
+            if sn_idx_gpu is None or sn_idx_gpu.device != getattr(eng, "device", None):
+                if getattr(eng, "device", None) is not None and eng.device.type == "cuda":
+                    import torch
+                    sn_idx_gpu = torch.as_tensor(self._sn_flat_idx, dtype=torch.long, device=eng.device)
+                    self._sn_flat_idx_gpu = sn_idx_gpu
+                else:
+                    sn_idx_gpu = None
+            eng.add_external_conductance(sn_idx_gpu if sn_idx_gpu is not None else self._sn_flat_idx, g_exc_nS=g_vec)
         else:
             sum_g = np.zeros(self._sn_uniq_idx.size, dtype=np.float32)
             np.add.at(sum_g, self._sn_uniq_inv, g_vec)
-            eng.add_external_conductance(self._sn_uniq_idx, g_exc_nS=sum_g)
+            sn_u_gpu = getattr(self, "_sn_uniq_idx_gpu", None)
+            if sn_u_gpu is None or sn_u_gpu.device != getattr(eng, "device", None):
+                if getattr(eng, "device", None) is not None and eng.device.type == "cuda":
+                    import torch
+                    sn_u_gpu = torch.as_tensor(self._sn_uniq_idx, dtype=torch.long, device=eng.device)
+                    self._sn_uniq_idx_gpu = sn_u_gpu
+                else:
+                    sn_u_gpu = None
+            eng.add_external_conductance(sn_u_gpu if sn_u_gpu is not None else self._sn_uniq_idx, g_exc_nS=sum_g)
 
     def _update_effectors_and_custom(self, spikes_1d: np.ndarray) -> None:
         alpha_eff = 1.0 - math.exp(-self.dt_ms / 15.0)
@@ -1305,6 +1338,7 @@ class HeadlessVNCMotorPort:
         """Advance headless Hill-muscle VNC integrator and virtual proprioception by 1 ms."""
         oa_base = self.octopamine if octopamine is None else float(np.clip(octopamine, 0.0, 1.0))
 
+        self._oa_vuma1_synced = False
         spikes_1d = np.empty(0, dtype=np.float64)
         if mn_spikes is not None:
             counts, ttm_counts = self._unpack_explicit_mn(mn_spikes)
@@ -1313,8 +1347,14 @@ class HeadlessVNCMotorPort:
         ):
             counts, ttm_counts = self._unpack_explicit_mn(spikes)
         else:
-            spikes_1d = self._spikes_to_numpy_1d(spikes)
+            spikes_1d = self._spikes_to_numpy_1d(spikes, engine=engine)
             counts, ttm_counts = self._extract_mn_from_spikes(spikes_1d)
+        if not self._oa_vuma1_synced:
+            oa_t_eng = getattr(engine if engine is not None else self._engine, "c_oa_vuma1", None)
+            if oa_t_eng is not None and hasattr(oa_t_eng, "device"):
+                self.last_engine_oa_vuma1 = float(oa_t_eng.reshape(-1)[0].item())
+            else:
+                self.last_engine_oa_vuma1 = 0.0
 
         # Peripheral EN00B* (OA-VUM) VNC octopaminergic efferent gain modulation & segregated VNC premotor rates
         n_sp = spikes_1d.size

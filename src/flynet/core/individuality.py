@@ -1364,8 +1364,42 @@ def sync_tables_to_engine(
         "gbar_ih",
         "gbar_shaker",
         "gbar_kna",
+        "c_d",
+        "dg_dsk",
+        "dg_kcnq",
+        "f_ach_slow",
+        "u_stp_0",
     ):
         _copy_col(attr, attr)
+    if "c_d" in t and hasattr(engine, "inv_cd"):
+        dt_e = float(getattr(engine, "dt_ms", 1.0))
+        engine.inv_cd.copy_(dt_e / engine.c_d.clamp_min(0.25))
+        engine.inv_cd_trunk.copy_(dt_e / (engine._tree_trunk_frac * engine.c_d).clamp_min(0.15))
+    if "f_ach_slow" in t and hasattr(engine, "f_ach_fast"):
+        engine.f_ach_slow.clamp_(0.0, 1.0)
+        engine.f_ach_fast.copy_(1.0 - engine.f_ach_slow)
+    if "u_stp_0" in t and hasattr(engine, "inv_u_stp_0"):
+        engine.inv_u_stp_0.copy_(1.0 / torch.clamp(engine.u_stp_0, min=1e-4))
+    if "tau_rec_stp" in t and hasattr(engine, "_tau_rec_base"):
+        src_tr = torch.from_numpy(np.array(t["tau_rec_stp"], copy=True)).to(device=dev, dtype=torch.float32).unsqueeze(1)
+        engine._tau_rec_base.copy_(src_tr.clamp_min(1.0))
+    if hasattr(engine, "g_tonic_ach"):
+        if "g_tonic_ach" in t:
+            _copy_col("g_tonic_ach", "g_tonic_ach")
+        else:
+            engine.g_tonic_ach.zero_()
+    if hasattr(engine, "_cat_rel_gain_vec"):
+        engine._cat_rel_gain_vec.fill_(float(engine.cat_rel_gain))
+    if hasattr(engine, "_stp_x_floor_vec"):
+        engine._stp_x_floor_vec.fill_(float(engine.stp_x_floor))
+    if hasattr(engine, "_tau_dsk_vec"):
+        engine._tau_dsk_vec.fill_(float(engine.params["tau_dsk_ms"]))
+    if hasattr(engine, "_tau_kcnq_vec"):
+        engine._tau_kcnq_vec.fill_(float(engine.params["tau_kcnq_ms"]))
+    if hasattr(engine, "_cell_diversity_z"):
+        engine._cell_diversity_z.zero_()
+    if hasattr(engine, "_em_scale_vec"):
+        engine._em_scale_vec.fill_(1.0)
 
     # Preserve PFNa Cav3 / Ih g_ld coupling rule from MaleCNSEngine.__init__
     pfna_idx = engine.resolve_indices("PFNa")
@@ -1397,6 +1431,14 @@ def sync_tables_to_engine(
     engine.ou_drift_i.copy_(engine.g_ld * (float(engine.params["ou_mu_i_rel"]) * (1.0 - engine.q_bg) * ou_s))
     engine.ou_std_i.copy_(engine.g_ld * (float(engine.params["ou_sigma_i_rel"]) * ou_diff * ou_s))
 
+    if hasattr(engine, "_apply_bilateral_em_completeness_scaling"):
+        engine._apply_bilateral_em_completeness_scaling(t)
+    if engine.km_csr_pos.numel() > 0:
+        engine.km_orig_w = engine.w_tri_gpu.values().index_select(0, engine.km_csr_pos).clone()
+    if hasattr(engine, "_apply_intrinsic_cell_diversity"):
+        engine._apply_intrinsic_cell_diversity(t)
+    if hasattr(engine, "_recompute_kinetic_decays"):
+        engine._recompute_kinetic_decays()
     if hasattr(engine, "_apply_siz_homeostasis_scales"):
         engine._apply_siz_homeostasis_scales()
 
@@ -1460,9 +1502,24 @@ def sync_tables_to_engine(
             tree.gbar_cal_branch[m_t, k_p:] = torch.maximum(tree.gbar_cal_branch[m_t, k_p:], 0.50 * g_in_dist[m_t])
             tree.dg_dsk_branch[m_t, k_p:] = torch.maximum(tree.dg_dsk_branch[m_t, k_p:], 0.85 * g_in_dist[m_t])
             tree.dg_bk_branch[m_t, k_p:] = torch.maximum(tree.dg_bk_branch[m_t, k_p:], 0.85 * g_in_dist[m_t])
+            div_z = getattr(engine, "_cell_diversity_z", None)
+            if div_z is not None and bool(getattr(engine, "enable_intrinsic_cell_diversity", False)):
+                z_np = div_z.detach().cpu().squeeze(1).numpy()
+                slow_idxs = np.where(fam_np == 20)[0]
+                excl_idx = int(slow_idxs[0]) if len(slow_idxs) > 0 else -1
+                tonic_mn_np = is_mn_slow_inter_np & (z_np < -0.25)
+                if 0 <= excl_idx < len(tonic_mn_np):
+                    tonic_mn_np[excl_idx] = False
+                if np.any(tonic_mn_np):
+                    tm_t = torch.from_numpy(tonic_mn_np).to(device=dev)
+                    tree.dg_dsk_branch[tm_t, k_p:] = tree.dg_dsk_branch[tm_t, k_p:] * 0.60
 
         if hasattr(tree, "_plastic_lut_cache"):
             tree._plastic_lut_cache.clear()
+        if hasattr(tree, "_cg_map"):
+            tree._cg_map.clear()
+        if hasattr(engine, "_cg_map"):
+            engine._cg_map.clear()
         tree._build_segregated_branch_spmv(engine)
 
     # 4. Synchronize PanCNSPlasticity baseline edge weights & row normalization sums
@@ -1477,6 +1534,9 @@ def sync_tables_to_engine(
             ("n_ka_edges", "ka_csr_pos", "ka_orig_w", None, None),
             ("n_op_edges", "op_csr_pos", "op_orig_w", None, None),
             ("n_lal_edges", "lal_csr_pos", "lal_orig_w", None, None),
+            ("n_lal_relay_edges", "lal_relay_csr_pos", "lal_relay_orig_w", "lal_relay_row_base_sum", "lal_relay_edge_post"),
+            ("n_lal_inh_edges", "lal_inh_csr_pos", "lal_inh_orig_w", None, None),
+            ("n_op_inh_edges", "op_inh_csr_pos", "op_inh_orig_w", None, None),
         ):
             if getattr(pan_plasticity, n_attr, 0) > 0:
                 new_orig = w_vals.index_select(0, getattr(pan_plasticity, pos_attr)).detach().clone().clamp_min_(0.0)
@@ -1485,6 +1545,20 @@ def sync_tables_to_engine(
                     r_sum = getattr(pan_plasticity, row_sum_attr)
                     r_sum.zero_()
                     r_sum.index_add_(0, getattr(pan_plasticity, edge_post_attr), new_orig)
+        q_mini_ach = getattr(engine, "q_mini_ach", None)
+        for q_attr, orig_attr, pg_attr, ep_attr in (
+            ("op_q_unit", "op_orig_w", "op_post_global", "op_edge_post"),
+            ("lal_q_unit", "lal_orig_w", "lal_post_global", "lal_edge_post"),
+        ):
+            if hasattr(pan_plasticity, q_attr) and hasattr(pan_plasticity, orig_attr):
+                orig_w = getattr(pan_plasticity, orig_attr)
+                if orig_w.numel() > 0:
+                    if isinstance(q_mini_ach, torch.Tensor) and q_mini_ach.numel() >= n:
+                        pg = getattr(pan_plasticity, pg_attr).index_select(0, getattr(pan_plasticity, ep_attr))
+                        q1 = (q_mini_ach.reshape(-1).index_select(0, pg) / 5.5).clamp(0.004, 0.06)
+                    else:
+                        q1 = torch.full_like(orig_w, 0.014)
+                    setattr(pan_plasticity, q_attr, q1 * (1.0 / (1.0 + orig_w / (6.0 * q1))))
 
     # 5. Synchronize GliaMetabolismSleepEngine leak-conductance normalization buffers
     if glia is not None and hasattr(glia, "_g_ld"):
@@ -1530,6 +1604,8 @@ def sync_tables_to_engine(
     # 7. Synchronize SpatialNeuromodulatorGrid unipolar arbor release CSRs & invalidate CUDA Graph
     if spatial_neuromod is not None and hasattr(spatial_neuromod, "rebuild_from_engine"):
         spatial_neuromod.rebuild_from_engine(engine)
+    if hasattr(engine, "_cg_map"):
+        engine._cg_map.clear()
 
 
 def apply_developmental_variability(
