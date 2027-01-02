@@ -74,7 +74,7 @@ def test_v2_spaced_vs_massed_csw_erk_orb2_ltm_vs_radish_arm() -> None:
     eng = MaleCNSEngine(config=FlyConfig(preset="lite_6k", device="cpu", seed=23))
 
     def _make_mb() -> MushroomBody5Zone:
-        mb_inst = MushroomBody5Zone(eng, dt_ms=10.0)
+        mb_inst = MushroomBody5Zone(eng, dt_ms=10.0, ltm_time_acceleration=500.0)
         mb_inst._engine = None  # Pure molecular/compartmental assay without redundant CSR scatter each step
         return mb_inst
 

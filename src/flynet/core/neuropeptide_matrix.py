@@ -2043,9 +2043,14 @@ class NeuropeptideGPCRMatrix:
         else:
             self._pc1_rate_hz.mul_(self._q_pc1_rate)
         r_dsk_t = self.r_occ[PEPTIDE_NAME_TO_ID["DSK"]]
-        cva_ema_v, aipg_hz_v, r_dsk = (
-            torch.stack((self.cva_ema[0], self._pc1_rate_hz[0], r_dsk_t)).detach().cpu().tolist()
-        )
+        if self._orn_da1_idx_t.numel() == 0 and self._aipg_shared_idx_t.numel() == 0:
+            cva_ema_v = 0.0
+            aipg_hz_v = 0.0
+            r_dsk = float(r_dsk_t.item())
+        else:
+            cva_ema_v, aipg_hz_v, r_dsk = (
+                torch.stack((self.cva_ema[0], self._pc1_rate_hz[0], r_dsk_t)).detach().cpu().tolist()
+            )
 
         def _cl(x: float, lo: float, hi: float) -> float:
             return lo if x < lo else (hi if x > hi else x)

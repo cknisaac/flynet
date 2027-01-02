@@ -213,3 +213,19 @@ Applied strictly on engine-owned tensors without mutating `tables_np` or bumping
    - Damped `Ca-alpha1T` rebound (`0.35×` `gbar_cat`, `_cat_rel_gain_vec = 0.10`) on motor/premotor/non-GF DN families `[16, 18, 19, 22, 23]` while leaving `PFNa` (`fam 10`) and `CX/MB/sensory` neurons untouched.
    - Softened distal `dg_dsk_branch` (`×0.60`) on tonic-phenotype `fam 19/20` MNs (`z < -0.25`, excluding `slow_idxs[0]` for `test_r3_a2` invariance) inside both `MultiBranchDendriticTree` and `sync_tables_to_engine`.
    - Damped Campaniform Sensilla rapid-unloading burst `u_ul` gain (`0.65` during active extension / force returning below `0.25×peak`, `1.35` otherwise; down from `2.0`) in both `HeadlessVNCMotorPort` and `MuJoCoFlyBodyPort`.
+
+---
+
+## 7. `FlyNet v1.6.0` — Motor PHP/CS Polish, `build_output` Fastpath & RTX 3080 Speedup
+
+1. **Retrograde NMJ `PHP`, Campaniform Sensilla & Proprioception (`vnc_motor.py`, `mujoco_body.py`):**
+   - Weighted `php_gain` updates by motor-unit fiber fraction `_FRAC_IIA`, added `freeze_php` (coupled to `FlyNet.set_plasticity(False)`) and `reset(reset_plasticity=True|False)`.
+   - Clamped `_cs_max_unload_rate_6` to `[15.0, 180.0]` with smooth `ul_gain`, pinned H2D proprioception staging buffers, added `build_output: bool = True` to skip intermediate substep pose/output reconstruction, and exported `cs_fe_strain_6`, `cs_strain_dir_vec_6x2`, `hair_plate_6x2`, and `nmj_php_gain_6x12` in `HeadlessVNCMotorPort` `body_pose`.
+2. **RTX 3080 `fast_75k` Throughput (`vnc_motor`, `step_ms=8`, vision + tarsal + plasticity + babble):**
+   - Train `400 sim_ms`: `26.39 → 16.80 wall_ms/sim_ms` (**`1.57× faster`**, `4.7 → 7.4 FPS@8ms`)
+   - Infer `200 sim_ms` (frozen): `34.03 → 18.30 wall_ms/sim_ms` (**`1.86× faster`**)
+   - `reset(reset_plasticity_weights=False)`: `28.04 → 12.54 ms` (**`2.24× faster`**)
+   - `sleep(0.05)`: `1,360.3 → 646.9 ms` (**`2.10× faster`**, `12.94× RT`)
+   - VRAM: `669.6 → 647.0 MB` (`+0.000 MB` leak, `peak 764.8 → 737.9 MB`)
+   - `save()`: `182.9 ms` (`91.4 MB`) → `151.2 ms` (`87.4 MB`)
+   - Note: `SubMsHHEphapticSolver` vectorized `q_dsk_s`/`q_kcnq_s` via in-place CUDAGraph-safe `(N, 1)` buffers (`_cg_q_dsk_s`, `_cg_q_kcnq_s`), verified capturing and replaying cleanly on RTX 3080 (`use_cuda_graph=True, cg_captured=True`).

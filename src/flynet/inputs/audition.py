@@ -457,6 +457,8 @@ class HopfStereoAristaPort:
         self._jo_batch_idx_gpu: torch.Tensor | None = None
         self._jo_batch_slot_gpu: torch.Tensor | None = None
         self._jo_eff_idx_gpu: torch.Tensor | None = None
+        self._jo_g24_cpu_t: torch.Tensor | None = None
+        self._jo_g24_gpu: torch.Tensor | None = None
         self._audio_queue: np.ndarray | None = None
         self._audio_cursor_ms: int = 0
         self._pending_wind: np.ndarray | None = None
@@ -879,6 +881,8 @@ class HopfStereoAristaPort:
             if idx_chunks:
                 self._jo_batch_idx_gpu = torch.as_tensor(np.concatenate(idx_chunks), dtype=torch.long, device=dev)
                 self._jo_batch_slot_gpu = torch.as_tensor(np.concatenate(slot_chunks), dtype=torch.long, device=dev)
+                self._jo_g24_cpu_t = torch.zeros(24, dtype=torch.float32, pin_memory=(dev.type == "cuda"))
+                self._jo_g24_gpu = torch.zeros(24, dtype=torch.float32, device=dev)
             if len(jo_eff) > 0:
                 self._jo_eff_idx_gpu = torch.as_tensor(jo_eff, dtype=torch.long, device=dev)
 
@@ -959,6 +963,7 @@ class HopfStereoAristaPort:
         z_row[1] = z2
         return y
 
+    @torch.no_grad()
     def step_1ms(
         self,
         engine: Any,
@@ -1320,8 +1325,13 @@ class HopfStereoAristaPort:
         )
         g24 = np.where(g24 > 1e-5, g24, 0.0)
         if self._jo_batch_idx_gpu is not None and self._jo_batch_slot_gpu is not None:
-            g24_gpu = torch.from_numpy(g24).to(device=self._jo_batch_idx_gpu.device)
-            g_flat = g24_gpu.index_select(0, self._jo_batch_slot_gpu)
+            if self._jo_g24_cpu_t is not None and self._jo_g24_gpu is not None:
+                self._jo_g24_cpu_t.numpy()[:] = g24
+                self._jo_g24_gpu.copy_(self._jo_g24_cpu_t, non_blocking=(self._jo_g24_gpu.device.type == "cuda"))
+                g_flat = self._jo_g24_gpu.index_select(0, self._jo_batch_slot_gpu)
+            else:
+                g24_gpu = torch.from_numpy(g24).to(device=self._jo_batch_idx_gpu.device)
+                g_flat = g24_gpu.index_select(0, self._jo_batch_slot_gpu)
             engine.add_external_conductance(self._jo_batch_idx_gpu, g_exc_nS=g_flat)
         else:
             for slot_i, key_idx in enumerate(self._jo_channel_order):

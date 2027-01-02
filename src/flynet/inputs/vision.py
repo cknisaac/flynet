@@ -1200,8 +1200,9 @@ class CompoundEyeVisionPort:
         self._cg_scalars = torch.zeros(10, dtype=torch.float32, device=dev)
         self._cg_r_adapt_uninit = torch.zeros((), dtype=torch.bool, device=dev)
         self._cg: Any = None
+        self._cg_map: dict[bool, Any] = {}
         self._cg_failed: bool = False
-        self._cg_cpu_scalars: torch.Tensor = torch.zeros(10, dtype=torch.float32)
+        self._cg_cpu_scalars: torch.Tensor = torch.zeros(10, dtype=torch.float32, pin_memory=(dev.type == "cuda"))
         self._cg_pre: Any = None
         self._cg_pre_failed: bool = False
         self._cg_pre_shape: tuple[int, int, bool] | None = None
@@ -1526,16 +1527,15 @@ class CompoundEyeVisionPort:
                     chi = chi.view(1, 1)
                 elif chi.shape == (N_HEX_COLS,):
                     chi = chi.unsqueeze(0)
-            if bool(torch.isfinite(chi).all().item()):
-                # PS = 7.0 -> modulation depth (PS - 1) / (PS + 1) = 0.75 across orthogonal untwisted R7d / R8d
-                mod = 0.75 * d_pol * torch.cos(2.0 * (chi - self.dra_psi_rad))
-                # If sky_pol_degree > 0 even without explicit RGB frame (e.g. pure polarization cue), provide base UV sky 0.35
-                uv_dra = torch.where(rh3_col > 1e-4, rh3_col, torch.full_like(rh3_col, 0.35 * d_pol))
-                r7d = torch.clamp(uv_dra * (1.0 + mod), 0.0, 100.0)
-                r8d = torch.clamp(uv_dra * (1.0 - mod), 0.0, 100.0)
-            else:
-                r7d = rh3_col
-                r8d = rh3_col
+            # Zero-sync finite guard (no .all().item() D2H stall)
+            valid_chi = torch.isfinite(chi)
+            chi_clean = torch.nan_to_num(chi, nan=0.0, posinf=0.0, neginf=0.0)
+            # PS = 7.0 -> modulation depth (PS - 1) / (PS + 1) = 0.75 across orthogonal untwisted R7d / R8d
+            mod = 0.75 * d_pol * torch.cos(2.0 * (chi_clean - self.dra_psi_rad))
+            # If sky_pol_degree > 0 even without explicit RGB frame (e.g. pure polarization cue), provide base UV sky 0.35
+            uv_dra = torch.where(rh3_col > 1e-4, rh3_col, torch.full_like(rh3_col, 0.35 * d_pol))
+            r7d = torch.where(valid_chi, torch.clamp(uv_dra * (1.0 + mod), 0.0, 100.0), rh3_col)
+            r8d = torch.where(valid_chi, torch.clamp(uv_dra * (1.0 - mod), 0.0, 100.0), rh3_col)
         else:
             r7d = rh3_col
             r8d = rh3_col
@@ -3790,6 +3790,7 @@ class CompoundEyeVisionPort:
             with torch.cuda.graph(graph):
                 _run_body()
             self._cg = graph
+            self._cg_map[bool(sky_pol_on)] = graph
             self._cg_post_eng_id = id(eng) if can_fold_post else None
             self._cg_post_sky_pol = bool(sky_pol_on)
             self._cg_post_ptrs = (
@@ -3800,6 +3801,7 @@ class CompoundEyeVisionPort:
             ok = True
         except RuntimeError:
             self._cg = None
+            self._cg_map.clear()
             self._cg_post_eng_id = None
             self._cg_failed = True
             ok = False
@@ -3990,18 +3992,22 @@ class CompoundEyeVisionPort:
                 else ()
             )
             if (
-                self._cg is not None
-                and (self._cg_post_eng_id != id(engine) or self._cg_post_ptrs != want_ptrs or self._cg_post_sky_pol != sky_pol_on)
+                self._cg_map
+                and (self._cg_post_eng_id != id(engine) or self._cg_post_ptrs != want_ptrs)
             ):
+                self._cg_map.clear()
                 self._cg = None
-            if self._cg is None:
+            g_vis = self._cg_map.get(bool(sky_pol_on))
+            if g_vis is None:
                 self._capture_vision_cuda_graph(engine, sky_pol_on=sky_pol_on)
-            if self._cg is not None:
+                g_vis = self._cg_map.get(bool(sky_pol_on))
+            if g_vis is not None:
                 try:
-                    self._cg.replay()
+                    g_vis.replay()
                     did_folded_post = (self._cg_post_eng_id == id(engine))
                 except RuntimeError:
                     self._cg = None
+                    self._cg_map.clear()
                     self._cg_post_eng_id = None
                     self._cg_failed = True
                     self._run_vision_cascade_core()
@@ -4211,6 +4217,43 @@ class DorsalOcelliPort:
             return np.clip(np.nan_to_num(arr, nan=0.0, posinf=1.0, neginf=0.0), 0.0, 1.0)
 
         if vision is not None:
+            # Pure-GPU fast-path for CUDA image tensors (single 3-float sync instead of full-frame D2H copy!)
+            if isinstance(vision, torch.Tensor) and vision.is_cuda:
+                im_t = vision.detach()
+                is_float_t = bool(im_t.is_floating_point())
+                im_f = im_t.to(dtype=torch.float32) if is_float_t else (im_t.to(dtype=torch.float32) * (1.0 / 255.0))
+                im_f = torch.nan_to_num(im_f, nan=0.0, posinf=1.0, neginf=0.0).clamp_(0.0, 1.0)
+                if im_f.ndim == 3:
+                    if im_f.shape[2] == 4:
+                        im_f = (0.02 * im_f[:, :, 0] + 0.16 * im_f[:, :, 1] + 0.48 * im_f[:, :, 2] + 0.34 * im_f[:, :, 3]) if is_float_t else (0.02 * im_f[:, :, 0] + 0.18 * im_f[:, :, 1] + 0.80 * im_f[:, :, 2])
+                    elif im_f.shape[2] == 3:
+                        im_f = 0.02 * im_f[:, :, 0] + 0.18 * im_f[:, :, 1] + 0.80 * im_f[:, :, 2]
+                    elif im_f.shape[2] == 1:
+                        im_f = im_f[:, :, 0]
+                    elif im_f.shape[0] == 4:
+                        im_f = (0.02 * im_f[0] + 0.16 * im_f[1] + 0.48 * im_f[2] + 0.34 * im_f[3]) if is_float_t else (0.02 * im_f[0] + 0.18 * im_f[1] + 0.80 * im_f[2])
+                    elif im_f.shape[0] == 3:
+                        im_f = 0.02 * im_f[0] + 0.18 * im_f[1] + 0.80 * im_f[2]
+                    elif im_f.shape[0] == 1:
+                        im_f = im_f[0]
+                    else:
+                        im_f = im_f.mean(dim=-1)
+                if im_f.ndim == 2 and min(im_f.shape) >= 2 and im_f.shape != (2, N_HEX_COLS):
+                    h_i, w_i = int(im_f.shape[0]), int(im_f.shape[1])
+                    if not hasattr(self, "_rf_gpu_cache"):
+                        self._rf_gpu_cache: dict[tuple[int, int, str], tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+                    gk = (h_i, w_i, str(im_f.device))
+                    rf_g = self._rf_gpu_cache.get(gk)
+                    if rf_g is None:
+                        w_l, w_c, w_r = self._get_dorsal_rf(h_i, w_i)
+                        rf_g = (
+                            torch.from_numpy(w_l.astype(np.float32, copy=False)).to(device=im_f.device),
+                            torch.from_numpy(w_c.astype(np.float32, copy=False)).to(device=im_f.device),
+                            torch.from_numpy(w_r.astype(np.float32, copy=False)).to(device=im_f.device),
+                        )
+                        self._rf_gpu_cache[gk] = rf_g
+                    return torch.stack(((im_f * rf_g[0]).sum(), (im_f * rf_g[1]).sum(), (im_f * rf_g[2]).sum())).detach().cpu().numpy().astype(np.float64)
+
             im_raw = vision.detach().cpu().numpy() if isinstance(vision, torch.Tensor) else np.asarray(vision)
             is_float_input = bool(np.issubdtype(im_raw.dtype, np.floating))
             im = (im_raw.astype(np.float64) / 255.0) if np.issubdtype(im_raw.dtype, np.integer) else im_raw.astype(np.float64)
@@ -4336,9 +4379,12 @@ class DorsalOcelliPort:
                 ])
                 self._ocg_lr_idx_gpu = torch.as_tensor(idx_both, dtype=torch.long, device=dev)
                 self._ocg_lr_side_gpu = torch.as_tensor(side_both, dtype=torch.long, device=dev)
+                self._ocg_g4_cpu = torch.zeros(4, dtype=torch.float32, pin_memory=(dev.type == "cuda"))
+                self._ocg_g4_gpu = torch.zeros(4, dtype=torch.float32, device=dev)
             if self._ocg_all.size > 0:
                 self._ocg_all_gpu = torch.as_tensor(self._ocg_all, dtype=torch.long, device=dev)
 
+    @torch.no_grad()
     def step_1ms(
         self,
         engine: Any,
@@ -4385,8 +4431,18 @@ class DorsalOcelliPort:
 
         has_ocg = (len(self._ocg_left) + len(self._ocg_right) + len(self._ocg_all)) > 0
         if self._ocg_lr_idx_gpu is not None and self._ocg_lr_side_gpu is not None:
-            ge_2 = torch.tensor([ge_l, ge_r], dtype=torch.float32, device=self._ocg_lr_idx_gpu.device)
-            gi_2 = torch.tensor([gi_l, gi_r], dtype=torch.float32, device=self._ocg_lr_idx_gpu.device)
+            if hasattr(self, "_ocg_g4_gpu") and hasattr(self, "_ocg_g4_cpu"):
+                g4 = self._ocg_g4_cpu
+                g4[0] = ge_l
+                g4[1] = ge_r
+                g4[2] = gi_l
+                g4[3] = gi_r
+                self._ocg_g4_gpu.copy_(g4, non_blocking=(self._ocg_g4_gpu.device.type == "cuda"))
+                ge_2 = self._ocg_g4_gpu[:2]
+                gi_2 = self._ocg_g4_gpu[2:4]
+            else:
+                ge_2 = torch.tensor([ge_l, ge_r], dtype=torch.float32, device=self._ocg_lr_idx_gpu.device)
+                gi_2 = torch.tensor([gi_l, gi_r], dtype=torch.float32, device=self._ocg_lr_idx_gpu.device)
             engine.add_external_conductance(
                 self._ocg_lr_idx_gpu,
                 g_exc_nS=ge_2.index_select(0, self._ocg_lr_side_gpu),

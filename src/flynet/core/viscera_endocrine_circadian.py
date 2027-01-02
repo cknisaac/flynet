@@ -2519,8 +2519,8 @@ class VisceraEndocrineCircadianEngine:
         self._temp_thorax_c = new_tt
         self._temp_abdomen_c = new_ta
 
-        if hasattr(eng, "set_body_temperature_c") and abs(self._temp_thorax_c - float(getattr(eng, "body_temp_c", 23.0))) > 0.03:
-            eng.set_body_temperature_c(self._temp_thorax_c)
+        if hasattr(eng, "set_body_temperature_c") and abs(self._temp_thorax_c - float(getattr(eng, "body_temp_c", 23.0))) > 0.25:
+            eng.set_body_temperature_c(self._temp_thorax_c, hysteresis_c=0.25)
         q10_metab = 2.15 ** ((self._temp_thorax_c - 23.0) / 10.0)
 
         # 0b. Chill-Coma [K+]_h Hyperkalemia, Duration-Dependent CCRT & Hsp70 Thermotolerance Priming

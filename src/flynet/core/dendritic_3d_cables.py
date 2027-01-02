@@ -806,7 +806,12 @@ class MultiBranchDendriticTree:
 
         indptr = t["w_tri_indptr"]
         indices = t["w_tri_indices"]
-        data = t["w_tri_data"]
+        # Read from live engine.w_tri_gpu so bilateral EM completeness scaling (T1_R) propagates
+        # identically across ALL NT blocks (exc, GABA, GluCla) instead of only plastic subsets!
+        if hasattr(engine, "w_tri_gpu") and isinstance(engine.w_tri_gpu, torch.Tensor):
+            data = engine.w_tri_gpu.values().detach().cpu().numpy().astype(np.float32, copy=False)
+        else:
+            data = t["w_tri_data"]
         nnz_tri = len(data)
 
         row_counts = np.diff(indptr)
@@ -955,7 +960,9 @@ class MultiBranchDendriticTree:
         if n_w32 > 0 and len(gn_e) > 0:
             q_keys_n = gn_rows.astype(np.int64) * stride + gn_cols.astype(np.int64)
             pos_n = np.searchsorted(w32_keys, q_keys_n)
-            ok_n = (pos_n < n_w32) & (w32_keys[np.minimum(pos_n, n_w32 - 1)] == q_keys_n)
+            # Only link Block-0 excitatory glutamatergic edges into plastic NMDA sync so Block-2
+            # GluCla disinhibition (lal_inh / fbi) never depresses co-expressed excitatory dNR1/dNR2!
+            ok_n = (pos_n < n_w32) & (w32_keys[np.minimum(pos_n, n_w32 - 1)] == q_keys_n) & (gn_blk == 0)
             tri_to_nmda_np[gn_e[ok_n]] = pos_n[ok_n].astype(np.int32)
             tri_nmda_scale_np[gn_e[ok_n]] = gn_scale[ok_n]
 
@@ -1105,9 +1112,19 @@ class MultiBranchDendriticTree:
         self._cg_failed: bool = False
         self._cg_w_ptr: int = 0
         self._cg_ort_ptr: int = 0
-        self._cg_temp_key: tuple[float, float] = (0.0, 0.0)
+        self._cg_qgaba_ptr: int = 0
+        self._cg_temp_key: tuple[float, float, bool] = (0.0, 0.0, False)
         self._cg_scalars: torch.Tensor = torch.zeros(4, dtype=torch.float32, device=dev)
-        self._cg_scalars_cpu: torch.Tensor = torch.zeros(4, dtype=torch.float32)
+        self._cg_scalars_cpu: torch.Tensor = (
+            torch.zeros(4, dtype=torch.float32, pin_memory=True)
+            if dev.type == "cuda"
+            else torch.zeros(4, dtype=torch.float32)
+        )
+        self._has_resting_graded: bool = (
+            bool(float(self._engine.sp_stack.max().item()) > 0.0)
+            if hasattr(self._engine, "sp_stack")
+            else False
+        )
 
     def _ensure_ext_branch_buffers(self) -> None:
         if self._ext_buffers_ready:
@@ -1314,7 +1331,7 @@ class MultiBranchDendriticTree:
         self._has_staged_spmv = False
         self._was_preview_stepped = False
 
-        if float(eng.sp_stack.max().item()) > 0.0:
+        if self._has_resting_graded:
             tri0 = torch.sparse.mm(self.w_branch_spmv, eng.sp_stack).view(4, n, b)
             inv_1_q_ach = 1.0 / max(1e-6, 1.0 - eng.q_ach)
             g_ach_ss = tri0[0] * inv_1_q_ach
@@ -1728,11 +1745,13 @@ class MultiBranchDendriticTree:
         ):
             w_ptr = int(self.w_branch_spmv.values().data_ptr())
             o_ptr = int(self.w_ort_branch_spmv.values().data_ptr()) if self._has_ort_branch else 0
+            qg_ptr = int(eng.q_gaba_vec.data_ptr())
             t_key = (float(eng.q10_kin), float(eng.nernst_rtf), bool(self.enable_nmda and eng.enable_nmda))
-            if w_ptr != self._cg_w_ptr or o_ptr != self._cg_ort_ptr or t_key != self._cg_temp_key:
+            if w_ptr != self._cg_w_ptr or o_ptr != self._cg_ort_ptr or qg_ptr != self._cg_qgaba_ptr or t_key != self._cg_temp_key:
                 self._cg_map.clear()
                 self._cg_w_ptr = w_ptr
                 self._cg_ort_ptr = o_ptr
+                self._cg_qgaba_ptr = qg_ptr
                 self._cg_temp_key = t_key
             pharm_on = eng._is_pharm_active()
             sc = self._cg_scalars_cpu

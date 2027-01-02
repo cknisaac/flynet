@@ -476,6 +476,7 @@ class _OptoChannel:
     cached_engine_id: int | None = None
     cached_indices: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.int64))
     cached_idx_tensor: torch.Tensor | None = None
+    cached_idx_tensor: torch.Tensor | None = None
 
 
 @dataclass
@@ -489,6 +490,7 @@ class _RecordingProbe:
     spikes: list[float] = field(default_factory=list)
     cached_engine_id: int | None = None
     cached_indices: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.int64))
+    cached_idx_tensor: torch.Tensor | None = None
 
 
 def _target_key(target: TargetSpec) -> tuple[str, Any]:
@@ -520,6 +522,26 @@ def _to_numpy_1d(val: Any) -> np.ndarray | None:
     if isinstance(val, torch.Tensor):
         return val.detach().cpu().numpy().reshape(-1)
     return np.asarray(val).reshape(-1)
+
+
+def _read_engine_attr_mean(engine: Any, idx_arr: np.ndarray, idx_tensor: torch.Tensor | None, attrs: tuple[str, ...]) -> tuple[float | None, torch.Tensor | None]:
+    for attr in attrs:
+        buf = getattr(engine, attr, None)
+        if buf is None:
+            continue
+        if isinstance(buf, torch.Tensor):
+            flat = buf.reshape(-1)
+            if int(flat.numel()) <= int(idx_arr.max()):
+                continue
+            if buf.is_cuda:
+                if idx_tensor is None or idx_tensor.device != buf.device:
+                    idx_tensor = torch.as_tensor(idx_arr, dtype=torch.long, device=buf.device)
+                return float(flat.index_select(0, idx_tensor).mean().item()), idx_tensor
+            return float(flat[idx_arr].mean().item()), idx_tensor
+        arr = np.asarray(buf).reshape(-1)
+        if len(arr) > int(idx_arr.max()):
+            return float(np.mean(arr[idx_arr])), idx_tensor
+    return None, idx_tensor
 
 
 def _read_engine_voltages(engine: Any, indices: np.ndarray, site: str = "soma") -> np.ndarray | None:
@@ -923,24 +945,49 @@ class VirtualOptogeneticsRig:
             if probe.cached_engine_id != eid:
                 probe.cached_indices = _resolve_target_indices(engine, probe.target, probe.side)
                 probe.cached_engine_id = eid
+                probe.cached_idx_tensor = None
             idx = probe.cached_indices
+            want_v = probe.mode in ("voltage", "both")
+            want_s = probe.mode in ("spikes", "both")
             if len(idx) == 0:
                 v_val = float("nan")
                 s_val = 0.0
             else:
-                v_arr = _read_engine_voltages(engine, idx)
-                s_arr = _read_engine_spikes(engine, idx)
-                v_val = float(np.mean(v_arr)) if v_arr is not None and len(v_arr) > 0 else float("nan")
-                s_val = float(np.mean(s_arr)) if s_arr is not None and len(s_arr) > 0 else 0.0
+                v_val = float("nan")
+                s_val = 0.0
+                if want_v:
+                    if hasattr(engine, "get_voltages") and callable(engine.get_voltages):
+                        v_arr = _to_numpy_1d(engine.get_voltages(idx))
+                        if v_arr is not None and len(v_arr) > 0:
+                            v_val = float(np.mean(v_arr))
+                    else:
+                        v_m, probe.cached_idx_tensor = _read_engine_attr_mean(
+                            engine, idx, probe.cached_idx_tensor, ("v_soma_mV", "v_dend_mV", "v_siz_mV", "v_mV", "v_mv", "v_mem", "v")
+                        )
+                        if v_m is not None:
+                            v_val = v_m
+                if want_s:
+                    if hasattr(engine, "get_spikes") and callable(engine.get_spikes):
+                        s_arr = _to_numpy_1d(engine.get_spikes(idx))
+                        if s_arr is not None and len(s_arr) > 0:
+                            s_val = float(np.mean(s_arr))
+                    else:
+                        s_m, probe.cached_idx_tensor = _read_engine_attr_mean(
+                            engine, idx, probe.cached_idx_tensor, ("last_spikes", "spikes", "s")
+                        )
+                        if s_m is not None:
+                            s_val = s_m
 
-            if not math.isnan(v_val):
+            if want_v and (not math.isnan(v_val)):
                 probe.voltages.append(v_val)
-                if len(probe.voltages) > probe.max_samples:
-                    del probe.voltages[0]
-            probe.spikes.append(s_val)
-            if len(probe.spikes) > probe.max_samples:
-                del probe.spikes[0]
+                if len(probe.voltages) > probe.max_samples + 256:
+                    del probe.voltages[: len(probe.voltages) - probe.max_samples]
+            if want_s:
+                probe.spikes.append(s_val)
+                if len(probe.spikes) > probe.max_samples + 256:
+                    del probe.spikes[: len(probe.spikes) - probe.max_samples]
 
+    @torch.no_grad()
     def step_1ms(self, engine: Any, *, sample_probes: bool = True) -> dict[str, Any]:
         """Advance 3-state opsin photocycles, optical heating, apply conductances/currents, and optionally sample probes."""
         eid = id(engine)

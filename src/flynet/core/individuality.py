@@ -1450,6 +1450,13 @@ def sync_tables_to_engine(
         g_ld_b = f_tot * engine.g_ld
         tree.g_l_branch.copy_(g_ld_b * tree.branch_cap_frac)
         tree.g_l_el_branch.copy_(tree.g_l_branch * engine.e_l)
+        if hasattr(tree, "c_branch") and hasattr(tree, "inv_c_branch"):
+            tree.c_branch.copy_(((f_tot * engine.c_d) * tree.branch_cap_frac).clamp_min(1e-4))
+            tree.inv_c_branch.copy_(float(tree.dt_ms) / tree.c_branch)
+            if hasattr(tree, "gamma_ca_branch"):
+                tree.gamma_ca_branch.copy_(
+                    0.022 * torch.clamp(torch.pow(1.5 / tree.c_branch.clamp_min(0.02), 0.65), 0.45, 2.80)
+                )
         tree._g_nmda_cap.copy_(float(tree.params["nmda_cap_rel"]) * (tree.g_l_branch + tree.branch_g_ax_nS))
 
         w_prox = tree.branch_cap_frac[:, :k_p] / tree.branch_cap_frac[:, :k_p].sum(dim=1, keepdim=True).clamp_min(1e-6)
@@ -1591,10 +1598,20 @@ def sync_tables_to_engine(
             hh._eph_g_ld.copy_(engine.g_ld.squeeze(1).index_select(0, hh._eph_neuron_idx))
         if hasattr(hh, "_c_siz_eff") and hasattr(hh, "c_s") and hasattr(engine, "_g_c_base"):
             hh._c_siz_eff.copy_(torch.maximum(hh.c_s, 0.85 * engine._g_c_base))
+            sp_mask_f = engine.is_spiking_bool.to(dtype=torch.float32)
+            is_gf_fast = (engine.para_isoform_id == 0) & engine.is_spiking_bool
+            gf_na_mult = torch.where(is_gf_fast, torch.full_like(hh._c_siz_eff, 1.35), torch.ones_like(hh._c_siz_eff))
+            gf_kv_mult = torch.where(is_gf_fast, torch.full_like(hh._c_siz_eff, 1.55), torch.ones_like(hh._c_siz_eff))
             if hasattr(hh, "_gbar_na_base") and hasattr(hh, "params"):
-                hh._gbar_na_base.copy_(float(hh.params["gbar_na_ns_per_pf"]) * hh._c_siz_eff)
+                hh._gbar_na_base.copy_(sp_mask_f * (float(hh.params["rho_na_ns_per_pf"]) * hh._c_siz_eff) * gf_na_mult)
             if hasattr(hh, "gbar_kv") and hasattr(hh, "params"):
-                hh.gbar_kv.copy_(float(hh.params["gbar_kv_ns_per_pf"]) * hh._c_siz_eff)
+                hh.gbar_kv.copy_(sp_mask_f * (float(hh.params["rho_kv_ns_per_pf"]) * hh._c_siz_eff) * gf_kv_mult)
+            if hasattr(hh, "c_d") and hasattr(engine, "c_d"):
+                hh.c_d.copy_(engine.c_d)
+                if hasattr(hh, "inv_cd_sub"):
+                    hh.inv_cd_sub.copy_(float(hh.dt_sub_ms) / hh.c_d.clamp_min(0.25))
+                if hasattr(hh, "inv_cd_trunk_sub"):
+                    hh.inv_cd_trunk_sub.copy_(float(hh.dt_sub_ms) / (engine._tree_trunk_frac * hh.c_d).clamp_min(0.15))
             if hasattr(hh, "_refresh_para_isoform_vectors"):
                 hh._refresh_para_isoform_vectors(engine)
         if hasattr(hh, "_cg_graph"):

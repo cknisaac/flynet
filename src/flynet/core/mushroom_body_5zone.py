@@ -75,6 +75,7 @@ def _fused_mb_5zone_edge_cascade(
     dpm_5ht: torch.Tensor,
     dpm_amn: torch.Tensor,
     kc_orb2a_seed: torch.Tensor,
+    kc_replay_tag: torch.Tensor,
     mp1_osc_gate: torch.Tensor,
     mbon12_recon_lr: torch.Tensor,
     edge_kc_zone_flat: torch.Tensor,
@@ -104,6 +105,7 @@ def _fused_mb_5zone_edge_cascade(
     edge_arm: torch.Tensor,
     edge_w: torch.Tensor,
     edge_w_slow: torch.Tensor,
+    edge_w_slow_err: torch.Tensor,
     edge_orb2: torch.Tensor,
     mult_buf: torch.Tensor,
     ws: dict[str, torch.Tensor],
@@ -319,6 +321,9 @@ def _fused_mb_5zone_edge_cascade(
     torch.mul(r_cam, -3.5, out=t3)
     t3.add_(1.0).clamp_min_(0.0)
     torch.mul(t1, t3, out=d2_us_silent)
+    torch.mul(edge_efwd, -0.55, out=t3)
+    t3.add_(1.0).clamp_min_(0.0)
+    d2_us_silent.mul_(t3)
 
     torch.sub(edge_gq, d2_us_silent, out=t1)
     t1.mul_(s_q_gq_up).add_(d2_us_silent)
@@ -349,10 +354,11 @@ def _fused_mb_5zone_edge_cascade(
     t4.mul_(t1)  # ca_er_rel
 
     # 6. Unpaired Dop1R2 -> Rac1 active STM forgetting (t2 still holds g_d2_base)
-    torch.add(g_d2, t2, alpha=-0.5, out=t1)
-    t1.clamp_min_(0.0)
-    torch.mul(r_cam, -2.5, out=t3)
-    t3.add_(1.0).clamp_min_(0.0)
+    torch.add(g_d2, t2, alpha=-1.10, out=t1)
+    t1.sub_(0.03).clamp_min_(0.0)
+    torch.mul(edge_efwd, 0.35, out=t3)
+    torch.maximum(r_cam, t3, out=t3)
+    t3.mul_(-2.5).add_(1.0).clamp_min_(0.0)
     t1.mul_(t3)  # unpaired_d2
     torch.sub(edge_rac1, t1, out=t3)
     t3.mul_(s_q_rac1).add_(t1)
@@ -426,8 +432,11 @@ def _fused_mb_5zone_edge_cascade(
     t3.div_(t1).mul_(1.0 - dpm_cons_leak).add_(dpm_cons_leak)
     g_dpm.copy_(t3)
 
-    torch.mul(r_cam, edge_is_ab, out=replay_e)
-    replay_e.mul_(s_replay).add_(1.0)
+    torch.index_select(kc_replay_tag, 0, edge_kc, out=t1)
+    t1.mul_(0.75)
+    torch.maximum(r_cam, t1, out=replay_e)
+    torch.maximum(edge_is_ab, edge_is_ltm, out=t2)
+    replay_e.mul_(t2).mul_(s_replay).add_(1.0)
     # Chouhan et al. (Nature 2021) fed-sleep KCa'b'-ap vs starved-awake dNPF KCa'b'-m consolidation switch
     torch.mul(edge_is_apbp_ap, s_g_ap, out=apbp_gate)
     apbp_gate.sub_(edge_is_apbp_ap)
@@ -473,14 +482,18 @@ def _fused_mb_5zone_edge_cascade(
 
     edge_w.copy_(w_n)
 
-    # Slow consolidation anchor w_slow
+    # Slow consolidation anchor w_slow (expm1 + Kahan compensation prevents float32 underflow at tau_cons=20,000 s)
     torch.mul(g_dpm, orb2_cons_eps, out=t1)
     t1.add_(edge_arm, alpha=0.35).add_(edge_orb2, alpha=1.0 - orb2_cons_eps)
-    t1.mul_(t4).mul_(replay_e).mul_(apbp_gate).mul_(edge_inv_tau_cons).mul_(s_dt).neg_().exp_()
-    t1.neg_().add_(1.0)
+    t1.mul_(t4).mul_(replay_e).mul_(apbp_gate).mul_(edge_inv_tau_cons).mul_(s_dt).neg_().expm1_().neg_()
     torch.sub(edge_w, edge_w_slow, out=t2)
-    t2.mul_(t1)
-    edge_w_slow.add_(t2).clamp_(0.0, w_max)
+    t2.mul_(t1).sub_(edge_w_slow_err)  # y = dw - err
+    torch.add(edge_w_slow, t2, out=t3)
+    t3.clamp_(0.0, w_max)
+    torch.sub(t3, edge_w_slow, out=t5)
+    t5.sub_(t2)
+    edge_w_slow_err.copy_(t5)
+    edge_w_slow.copy_(t3)
 
     # Effective synaptic multiplier (MBON11 GABAergic inhibition flows causally via 93 MaleCNS CSR synapses)
     torch.mul(edge_lab, -0.75, out=t1)
@@ -792,6 +805,7 @@ class MushroomBody5Zone(nn.Module):
         "edge_arm",
         "edge_w",
         "edge_w_slow",
+        "edge_w_slow_err",
         "edge_orb2",
         "mult_buf",
         "_mp1_osc_gate_t",
@@ -815,6 +829,7 @@ class MushroomBody5Zone(nn.Module):
         "mbon_app_rate_hz",
         "mbon_avd_rate_hz",
         "_mp1_osc_gate_t",
+        "edge_w_slow_err",
     )
 
     _V15_ONES_COMPAT_BUFFERS: Final[tuple[str, ...]] = (
@@ -1298,12 +1313,12 @@ class MushroomBody5Zone(nn.Module):
         self.q_kc_act = q_ms(20.0)
         self.q_mbon_rpe = q_ms(35.0)
         self.q_apl_zone = q_ms(18.0)
-        self.q_csw_pre_on = q_s(1.2 * self._ltm_tau_scale)
+        self.q_csw_pre_on = q_s(min(12.0, 1.2 * self._ltm_tau_scale))
         self.q_csw_pre = q_s(params["csw_tau_pre_s"] * self._ltm_tau_scale)
-        self.q_csw_desens_on = q_s(4.0 * self._ltm_tau_scale)
-        self.q_csw_desens_off = q_s(7.5 * self._ltm_tau_scale)
+        self.q_csw_desens_on = q_s(min(40.0, 4.0 * self._ltm_tau_scale))
+        self.q_csw_desens_off = q_s(min(600.0, 7.5 * self._ltm_tau_scale))
         self.q_erk = q_s(params["erk_tau_s"] * self._ltm_tau_scale)
-        self.q_creb = q_s(params["creb_tau_decay_s"])
+        self.q_creb = q_s(max(float(params["creb_tau_decay_s"]), 12.0 * self._ltm_tau_scale))
 
         # --- Mutable Biophysical & Molecular State Buffers ---
         self.register_buffer("kc_machrb_trace", torch.zeros(self.n_kc, dtype=dtype, device=dev))
@@ -1383,6 +1398,7 @@ class MushroomBody5Zone(nn.Module):
         self.register_buffer("edge_arm", torch.zeros(self.n_edges, dtype=dtype, device=dev))
         self.register_buffer("edge_w", torch.full((self.n_edges,), self.w_init, dtype=dtype, device=dev))
         self.register_buffer("edge_w_slow", torch.full((self.n_edges,), self.w_init, dtype=dtype, device=dev))
+        self.register_buffer("edge_w_slow_err", torch.zeros(self.n_edges, dtype=dtype, device=dev))
         self.register_buffer("edge_orb2", torch.zeros(self.n_edges, dtype=dtype, device=dev))
         self.register_buffer("mult_buf", torch.ones(self.n_edges, dtype=dtype, device=dev))
 
@@ -1430,11 +1446,11 @@ class MushroomBody5Zone(nn.Module):
             "t5": torch.empty(self.n_edges, dtype=dtype, device=dev),
             "b1": torch.empty(self.n_edges, dtype=torch.bool, device=dev),
         }
-        self._cg_scalars_cpu: torch.Tensor = torch.zeros(31, dtype=dtype, device="cpu")
+        self._cg_scalars_cpu: torch.Tensor = torch.zeros(31, dtype=dtype, device="cpu", pin_memory=(dev.type == "cuda"))
         self._cg_scalars: torch.Tensor = torch.zeros(31, dtype=dtype, device=dev)
         self._cg_atp_t: torch.Tensor = torch.ones((), dtype=dtype, device=dev)
         self._cg_pdf_t: torch.Tensor = torch.full((), 0.60, dtype=dtype, device=dev)
-        self._cg_full_map: dict[tuple[bool, int], torch.cuda.CUDAGraph] = {}
+        self._cg_full_map: dict[tuple[bool, bool, int], torch.cuda.CUDAGraph] = {}
         self._cg_full_failed: bool = False
         self._cg_full_ptrs: tuple[int, ...] = ()
         self._enable_cuda_graph: bool = (dev.type == "cuda") and (self.n_edges > 0)
@@ -1567,11 +1583,11 @@ class MushroomBody5Zone(nn.Module):
         if self._frozen or self.n_edges == 0 or eff_strength <= 1e-5 or eff_dt_s <= 0.0:
             return
         rate = 1.0 - math.exp(-float(self.params["k_shy_sleep_s"]) * eff_strength * eff_dt_s)
-        prot = torch.clamp(self.edge_orb2 / 0.15, 0.0, 1.0)
+        prot = torch.clamp(torch.maximum(self.edge_orb2 / 0.15, 0.75 * self.edge_arm), 0.0, 1.0)
         unprot = 1.0 - prot
         is_pot = self.edge_w > self.w_init
         w_pot = self.w_init + (self.edge_w - self.w_init) * (1.0 - rate * unprot)
-        w_rec = self.edge_w + (self.w_init - self.edge_w) * (rate * unprot)
+        w_rec = self.edge_w + (self.w_init - self.edge_w) * (0.15 * rate * unprot)
         self.edge_w.copy_(torch.where(is_pot, w_pot, w_rec).clamp_(0.0, self.w_max))
         self._refresh_multipliers_()
         if self._engine is not None:
@@ -1589,12 +1605,13 @@ class MushroomBody5Zone(nn.Module):
             self.c_da_kc.zero_()
             self.da_base_kc.zero_()
             self.kc_act_trace.zero_()
-            self.kc_replay_tag.zero_()
-            self.kc_csw_pre.zero_()
-            self.kc_csw_desens.zero_()
-            self.kc_perk.zero_()
-            self.kc_creb.zero_()
-            self.kc_orb2a_seed.fill_(float(self.params["basal_orb2a_seed"]))
+            if reset_weights:
+                self.kc_replay_tag.zero_()
+                self.kc_csw_pre.zero_()
+                self.kc_csw_desens.zero_()
+                self.kc_perk.zero_()
+                self.kc_creb.zero_()
+                self.kc_orb2a_seed.fill_(float(self.params["basal_orb2a_seed"]))
             self.apl_zone_g.zero_()
 
             self.dan_u.fill_(float(self.params["da_u0"]))
@@ -1614,7 +1631,8 @@ class MushroomBody5Zone(nn.Module):
             self.recall_gate_mbon.fill_(1.0)
 
             self.dpm_5ht.zero_()
-            self.dpm_amn.zero_()
+            if reset_weights:
+                self.dpm_amn.zero_()
             self.mbon12_recon_lr.fill_(0.50)
             self.mvp2_rate_lr_hz.zero_()
             self.mvp2_shunt_mbon.zero_()
@@ -1652,11 +1670,12 @@ class MushroomBody5Zone(nn.Module):
         if reset_weights:
             self.edge_w.fill_(self.w_init)
             self.edge_w_slow.fill_(self.w_init)
+            self.edge_w_slow_err.zero_()
             self.edge_orb2.zero_()
             self.edge_arm.zero_()
-            self._refresh_multipliers_()
-            if self._engine is not None:
-                self._engine.apply_kc_mbon_multipliers(self.mult_buf)
+        self._refresh_multipliers_()
+        if self._engine is not None:
+            self._engine.apply_kc_mbon_multipliers(self.mult_buf)
 
     @torch.no_grad()
     def _refresh_multipliers_(self) -> None:
@@ -1665,7 +1684,7 @@ class MushroomBody5Zone(nn.Module):
         self.mult_buf.copy_((w_eff / self.w_init).clamp_min(0.0))
 
     @torch.no_grad()
-    def _run_mb_full_step_core(self, eng: Any, *, do_edge_update: bool, has_an_bg: bool) -> None:
+    def _run_mb_full_step_core(self, eng: Any, *, do_edge_update: bool, update_ltm: bool, has_an_bg: bool) -> None:
         """Full 1 ms MB pre-cascade + optional edge cascade + CSR push, safe for `torch.cuda.CUDAGraph`."""
         dt = self.dt_s
         p = self.params
@@ -1848,52 +1867,53 @@ class MushroomBody5Zone(nn.Module):
         da_surp = (self.c_da_mbon - self._da_base_m_prev).abs()
         self.recall_gate_mbon.copy_(k_surp / (k_surp + da_surp))
 
-        rcam_15 = self.kc_zone_cam / (self.kc_zone_cam + 0.35)
-        da_sq = self.c_da_kc * self.c_da_kc
-        d1_15 = da_sq / (da_sq + float(p["ec50_d1_uM"]) ** 2)
-        i_trial_kc = (rcam_15 * d1_15).max(dim=1).values
-        self.kc_replay_tag.mul_(q_replay_use).add_(i_trial_kc * (1.0 - self.kc_replay_tag), alpha=min(1.0, 1.8 * dt)).clamp_(0.0, 1.0)
+        if update_ltm:
+            rcam_15 = self.kc_zone_cam / (self.kc_zone_cam + 0.35)
+            da_sq = self.c_da_kc * self.c_da_kc
+            d1_15 = da_sq / (da_sq + float(p["ec50_d1_uM"]) ** 2)
+            i_trial_kc = (rcam_15 * d1_15).max(dim=1).values
+            self.kc_replay_tag.mul_(q_replay_use).add_(i_trial_kc * (1.0 - self.kc_replay_tag), alpha=min(1.0, 1.8 * dt)).clamp_(0.0, 1.0)
 
-        ras_tgt = i_trial_kc / (i_trial_kc + 0.10)
-        ras_up = self.kc_csw_pre * self.q_csw_pre_on + ras_tgt * (1.0 - self.q_csw_pre_on)
-        ras_dn = self.kc_csw_pre * self.q_csw_pre
-        self.kc_csw_pre.copy_(torch.where(ras_tgt > self.kc_csw_pre, ras_up, ras_dn))
+            ras_tgt = i_trial_kc / (i_trial_kc + 0.10)
+            ras_up = self.kc_csw_pre * self.q_csw_pre_on + ras_tgt * (1.0 - self.q_csw_pre_on)
+            ras_dn = self.kc_csw_pre * self.q_csw_pre
+            self.kc_csw_pre.copy_(torch.where(ras_tgt > self.kc_csw_pre, ras_up, ras_dn))
 
-        des_tgt = i_trial_kc / (i_trial_kc + 0.004)
-        des_up = self.kc_csw_desens * self.q_csw_desens_on + des_tgt * (1.0 - self.q_csw_desens_on)
-        des_dn = self.kc_csw_desens * self.q_csw_desens_off
-        self.kc_csw_desens.copy_(torch.where(des_tgt > self.kc_csw_desens, des_up, des_dn))
+            des_tgt = i_trial_kc / (i_trial_kc + 0.004)
+            des_up = self.kc_csw_desens * self.q_csw_desens_on + des_tgt * (1.0 - self.q_csw_desens_on)
+            des_dn = self.kc_csw_desens * self.q_csw_desens_off
+            self.kc_csw_desens.copy_(torch.where(des_tgt > self.kc_csw_desens, des_up, des_dn))
 
-        csw_phosphatase_gate = 1.0 / (1.0 + float(p["csw_massed_supp"]) * (i_trial_kc * i_trial_kc))
-        csw_fresh = torch.sigmoid((0.54 - self.kc_csw_desens) / 0.035)
-        erk_target = 2.35 * self.kc_csw_pre * csw_phosphatase_gate * csw_fresh
-        self.kc_perk.mul_(self.q_erk).add_(erk_target, alpha=1.0 - self.q_erk)
+            csw_phosphatase_gate = 1.0 / (1.0 + float(p["csw_massed_supp"]) * (i_trial_kc * i_trial_kc))
+            csw_fresh = torch.sigmoid((0.54 - self.kc_csw_desens) / 0.035)
+            erk_target = 2.35 * self.kc_csw_pre * csw_phosphatase_gate * csw_fresh
+            self.kc_perk.mul_(self.q_erk).add_(erk_target, alpha=1.0 - self.q_erk)
 
-        perk_wave = torch.clamp(self.kc_perk - 0.10, min=0.0, max=0.28) * csw_phosphatase_gate * self.kc_is_orb2_f
-        creb_gain_eff = (
-            float(p["creb_gain_s"])
-            * self._ltm_rate_scale
-            * (0.55 + 0.75 * r_pdf_t)
-            * ecdysone_ltm_gain
-            * (0.15 + 0.85 * g_metab_t)
-        )
-        self.kc_creb.mul_(self.q_creb).add_(perk_wave * (creb_gain_eff * dt))
-        creb_exc = torch.clamp(self.kc_creb - float(p["creb_spaced_thresh"]), min=0.0)
-        creb_4 = (creb_exc * creb_exc) ** 2
-        spaced_raw = creb_4 / (creb_4 + 0.12 ** 4)
-        spaced_orb2a = spaced_raw * g_metab_t
-        basal_seed = float(p["basal_orb2a_seed"])
-        orb2a_target = torch.clamp(basal_seed + (1.0 - basal_seed) * spaced_orb2a * ecdysone_ltm_gain, 0.0, 1.0)
-        self.kc_orb2a_seed.copy_(torch.maximum(self.kc_orb2a_seed * self.q_creb, orb2a_target))
+            perk_wave = torch.clamp(self.kc_perk - 0.10, min=0.0, max=0.28) * csw_phosphatase_gate * self.kc_is_orb2_f
+            creb_gain_eff = (
+                float(p["creb_gain_s"])
+                * self._ltm_rate_scale
+                * (0.55 + 0.75 * r_pdf_t)
+                * ecdysone_ltm_gain
+                * (0.15 + 0.85 * g_metab_t)
+            )
+            self.kc_creb.mul_(self.q_creb).add_(perk_wave * (creb_gain_eff * dt))
+            creb_exc = torch.clamp(self.kc_creb - float(p["creb_spaced_thresh"]), min=0.0)
+            creb_4 = (creb_exc * creb_exc) ** 2
+            spaced_raw = creb_4 / (creb_4 + 0.12 ** 4)
+            spaced_orb2a = spaced_raw * g_metab_t
+            basal_seed = float(p["basal_orb2a_seed"])
+            orb2a_target = torch.clamp(basal_seed + (1.0 - basal_seed) * spaced_orb2a * ecdysone_ltm_gain, 0.0, 1.0)
+            self.kc_orb2a_seed.copy_(torch.maximum(self.kc_orb2a_seed * self.q_creb, orb2a_target))
 
-        mean_spaced_t = (spaced_raw * self.kc_is_orb2_f).max() if self.n_kc > 0 else self.kc_zone_cam.new_zeros(())
-        if self.n_dan > 0:
-            mp1_cnt = self.dan_mp1_mask.sum().clamp_min(1.0)
-            mp1_hz_t = (self.dan_rate_hz * self.dan_mp1_mask).sum() / mp1_cnt
-            mp1_act_t = torch.clamp((mp1_hz_t - 4.0) / 14.0, 0.0, 1.0)
-        else:
-            mp1_act_t = self.kc_zone_cam.new_zeros(())
-        self._mp1_osc_gate_t.copy_(mean_spaced_t * mp1_act_t * g_metab_t)
+            mean_spaced_t = (spaced_raw * self.kc_is_orb2_f).max() if self.n_kc > 0 else self.kc_zone_cam.new_zeros(())
+            if self.n_dan > 0:
+                mp1_cnt = self.dan_mp1_mask.sum().clamp_min(1.0)
+                mp1_hz_t = (self.dan_rate_hz * self.dan_mp1_mask).sum() / mp1_cnt
+                mp1_act_t = torch.clamp((mp1_hz_t - 4.0) / 14.0, 0.0, 1.0)
+            else:
+                mp1_act_t = self.kc_zone_cam.new_zeros(())
+            self._mp1_osc_gate_t.copy_(mean_spaced_t * mp1_act_t * g_metab_t)
 
         inst_hz = dan_sp / dt
         self.dan_rate_hz.mul_(self.q_dan_rate).add_(inst_hz, alpha=1.0 - self.q_dan_rate)
@@ -1918,8 +1938,8 @@ class MushroomBody5Zone(nn.Module):
             eng.apply_kc_mbon_multipliers(self.mult_buf)
 
     @torch.no_grad()
-    def _capture_mb_full_cuda_graph(self, eng: Any, cg_key: tuple[bool, int], *, has_an_bg: bool) -> bool:
-        do_edge_update, _ = cg_key
+    def _capture_mb_full_cuda_graph(self, eng: Any, cg_key: tuple[bool, bool, int], *, has_an_bg: bool) -> bool:
+        do_edge_update, update_ltm, _ = cg_key
         snaps = {k: getattr(self, k).clone() for k in self._DYNAMIC_BUFFER_NAMES}
         snaps_extra = (
             self._da_base_m_prev.clone(),
@@ -1940,11 +1960,11 @@ class MushroomBody5Zone(nn.Module):
             stream.wait_stream(torch.cuda.current_stream(self.edge_w.device))
             with torch.cuda.stream(stream):
                 for _ in range(2):
-                    self._run_mb_full_step_core(eng, do_edge_update=do_edge_update, has_an_bg=has_an_bg)
+                    self._run_mb_full_step_core(eng, do_edge_update=do_edge_update, update_ltm=update_ltm, has_an_bg=has_an_bg)
             torch.cuda.current_stream(self.edge_w.device).wait_stream(stream)
             g = torch.cuda.CUDAGraph()
             with torch.cuda.graph(g):
-                self._run_mb_full_step_core(eng, do_edge_update=do_edge_update, has_an_bg=has_an_bg)
+                self._run_mb_full_step_core(eng, do_edge_update=do_edge_update, update_ltm=update_ltm, has_an_bg=has_an_bg)
             self._cg_full_map[cg_key] = g
             ok = True
         except RuntimeError:
@@ -1993,8 +2013,9 @@ class MushroomBody5Zone(nn.Module):
     ) -> torch.Tensor:
         """Advance 5-zone compartmental MB plasticity, RPE feedback & spacing cascade by 1.0 ms."""
         eng = self._engine if engine is None else engine
-        if self._frozen or self.n_edges == 0:
+        if self.n_edges == 0:
             return self.mult_buf
+        update_ltm = not self._frozen
 
         dev = self.edge_w.device
         dt = self.dt_s
@@ -2034,7 +2055,7 @@ class MushroomBody5Zone(nn.Module):
                 circ_mb = 1.0
             self._step_counter += 1
             k_upd = max(1, int(self.edge_update_interval_ms))
-            do_edge_update = (k_upd <= 1) or ((self._step_counter % k_upd) == 0)
+            do_edge_update = update_ltm and ((k_upd <= 1) or ((self._step_counter % k_upd) == 0))
             sc = self._cg_scalars_cpu
             sc[0] = max(0.0, min(1.0, float(atp_ltm_gate)))
             sc[1] = (3.2 * max(0.0, float(replay_ripple_wave))) if int(sleep_stage) == 3 else 0.0
@@ -2102,7 +2123,7 @@ class MushroomBody5Zone(nn.Module):
             if ptrs != self._cg_full_ptrs:
                 self._cg_full_map.clear()
                 self._cg_full_ptrs = ptrs
-            cg_key = (do_edge_update, id(eng))
+            cg_key = (do_edge_update, update_ltm, id(eng))
             g_full = self._cg_full_map.get(cg_key)
             if g_full is None:
                 if self._capture_mb_full_cuda_graph(eng, cg_key, has_an_bg=has_an_bg):
@@ -2381,86 +2402,87 @@ class MushroomBody5Zone(nn.Module):
         da_surp = (self.c_da_mbon - self._da_base_m_prev).abs()
         self.recall_gate_mbon.copy_(k_surp / (k_surp + da_surp))
 
-        # 6. Pagani et al. (Cell 2009) Nuclear Csw/SHP2 -> pERK -> CREB -> Orb2A Spacing Effect
-        #    Strictly per-compartment KC Ca2+ * D1 DA coincidence (zero cross-compartment broadcast!).
-        rcam_15 = self.kc_zone_cam / (self.kc_zone_cam + 0.35)
-        da_sq = self.c_da_kc * self.c_da_kc
-        d1_15 = da_sq / (da_sq + float(p["ec50_d1_uM"]) ** 2)
-        i_trial_kc = (rcam_15 * d1_15).max(dim=1).values  # Active same-compartment CS+US coincidence load per KC
-        # Waking CS+US tags participating KCs for Stage-3 8 Hz sleep replay reactivation (Dag et al. eLife 2019; Tainton-Heap 2021)
-        if int(sleep_stage) == 3:
-            pass
-        else:
-            self.kc_replay_tag.mul_(self.q_replay_tag)
-        self.kc_replay_tag.add_(i_trial_kc * (1.0 - self.kc_replay_tag), alpha=min(1.0, 1.8 * dt)).clamp_(0.0, 1.0)
+        if update_ltm:
+            # 6. Pagani et al. (Cell 2009) Nuclear Csw/SHP2 -> pERK -> CREB -> Orb2A Spacing Effect
+            #    Strictly per-compartment KC Ca2+ * D1 DA coincidence (zero cross-compartment broadcast!).
+            rcam_15 = self.kc_zone_cam / (self.kc_zone_cam + 0.35)
+            da_sq = self.c_da_kc * self.c_da_kc
+            d1_15 = da_sq / (da_sq + float(p["ec50_d1_uM"]) ** 2)
+            i_trial_kc = (rcam_15 * d1_15).max(dim=1).values  # Active same-compartment CS+US coincidence load per KC
+            # Waking CS+US tags participating KCs for Stage-3 8 Hz sleep replay reactivation (Dag et al. eLife 2019; Tainton-Heap 2021)
+            if int(sleep_stage) == 3:
+                pass
+            else:
+                self.kc_replay_tag.mul_(self.q_replay_tag)
+            self.kc_replay_tag.add_(i_trial_kc * (1.0 - self.kc_replay_tag), alpha=min(1.0, 1.8 * dt)).clamp_(0.0, 1.0)
 
-        ras_tgt = i_trial_kc / (i_trial_kc + 0.10)
-        ras_up = self.kc_csw_pre * self.q_csw_pre_on + ras_tgt * (1.0 - self.q_csw_pre_on)
-        ras_dn = self.kc_csw_pre * self.q_csw_pre
-        self.kc_csw_pre.copy_(torch.where(ras_tgt > self.kc_csw_pre, ras_up, ras_dn))
+            ras_tgt = i_trial_kc / (i_trial_kc + 0.10)
+            ras_up = self.kc_csw_pre * self.q_csw_pre_on + ras_tgt * (1.0 - self.q_csw_pre_on)
+            ras_dn = self.kc_csw_pre * self.q_csw_pre
+            self.kc_csw_pre.copy_(torch.where(ras_tgt > self.kc_csw_pre, ras_up, ras_dn))
 
-        # Prolonged continuous (massed) CS+US accumulates Csw/SHP2 phosphatase desensitization (Pagani 2009),
-        # preventing a single massed block from generating multiple pERK waves; spaced rest ITIs reset Csw!
-        des_tgt = i_trial_kc / (i_trial_kc + 0.004)
-        des_up = self.kc_csw_desens * self.q_csw_desens_on + des_tgt * (1.0 - self.q_csw_desens_on)
-        des_dn = self.kc_csw_desens * self.q_csw_desens_off
-        self.kc_csw_desens.copy_(torch.where(des_tgt > self.kc_csw_desens, des_up, des_dn))
+            # Prolonged continuous (massed) CS+US accumulates Csw/SHP2 phosphatase desensitization (Pagani 2009),
+            # preventing a single massed block from generating multiple pERK waves; spaced rest ITIs reset Csw!
+            des_tgt = i_trial_kc / (i_trial_kc + 0.004)
+            des_up = self.kc_csw_desens * self.q_csw_desens_on + des_tgt * (1.0 - self.q_csw_desens_on)
+            des_dn = self.kc_csw_desens * self.q_csw_desens_off
+            self.kc_csw_desens.copy_(torch.where(des_tgt > self.kc_csw_desens, des_up, des_dn))
 
-        csw_phosphatase_gate = 1.0 / (1.0 + float(p["csw_massed_supp"]) * (i_trial_kc * i_trial_kc))
-        csw_fresh = torch.sigmoid((0.54 - self.kc_csw_desens) / 0.035)
-        erk_target = 2.35 * self.kc_csw_pre * csw_phosphatase_gate * csw_fresh
-        self.kc_perk.mul_(self.q_erk).add_(erk_target, alpha=1.0 - self.q_erk)
+            csw_phosphatase_gate = 1.0 / (1.0 + float(p["csw_massed_supp"]) * (i_trial_kc * i_trial_kc))
+            csw_fresh = torch.sigmoid((0.54 - self.kc_csw_desens) / 0.035)
+            erk_target = 2.35 * self.kc_csw_pre * csw_phosphatase_gate * csw_fresh
+            self.kc_perk.mul_(self.q_erk).add_(erk_target, alpha=1.0 - self.q_erk)
 
-        # Include olfactory KCab-s/c/m and KCg-m/d in Orb2 LTM induction (Keleman 2007; Majumdar 2012)
-        perk_wave = torch.clamp(self.kc_perk - 0.10, min=0.0, max=0.28) * csw_phosphatase_gate * self.kc_is_orb2_f
-        # Light-entrained l-LNv PDF -> PDFR Gs/cAMP maintains dCREB2 transcriptional competence (Inami et al. 2020)
-        # Adult 20E ecdysone boosts DopEcR cAMP (+25%) & EcR -> CREB -> Orb2A consolidation (1.00 -> 1.85x; Ishimoto 2009/2013)
-        e20_f = float(ecdysone_20e)
-        if abs(e20_f - 0.12) <= 1e-9:
-            dope_camp = 1.0
-            ecdysone_ltm_gain = 1.0
-            e20_deg_factor = 1.0
-        else:
-            e20_exc = max(0.0, min(1.0, (e20_f - 0.12) / 0.88))
-            dope_camp = 1.0 + 0.25 * e20_exc
-            ecdysone_ltm_gain = max(0.65, min(1.85, 1.0 + 0.85 * (e20_f - 0.12) / 0.88))
-            e20_deg_factor = 1.0 - 0.15 * e20_exc
+            # Include olfactory KCab-s/c/m and KCg-m/d in Orb2 LTM induction (Keleman 2007; Majumdar 2012)
+            perk_wave = torch.clamp(self.kc_perk - 0.10, min=0.0, max=0.28) * csw_phosphatase_gate * self.kc_is_orb2_f
+            # Light-entrained l-LNv PDF -> PDFR Gs/cAMP maintains dCREB2 transcriptional competence (Inami et al. 2020)
+            # Adult 20E ecdysone boosts DopEcR cAMP (+25%) & EcR -> CREB -> Orb2A consolidation (1.00 -> 1.85x; Ishimoto 2009/2013)
+            e20_f = float(ecdysone_20e)
+            if abs(e20_f - 0.12) <= 1e-9:
+                dope_camp = 1.0
+                ecdysone_ltm_gain = 1.0
+                e20_deg_factor = 1.0
+            else:
+                e20_exc = max(0.0, min(1.0, (e20_f - 0.12) / 0.88))
+                dope_camp = 1.0 + 0.25 * e20_exc
+                ecdysone_ltm_gain = max(0.65, min(1.85, 1.0 + 0.85 * (e20_f - 0.12) / 0.88))
+                e20_deg_factor = 1.0 - 0.15 * e20_exc
 
-        atp_gate_f = max(0.0, min(1.0, float(atp_ltm_gate)))
-        if energy_reserve is None:
-            g_metab = atp_gate_f
-        else:
-            e_half = float(p["starve_ltm_e_half"])
-            e_slope = max(1e-6, float(p["starve_ltm_e_slope"]))
-            z_e = max(-40.0, min(40.0, (float(energy_reserve) - e_half) / e_slope))
-            g_metab = atp_gate_f / (1.0 + math.exp(-z_e))
+            atp_gate_f = max(0.0, min(1.0, float(atp_ltm_gate)))
+            if energy_reserve is None:
+                g_metab = atp_gate_f
+            else:
+                e_half = float(p["starve_ltm_e_half"])
+                e_slope = max(1e-6, float(p["starve_ltm_e_slope"]))
+                z_e = max(-40.0, min(40.0, (float(energy_reserve) - e_half) / e_slope))
+                g_metab = atp_gate_f / (1.0 + math.exp(-z_e))
 
-        r_pdf = max(0.0, min(1.2, float(pdf_occ)))
-        creb_gain_eff = (
-            float(p["creb_gain_s"])
-            * self._ltm_rate_scale
-            * (0.55 + 0.75 * r_pdf)
-            * ecdysone_ltm_gain
-            * (0.15 + 0.85 * g_metab)
-        )
-        self.kc_creb.mul_(self.q_creb).add_(perk_wave, alpha=creb_gain_eff * dt)
-        creb_exc = torch.clamp(self.kc_creb - float(p["creb_spaced_thresh"]), min=0.0)
-        creb_4 = (creb_exc * creb_exc) ** 2
-        spaced_raw = creb_4 / (creb_4 + 0.12 ** 4)
-        spaced_orb2a = spaced_raw * g_metab
-        basal_seed = float(p["basal_orb2a_seed"])
-        orb2a_target = torch.clamp(basal_seed + (1.0 - basal_seed) * spaced_orb2a * ecdysone_ltm_gain, 0.0, 1.0)
-        self.kc_orb2a_seed.copy_(torch.maximum(self.kc_orb2a_seed * self.q_creb, orb2a_target))
+            r_pdf = max(0.0, min(1.2, float(pdf_occ)))
+            creb_gain_eff = (
+                float(p["creb_gain_s"])
+                * self._ltm_rate_scale
+                * (0.55 + 0.75 * r_pdf)
+                * ecdysone_ltm_gain
+                * (0.15 + 0.85 * g_metab)
+            )
+            self.kc_creb.mul_(self.q_creb).add_(perk_wave, alpha=creb_gain_eff * dt)
+            creb_exc = torch.clamp(self.kc_creb - float(p["creb_spaced_thresh"]), min=0.0)
+            creb_4 = (creb_exc * creb_exc) ** 2
+            spaced_raw = creb_4 / (creb_4 + 0.12 ** 4)
+            spaced_orb2a = spaced_raw * g_metab
+            basal_seed = float(p["basal_orb2a_seed"])
+            orb2a_target = torch.clamp(basal_seed + (1.0 - basal_seed) * spaced_orb2a * ecdysone_ltm_gain, 0.0, 1.0)
+            self.kc_orb2a_seed.copy_(torch.maximum(self.kc_orb2a_seed * self.q_creb, orb2a_target))
 
-        # Live MP1 (PPL101) activity-gated consolidation switch (zero hardcoded 0.15 Hz wall-clock sine injection!)
-        mean_spaced_t = (spaced_raw * self.kc_is_orb2_f).max() if self.n_kc > 0 else self.kc_zone_cam.new_zeros(())
-        if self.n_dan > 0:
-            mp1_cnt = self.dan_mp1_mask.sum().clamp_min(1.0)
-            mp1_hz_t = (self.dan_rate_hz * self.dan_mp1_mask).sum() / mp1_cnt
-            mp1_act_t = torch.clamp((mp1_hz_t - 4.0) / 14.0, 0.0, 1.0)
-        else:
-            mp1_act_t = self.kc_zone_cam.new_zeros(())
-        self._mp1_osc_gate_t.copy_(mean_spaced_t * mp1_act_t * g_metab)
+            # Live MP1 (PPL101) activity-gated consolidation switch (zero hardcoded 0.15 Hz wall-clock sine injection!)
+            mean_spaced_t = (spaced_raw * self.kc_is_orb2_f).max() if self.n_kc > 0 else self.kc_zone_cam.new_zeros(())
+            if self.n_dan > 0:
+                mp1_cnt = self.dan_mp1_mask.sum().clamp_min(1.0)
+                mp1_hz_t = (self.dan_rate_hz * self.dan_mp1_mask).sum() / mp1_cnt
+                mp1_act_t = torch.clamp((mp1_hz_t - 4.0) / 14.0, 0.0, 1.0)
+            else:
+                mp1_act_t = self.kc_zone_cam.new_zeros(())
+            self._mp1_osc_gate_t.copy_(mean_spaced_t * mp1_act_t * g_metab)
 
         # NOS+ DAN -> NO -> sGC -> cGMP
         inst_hz = dan_sp / dt
@@ -2488,7 +2510,7 @@ class MushroomBody5Zone(nn.Module):
 
         self._step_counter += 1
         k_upd = max(1, int(self.edge_update_interval_ms))
-        if (k_upd <= 1) or ((self._step_counter % k_upd) == 0):
+        if update_ltm and ((k_upd <= 1) or ((self._step_counter % k_upd) == 0)):
             dt_e = dt * float(k_upd)
             q_d1_e = self.q_d1_des ** k_upd if k_upd > 1 else self.q_d1_des
             q_occ_on_e = self.q_occ_on ** k_upd if k_upd > 1 else self.q_occ_on
@@ -2568,6 +2590,7 @@ class MushroomBody5Zone(nn.Module):
             self._dpm_5ht_eff.data_ptr(),
             self.dpm_amn.data_ptr(),
             self.kc_orb2a_seed.data_ptr(),
+            self.kc_replay_tag.data_ptr(),
             self._mp1_osc_gate_t.data_ptr(),
             self.mbon12_recon_lr.data_ptr(),
             self.edge_d1des.data_ptr(),
@@ -2582,6 +2605,7 @@ class MushroomBody5Zone(nn.Module):
             self.edge_arm.data_ptr(),
             self.edge_w.data_ptr(),
             self.edge_w_slow.data_ptr(),
+            self.edge_w_slow_err.data_ptr(),
             self.edge_orb2.data_ptr(),
             self.mult_buf.data_ptr(),
             self._cg_scalars.data_ptr(),
@@ -2603,6 +2627,7 @@ class MushroomBody5Zone(nn.Module):
             self._dpm_5ht_eff,
             self.dpm_amn,
             self.kc_orb2a_seed,
+            self.kc_replay_tag,
             self._mp1_osc_gate_t,
             self.mbon12_recon_lr,
             self.edge_kc_zone_flat,
@@ -2632,6 +2657,7 @@ class MushroomBody5Zone(nn.Module):
             self.edge_arm,
             self.edge_w,
             self.edge_w_slow,
+            self.edge_w_slow_err,
             self.edge_orb2,
             self.mult_buf,
             self._mb_ws,

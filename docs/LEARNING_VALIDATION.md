@@ -167,3 +167,29 @@ Implemented 100% game-independently in `src/flynet/` (zero forbidden tokens, zer
    - Added labile/consolidated active-zone buffers (`op_brp_labile/cons/cons_tag`, `lal_brp_labile/cons/cons_tag`, `op_mn_cons_tag`) with bouton-saturated unitary conductance `q_unit` (allowing nascent 1–3 T-bar twigs to exceed the `2.2×` functional ceiling while conserving presynaptic axonal pools `_pre_brp_cap`).
    - Stage-2 `DEEP_PES` `SHY` sleep downscaling protects consolidated `cons_tag` / `brp_cons` synapses, matures tagged sprouts, and prunes unprotected labile sprouts.
    - Exact `0.0` `allow_pickle=False` `.npz` checkpoint round-trip drift verified across all new `v1.5.3` buffers (`pan_m__edge_counts` len `6` preserved; legacy `v1.5.2` dicts load cleanly with safe defaults).
+
+---
+
+## 8. `FlyNet v1.6.0` — Biology/Plasticity Audit Fixes, Kahan LTM Precision & Zero-Sync CUDA Hotpath
+
+Validated across CPU (`test_v160_biology_and_training_perf.py`, `test_p4_learning.py`, `test_v151_two_pass_audit_guards.py`, `test_r4_a3_developmental_individuality.py` zero-drift reload, `test_r2_cycle_a` substep Schur, `test_r2_cycle_c` Stage-3 replay) and live RTX 3080 CUDA (`SubMsHHEphapticSolver` CUDAGraph capture, `test_mb_and_pan_plasticity_cudagraph_eager_parity`, `test_v160`, `test_v153`, `test_goal_b2_fullscale_learning`):
+
+1. **Biological Plasticity, Dendrite & LTM Fixes:**
+   - **Cold-start DAN warmup & phasic breakthrough (`src/flynet/core/pan_cns_plasticity.py`):** Computed `raw_l`/`raw_r` against the prior EMA before updating; added `300 ms` warmup with `τ_warm = 120 ms` sub-burst tracking that ends warmup immediately upon genuine phasic population surges (`|raw| >= 0.25`) so adapted reward tails remain visible.
+   - **Mixed-modality tarsal valence & postsynaptic gating:** Preserved negative central punishment on sweet-touched legs while globally shielding quiet legs whenever any tarsus has contact; gated `op_in_mn`/`op_inh_mn`/`op_inh` strictly on postsynaptic activity; capped `brp_labile + brp_cons <= brp_max_tbars` with per-pre-neuron pool normalization and reversal labilization under punishment; skipped associative updates & babble during sleep; preserved DAN EMAs on `reset_state(reset_weights=False)`.
+   - **Mushroom Body LTM precision & `SHY` protection (`src/flynet/core/mushroom_body_5zone.py`):** Passed `kc_replay_tag` into the eager `_fused_mb_5zone_edge_cascade` (gated across all LTM synapses `edge_is_ab | edge_is_ltm`), replaced `1 - exp(-x)` with `-expm1(-x)` plus Kahan-compensated `edge_w_slow_err` (preventing `float32` consolidation underflow at physiological `τ_cons = 20,000 s`), attenuated post-CS `dDAT` relief bleed via `edge_efwd`, eliminated constitutive resting `Rac1`, protected `0.75 * edge_arm` during Stage-2 `DEEP_PES` `SHY`, preserved nuclear LTM traces on `reset_state(reset_weights=False)`, and kept live fast physiology while locking weights under `set_plasticity(False)`.
+   - **Dendrite & `SubMsHH` parity:** Linked only Block-0 excitatory glutamatergic edges into plastic NMDA CSR sync (`_tri_to_nmda_pos`, zero GluClα leakage), synced 3D dendritic branch SpMV from live EM-scaled `engine.w_tri_gpu`, matched `c_branch`/`inv_c_branch`/`gamma_ca_branch` identically inside `sync_tables_to_engine`, and promoted `q_dsk_s`/`q_kcnq_s` to in-place CUDAGraph-safe `(N, 1)` tensors (`_cg_q_dsk_s`, `_cg_q_kcnq_s`) in `SubMsHHEphapticSolver`.
+   - **Config & hygiene:** Exposed `enable_lal_dn_plasticity`, `enable_opponent_z_wait`, `exploration_babble_ns`, `enable_multihop_and_disinh_plasticity`, `enable_structural_brp_plasticity`, `enable_bilateral_em_completeness_scaling`, and `enable_intrinsic_cell_diversity` on `FlyConfig`/`FlyNet`, added `set_plasticity(enabled)`, persisted `meta__engine_v153_flags` in schema-v2 `.npz` checkpoints, and verified `0` forbidden/game tokens, `0` `allow_pickle=True`, and `0` local path leaks across all 32 files in `src/flynet/`.
+2. **RTX 3080 `fast_75k` Before/After Performance (`vnc_motor`, vision + tarsal + plasticity + babble, `step_ms=8`):**
+
+| Metric | `v1.5.3` Baseline | **`v1.6.0`** | Improvement |
+| :--- | ---: | ---: | ---: |
+| **Init (`fast_75k`, CUDA)** | `22.10 s` | **`20.01 s`** | `-9.5%` |
+| **Steady-state VRAM (leak)** | `669.6 MB` (`+0.000 MB`) | **`647.0 MB`** (`+0.000 MB`) | `-22.6 MB` (`peak 764.8 → 737.9 MB`) |
+| **Train (`50 × 8 ms = 400 sim_ms`)** | `26.39 wall_ms/sim_ms` (`37.9 sim_ms/s`, `4.7 FPS@8ms`) | **`16.80 wall_ms/sim_ms`** (`59.5 sim_ms/s`, `7.4 FPS@8ms`) | **`1.57× faster`** (`-36.3%`) |
+| **Infer (`200 sim_ms`, frozen)** | `34.03 wall_ms/sim_ms` (`29.4 sim_ms/s`) | **`18.30 wall_ms/sim_ms`** (`54.6 sim_ms/s`) | **`1.86× faster`** (`-46.2%`) |
+| **`reset(reset_plasticity_weights=False)`** | `28.04 ms` | **`12.54 ms`** | **`2.24× faster`** (`-55.3%`) |
+| **`sleep(0.05)` (`50 sim_ms`)** | `1,360.3 ms` (`27.21× RT`) | **`646.9 ms`** (`12.94× RT`) | **`2.10× faster`** (`-52.4%`) |
+| **`save()` `.npz` checkpoint** | `182.9 ms` (`91.4 MB`) | **`151.2 ms`** (`87.4 MB`) | **`1.21× faster`** (`-4.0 MB`) |
+
+*(All CUDA Graphs healthy: `fail=False` across `engine`, `dendrites`, `mb`, `pan_plasticity`, and `vision_port`; `+0.000 MB` steady-state VRAM leak.)*

@@ -509,6 +509,9 @@ class HeadlessVNCMotorPort:
 
         self._mn_buf = np.zeros((6, 12, 3), dtype=np.float64)
         self._ttm_buf = np.zeros(6, dtype=np.float64)
+        self.freeze_php: bool = False
+        self._sn_g_cpu_t: Any | None = None
+        self._sn_g_gpu_t: Any | None = None
         self._last_output = MotorOutput()
 
         if engine is not None:
@@ -775,7 +778,7 @@ class HeadlessVNCMotorPort:
     def list_channels(self) -> list[str]:
         return list(self._custom_channels.keys())
 
-    def reset(self) -> None:
+    def reset(self, *, reset_plasticity: bool = True) -> None:
         """Reset Hill muscle ODEs, virtual proprioception, and motor filters."""
         shape = (6, 12, 3)
         self._nmj_delay = np.zeros((NMJ_DELAY_MS, 6, 12, 3), dtype=np.float64)
@@ -829,7 +832,8 @@ class HeadlessVNCMotorPort:
         self._cs_tr_fe_ti_3x6 = np.zeros((3, 6), dtype=np.float64)
         self._cs_strain_dir_vec_6x2 = np.zeros((6, 2), dtype=np.float64)
         self._hair_plate_6x2 = np.zeros((6, 2), dtype=np.float64)
-        self.php_gain = np.ones((6, 12), dtype=np.float64)
+        if reset_plasticity or (not hasattr(self, "php_gain")):
+            self.php_gain = np.ones((6, 12), dtype=np.float64)
         self.g_mech_6x10 = np.zeros((6, 10), dtype=np.float64)
         self._sn_delay = np.zeros((ASCENDING_SN_DELAY_MS, 6, 10), dtype=np.float64)
 
@@ -998,13 +1002,15 @@ class HeadlessVNCMotorPort:
         self.stp_r = 1.0 - (1.0 - self.stp_r) * self._stp_rec_dec
 
         # Retrograde NMJ Presynaptic Homeostatic Plasticity (PHP; Gbb/BMP slow compensation)
-        _iia_mean = self.des_iia.mean(axis=2)
-        _target_php = np.clip(1.0 + 0.80 * (1.0 - _iia_mean), 0.85, 1.40)
-        self.php_gain = np.clip(
-            self.php_gain + (1.0 - math.exp(-dt / 60000.0)) * (_target_php - self.php_gain),
-            0.85,
-            1.40,
-        )
+        if not getattr(self, "freeze_php", False):
+            _w_iia = _FRAC_IIA / np.maximum(_FRAC_IIA.sum(), 1e-8)
+            _iia_mean = (self.des_iia * _w_iia[None, None, :]).sum(axis=2)
+            _target_php = np.clip(1.0 + 0.80 * (1.0 - _iia_mean), 0.85, 1.40)
+            self.php_gain = np.clip(
+                self.php_gain + (1.0 - math.exp(-dt / 60000.0)) * (_target_php - self.php_gain),
+                0.85,
+                1.40,
+            )
         oa_rel = 1.0 + 0.28 * oa
         q_rel = self.stp_u * self.stp_r * incoming_6x6x3 * oa_rel * self.php_gain[:, :, None]
         _ti_inst = (incoming_6x6x3[:, 2:4, :] / np.maximum(_POOL_NEFF[None, 2:4, :], 1.0)) * (1000.0 / dt)
@@ -1128,9 +1134,10 @@ class HeadlessVNCMotorPort:
         # Ch 7: 3-segment leg Campaniform Sensilla (TrCS, fCS, tiCS) + unloading-rate transient (K_cs = 2.8 uN)
         self._cs_peak_force_6 = np.maximum(raw_load, self._cs_peak_force_6 * math.exp(-self.dt_ms / 120.0))
         neg_dfdt = np.maximum(0.0, -self._dfdt_uN_s)
-        self._cs_max_unload_rate_6 = np.maximum(
-            15.0,
+        self._cs_max_unload_rate_6 = np.clip(
             np.maximum(neg_dfdt, self._cs_max_unload_rate_6 * math.exp(-self.dt_ms / 250.0)),
+            15.0,
+            180.0,
         )
         tau_cxtr_pos = np.maximum(0.0, (f[:, 0] - f[:, 1]) * _TIP_LEVER_MM[0])
         tau_ft_abs = np.abs((f[:, 2] - f[:, 3]) * _TIP_LEVER_MM[2])
@@ -1159,7 +1166,8 @@ class HeadlessVNCMotorPort:
             # Damp rapid unloading burst when releasing back toward rest / during active extension
             # so press release does not trigger a closed-loop stretch/unloading rebound double-tap.
             ext_release = np.clip((f[:, 3] - f[:, 2]) / (np.abs(f[:, 3]) + np.abs(f[:, 2]) + 1.0), 0.0, 1.0)
-            ul_gain = np.where((ext_release > 0.15) | (raw_load < 0.25 * self._cs_peak_force_6), 0.65, 1.35)
+            load_gate = np.clip(raw_load / np.maximum(0.25 * self._cs_peak_force_6, 1e-6), 0.0, 1.0)
+            ul_gain = 0.65 + 0.70 * (1.0 - ext_release) * load_gate
             s_cs_comb = 0.55 * s_tr + 0.30 * s_fe + ul_gain * u_ul
             g[:, 7] = 1.95 * (s_cs_comb / (2.8 + s_cs_comb))
         else:
@@ -1183,26 +1191,38 @@ class HeadlessVNCMotorPort:
         g_vec = delayed_g.ravel()[self._sn_flat_ch].astype(np.float32, copy=False)
         if not self._sn_has_dups:
             sn_idx_gpu = getattr(self, "_sn_flat_idx_gpu", None)
-            if sn_idx_gpu is None or sn_idx_gpu.device != getattr(eng, "device", None):
-                if getattr(eng, "device", None) is not None and eng.device.type == "cuda":
-                    import torch
-                    sn_idx_gpu = torch.as_tensor(self._sn_flat_idx, dtype=torch.long, device=eng.device)
+            eng_dev = getattr(eng, "device", None)
+            if eng_dev is not None and eng_dev.type == "cuda":
+                import torch
+                if sn_idx_gpu is None or sn_idx_gpu.device != eng_dev:
+                    sn_idx_gpu = torch.as_tensor(self._sn_flat_idx, dtype=torch.long, device=eng_dev)
                     self._sn_flat_idx_gpu = sn_idx_gpu
-                else:
-                    sn_idx_gpu = None
-            eng.add_external_conductance(sn_idx_gpu if sn_idx_gpu is not None else self._sn_flat_idx, g_exc_nS=g_vec)
+                if self._sn_g_cpu_t is None or self._sn_g_cpu_t.numel() != g_vec.size or self._sn_g_gpu_t is None or self._sn_g_gpu_t.device != eng_dev:
+                    self._sn_g_cpu_t = torch.zeros(g_vec.size, dtype=torch.float32, pin_memory=True)
+                    self._sn_g_gpu_t = torch.zeros(g_vec.size, dtype=torch.float32, device=eng_dev)
+                self._sn_g_cpu_t.numpy()[:] = g_vec
+                self._sn_g_gpu_t.copy_(self._sn_g_cpu_t, non_blocking=True)
+                eng.add_external_conductance(sn_idx_gpu, g_exc_nS=self._sn_g_gpu_t)
+            else:
+                eng.add_external_conductance(self._sn_flat_idx, g_exc_nS=g_vec)
         else:
             sum_g = np.zeros(self._sn_uniq_idx.size, dtype=np.float32)
             np.add.at(sum_g, self._sn_uniq_inv, g_vec)
             sn_u_gpu = getattr(self, "_sn_uniq_idx_gpu", None)
-            if sn_u_gpu is None or sn_u_gpu.device != getattr(eng, "device", None):
-                if getattr(eng, "device", None) is not None and eng.device.type == "cuda":
-                    import torch
-                    sn_u_gpu = torch.as_tensor(self._sn_uniq_idx, dtype=torch.long, device=eng.device)
+            eng_dev = getattr(eng, "device", None)
+            if eng_dev is not None and eng_dev.type == "cuda":
+                import torch
+                if sn_u_gpu is None or sn_u_gpu.device != eng_dev:
+                    sn_u_gpu = torch.as_tensor(self._sn_uniq_idx, dtype=torch.long, device=eng_dev)
                     self._sn_uniq_idx_gpu = sn_u_gpu
-                else:
-                    sn_u_gpu = None
-            eng.add_external_conductance(sn_u_gpu if sn_u_gpu is not None else self._sn_uniq_idx, g_exc_nS=sum_g)
+                if self._sn_g_cpu_t is None or self._sn_g_cpu_t.numel() != sum_g.size or self._sn_g_gpu_t is None or self._sn_g_gpu_t.device != eng_dev:
+                    self._sn_g_cpu_t = torch.zeros(sum_g.size, dtype=torch.float32, pin_memory=True)
+                    self._sn_g_gpu_t = torch.zeros(sum_g.size, dtype=torch.float32, device=eng_dev)
+                self._sn_g_cpu_t.numpy()[:] = sum_g
+                self._sn_g_gpu_t.copy_(self._sn_g_cpu_t, non_blocking=True)
+                eng.add_external_conductance(sn_u_gpu, g_exc_nS=self._sn_g_gpu_t)
+            else:
+                eng.add_external_conductance(self._sn_uniq_idx, g_exc_nS=sum_g)
 
     def _update_effectors_and_custom(self, spikes_1d: np.ndarray) -> None:
         alpha_eff = 1.0 - math.exp(-self.dt_ms / 15.0)
@@ -1319,7 +1339,11 @@ class HeadlessVNCMotorPort:
                 "groom_ant_rate_hz": float(self._eff_rates_hz.get("groom_ant", 0.0)),
                 "groom_post_rate_hz": float(self._eff_rates_hz.get("groom_post", 0.0)),
                 "cs_tr_strain_6": self._cs_tr_fe_ti_3x6[0].astype(np.float32),
+                "cs_fe_strain_6": self._cs_tr_fe_ti_3x6[1].astype(np.float32),
                 "cs_ti_unload_6": self._cs_tr_fe_ti_3x6[2].astype(np.float32),
+                "cs_strain_dir_vec_6x2": self._cs_strain_dir_vec_6x2.astype(np.float32),
+                "hair_plate_6x2": self._hair_plate_6x2.astype(np.float32),
+                "nmj_php_gain_6x12": self.php_gain.astype(np.float32),
                 "vnc_premotor_rates_hz": {k: float(self._premotor_rates_hz[k]) for k in PREMOTOR_IN_NAMES},
             },
             custom_channels=custom_out,
@@ -1334,6 +1358,7 @@ class HeadlessVNCMotorPort:
         octopamine: float | None = None,
         mn_spikes: Any | None = None,
         inject_proprioception: bool = True,
+        build_output: bool = True,
     ) -> MotorOutput:
         """Advance headless Hill-muscle VNC integrator and virtual proprioception by 1 ms."""
         oa_base = self.octopamine if octopamine is None else float(np.clip(octopamine, 0.0, 1.0))
@@ -1413,7 +1438,8 @@ class HeadlessVNCMotorPort:
         if inject_proprioception:
             self._inject_delayed_proprioception(engine)
         self._update_effectors_and_custom(spikes_1d)
-        self._last_output = self._build_motor_output()
+        if build_output:
+            self._last_output = self._build_motor_output()
         return self._last_output
 
     def step(
@@ -1425,10 +1451,12 @@ class HeadlessVNCMotorPort:
         octopamine: float | None = None,
         mn_spikes: Any | None = None,
         inject_proprioception: bool = True,
+        build_output: bool = True,
     ) -> MotorOutput:
         if spikes is not None and getattr(spikes, "ndim", 0) == 2:
             out = self._last_output
             mn_is_2d = mn_spikes is not None and getattr(mn_spikes, "ndim", 0) == 2
+            t_last = spikes.shape[0] - 1
             for t in range(spikes.shape[0]):
                 mn_t = mn_spikes[t] if mn_is_2d else (mn_spikes if t == 0 else None)
                 out = self.step_1ms(
@@ -1437,17 +1465,19 @@ class HeadlessVNCMotorPort:
                     octopamine=octopamine,
                     mn_spikes=mn_t,
                     inject_proprioception=inject_proprioception,
+                    build_output=(build_output and (t == t_last)),
                 )
             return out
         n_steps = max(1, int(round(dt_ms)))
         out = self._last_output
-        for _ in range(n_steps):
+        for t in range(n_steps):
             out = self.step_1ms(
                 spikes,
                 engine=engine,
                 octopamine=octopamine,
                 mn_spikes=mn_spikes,
                 inject_proprioception=inject_proprioception,
+                build_output=(build_output and (t == n_steps - 1)),
             )
         return out
 

@@ -53,6 +53,7 @@ class SensorimotorSession:
         *,
         preset: str = "fast_75k",
         body: str = "vnc_motor",
+        vision_arena: str = "flat_screen",
         device: str = "auto",
         seed: int = 42,
         individual_seed: int | None = None,
@@ -60,12 +61,17 @@ class SensorimotorSession:
         plasticity: bool = True,
         enable_lal_dn_plasticity: bool = True,
         enable_opponent_z_wait: bool = False,
+        enable_multihop_and_disinh_plasticity: bool = True,
+        enable_structural_brp_plasticity: bool = True,
+        enable_bilateral_em_completeness_scaling: bool = True,
+        enable_intrinsic_cell_diversity: bool = True,
         exploration_babble_ns: float = 0.0,
         switch_cfg: ExternalSwitchConfig | None = None,
     ) -> None:
         self.fly = FlyNet(
             preset=preset,
             body=body,
+            vision_arena=vision_arena,
             device=device,
             seed=seed,
             individual_seed=individual_seed,
@@ -73,6 +79,10 @@ class SensorimotorSession:
             plasticity=plasticity,
             enable_lal_dn_plasticity=enable_lal_dn_plasticity,
             enable_opponent_z_wait=enable_opponent_z_wait,
+            enable_multihop_and_disinh_plasticity=enable_multihop_and_disinh_plasticity,
+            enable_structural_brp_plasticity=enable_structural_brp_plasticity,
+            enable_bilateral_em_completeness_scaling=enable_bilateral_em_completeness_scaling,
+            enable_intrinsic_cell_diversity=enable_intrinsic_cell_diversity,
             exploration_babble_ns=exploration_babble_ns,
         )
         self.step_ms = int(step_ms)
@@ -83,6 +93,15 @@ class SensorimotorSession:
         self.fly.reset(seed=seed, reset_plasticity_weights=reset_plasticity_weights)
         self._sw_state = {l: False for l in LEG_NAMES_6}
 
+    def set_plasticity(self, enabled: bool) -> None:
+        if hasattr(self.fly, "set_plasticity"):
+            self.fly.set_plasticity(bool(enabled))
+        else:
+            self.fly.freeze_plasticity(not bool(enabled))
+
+    def freeze_plasticity(self, frozen: bool = True) -> None:
+        self.fly.freeze_plasticity(bool(frozen))
+
     def step(
         self,
         rgb_frame: np.ndarray | None = None,
@@ -91,6 +110,8 @@ class SensorimotorSession:
         sugar: float = 0.0,
         bitter: float = 0.0,
         heat_nociception: float = 0.0,
+        tarsal_sweet: np.ndarray | list[float] | tuple[float, ...] | None = None,
+        tarsal_bitter: np.ndarray | list[float] | tuple[float, ...] | None = None,
         odor: dict[str, float] | None = None,
     ) -> SensorimotorSnapshot:
         res = self.fly.step(
@@ -100,6 +121,8 @@ class SensorimotorSession:
             sugar=sugar,
             bitter=bitter,
             heat_nociception=heat_nociception,
+            tarsal_sweet=tarsal_sweet,
+            tarsal_bitter=tarsal_bitter,
             odor=odor,
         )
         ext_sw: dict[str, bool] = {}
@@ -114,6 +137,8 @@ class SensorimotorSession:
         effectors["escape_jump"] = float(res.motor.escape_jump)
         effectors["freeze_halt"] = float(res.motor.freeze_halt)
         effectors["groom"] = float(res.motor.groom)
+        effectors["forward"] = float(res.motor.forward)
+        effectors["lateral"] = float(res.motor.lateral)
         effectors["turn"] = float(res.motor.turn)
         if self.switch_cfg is not None:
             on_t = self.switch_cfg.on_threshold_uN
@@ -181,9 +206,37 @@ class GymSensorimotorEnv:
     ) -> tuple[dict[str, float], dict[str, Any]]:
         eff_reset_w = bool((options or {}).get("reset_plasticity_weights", reset_plasticity_weights))
         self.session.reset(seed=seed, reset_plasticity_weights=eff_reset_w)
-        snap = self.session.step(np.zeros(self.frame_shape, dtype=np.uint8))
+        # Zero-advance reset observation read directly from resting motor port state
+        bp = getattr(self.session.fly, "body_port", None)
+        last_m = bp.read_output() if (bp is not None and hasattr(bp, "read_output")) else getattr(self.session.fly, "last_motor", None)
+        leg_phys = dict(getattr(last_m, "leg_physiology", {}) or {})
+        tel = (
+            self.session.fly.telemetry()
+            if hasattr(self.session.fly, "telemetry")
+            else NeuralTelemetry(
+                sim_time_ms=float(getattr(self.session.fly, "sim_time_ms", 0.0)),
+                total_spikes=0,
+                kc_active_fraction=0.0,
+                mbon_approach_rate_hz=0.0,
+                mbon_avoid_rate_hz=0.0,
+                pam_reward_da=0.0,
+                ppl1_aversive_da=0.0,
+                dpm_5ht_level=0.0,
+                orb2_ltm_mean=0.0,
+                cx_heading_rad=0.0,
+                cx_bump_strength=0.0,
+            )
+        )
+        snap = SensorimotorSnapshot(
+            sim_time_ms=float(getattr(tel, "sim_time_ms", 0.0)),
+            leg_physiology=leg_phys,
+            telemetry=tel,
+            external_switches={l: False for l in LEG_NAMES_6},
+            effector_channels={f"leg_flex_{l}": float(leg_phys[l].ti_flex_force_uN) if l in leg_phys else 0.0 for l in LEG_NAMES_6},
+        )
         self.last_obs = snap
-        return {l: lp.ti_flex_force_uN for l, lp in snap.leg_physiology.items()}, {"sim_time_ms": snap.sim_time_ms}
+        obs = {l: (float(leg_phys[l].ti_flex_force_uN) if l in leg_phys else 0.0) for l in LEG_NAMES_6}
+        return obs, {"sim_time_ms": snap.sim_time_ms}
 
     def step(
         self,
@@ -192,8 +245,17 @@ class GymSensorimotorEnv:
         sugar: float = 0.0,
         bitter: float = 0.0,
         heat_nociception: float = 0.0,
+        tarsal_sweet: np.ndarray | list[float] | tuple[float, ...] | None = None,
+        tarsal_bitter: np.ndarray | list[float] | tuple[float, ...] | None = None,
     ) -> tuple[dict[str, float], float, bool, bool, dict[str, Any]]:
-        snap = self.session.step(rgb_frame, sugar=sugar, bitter=bitter, heat_nociception=heat_nociception)
+        snap = self.session.step(
+            rgb_frame,
+            sugar=sugar,
+            bitter=bitter,
+            heat_nociception=heat_nociception,
+            tarsal_sweet=tarsal_sweet,
+            tarsal_bitter=tarsal_bitter,
+        )
         self.last_obs = snap
         obs = {l: lp.ti_flex_force_uN for l, lp in snap.leg_physiology.items()}
         reward = float(sugar - bitter - heat_nociception)

@@ -300,6 +300,7 @@ class PanCNSPlasticity:
 
         # 3. VNC SN_10ch / Premotor IN -> MN_6leg state
         self.vnc_r_pre = torch.zeros(self.n_vnc_pre, dtype=dtype, device=dev)
+        self.vnc_r_pre_base = torch.zeros(self.n_vnc_pre, dtype=dtype, device=dev)
         self.vnc_ca_mn = torch.zeros(self.n_vnc_post, dtype=dtype, device=dev)
         self.vnc_mult = torch.ones(self.n_vnc_edges, dtype=dtype, device=dev)
 
@@ -365,6 +366,8 @@ class PanCNSPlasticity:
         self._lal_relay_row_sum_buf = torch.zeros(self.n_lal_relay_post, dtype=dtype, device=dev)
         self.op_in_mn_mult = torch.ones(self.n_op_in_mn_edges, dtype=dtype, device=dev)
         self._op_in_mn_expand = torch.ones(self.n_vnc_edges, dtype=dtype, device=dev)
+        self.op_inh_mn_mult = torch.ones(self.n_op_inh_mn_edges, dtype=dtype, device=dev)
+        self._op_inh_mn_expand = torch.ones(self.n_vnc_edges, dtype=dtype, device=dev)
         self.lal_inh_e_pre = torch.zeros(self.n_lal_inh_pre, dtype=dtype, device=dev)
         self.lal_inh_mult = torch.ones(self.n_lal_inh_edges, dtype=dtype, device=dev)
         self.op_inh_e_pre = torch.zeros(self.n_op_inh_pre, dtype=dtype, device=dev)
@@ -385,6 +388,7 @@ class PanCNSPlasticity:
         self._ppl1_ema_l_t = torch.zeros((), dtype=dtype, device=dev)
         self._ppl1_ema_r_t = torch.zeros((), dtype=dtype, device=dev)
         self._dan_ema_ready_t = torch.zeros((), dtype=dtype, device=dev)
+        self._dan_warmup_rem_t = torch.full((), 300.0, dtype=dtype, device=dev)
         self._last_r_val_l_t = torch.zeros((), dtype=dtype, device=dev)
         self._last_r_val_r_t = torch.zeros((), dtype=dtype, device=dev)
         self._last_arousal_gain_t = torch.ones((), dtype=dtype, device=dev)
@@ -417,16 +421,49 @@ class PanCNSPlasticity:
         self._last_lal_valence_t: torch.Tensor = self._last_fb_valence_t
         self._last_metrics: dict[str, float] = {}
 
-        # Win32-safe dual CUDA Graph state (no mid-step .cpu().tolist() sync; RNG drawn outside graph!)
+        # Coalesced single-scatter buffer across all disjoint Pan-CNS CSR positions
+        _pan_pos_parts: list[torch.Tensor] = []
+        _pan_slices: dict[str, tuple[int, int]] = {}
+        _off = 0
+        for _name, _cnt, _pos in (
+            ("cx", self.n_cx_edges, self.cx_csr_pos),
+            ("al", self.n_al_edges, self.al_csr_pos),
+            ("vnc", self.n_vnc_edges, self.vnc_csr_pos),
+            ("fbi", self.n_fbi_edges, self.fbi_csr_pos),
+            ("fbe", self.n_fbe_edges, self.fbe_csr_pos),
+            ("ka", self.n_ka_edges, self.ka_csr_pos),
+            ("op", self.n_op_edges, self.op_csr_pos),
+            ("lal", self.n_lal_edges, self.lal_csr_pos),
+            ("lal_relay", self.n_lal_relay_edges, self.lal_relay_csr_pos),
+            ("lal_inh", self.n_lal_inh_edges, self.lal_inh_csr_pos),
+            ("op_inh", self.n_op_inh_edges, self.op_inh_csr_pos),
+        ):
+            if _cnt > 0:
+                _pan_pos_parts.append(_pos)
+                _pan_slices[_name] = (_off, _off + _cnt)
+                _off += _cnt
+            else:
+                _pan_slices[_name] = (_off, _off)
+        self._all_pan_csr_pos: torch.Tensor = torch.cat(_pan_pos_parts, dim=0) if _pan_pos_parts else torch.zeros(0, dtype=torch.long, device=dev)
+        self._all_pan_w_buf: torch.Tensor = torch.zeros(_off, dtype=dtype, device=dev)
+        self._pan_w_slices: dict[str, tuple[int, int]] = _pan_slices
+
+        # Win32-safe dual CUDA Graph state (no mid-step .cpu().tolist() sync; GPU RNG for babble!)
         self.use_cuda_graph: bool = dev.type == "cuda"
         self._cg_step_map: dict[tuple[Any, ...], torch.cuda.CUDAGraph] = {}
+        self._cg_w_ptrs: tuple[int, ...] = ()
         self._cg_failed: bool = False
-        self._cg_scalars: torch.Tensor = torch.zeros(14, dtype=dtype, device=dev)
-        self._cg_scalars_cpu: torch.Tensor = torch.zeros(14, dtype=dtype)
+        self._cg_scalars: torch.Tensor = torch.zeros(28, dtype=dtype, device=dev)
+        self._cg_scalars_cpu: torch.Tensor = torch.zeros(28, dtype=dtype, pin_memory=(dev.type == "cuda"))
         self._cg_sky_t: torch.Tensor = torch.zeros((), dtype=dtype, device=dev)
         self._cg_tarsal_sw_6: torch.Tensor = torch.zeros(6, dtype=dtype, device=dev)
         self._cg_tarsal_bt_6: torch.Tensor = torch.zeros(6, dtype=dtype, device=dev)
         self._cg_babble_z: torch.Tensor = torch.zeros(max(1, self.n_lal_post), dtype=dtype, device=dev)
+        if dev.type == "cuda":
+            self._cg_babble_rng: torch.Generator | None = torch.Generator(device=dev)
+            self._cg_babble_rng.manual_seed(self._cx_seed + 1)
+        else:
+            self._cg_babble_rng = None
         self._cg_ka_da: torch.Tensor = torch.zeros(max(1, self.n_kc_table), dtype=dtype, device=dev)
         self._cg_has_ka_da: bool = False
         self._refresh_metrics(updated=False)
@@ -1214,33 +1251,65 @@ class PanCNSPlasticity:
 
         # --- v1.5.3 (F5.2C): Selective Ipsilateral `VNC_IN -> MN_6leg` Composition inside Circuit 3 `vnc_csr_pos` ---
         # Excludes excitatory commissural/intersegmental hemilineages (IN01A, IN19B, IN08B, IN07B, IN11A)!
+        # v1.6.0: Also tracks selective ipsi non-commissural inhibitory `VNC_IN -> MN_6leg` disinhibition inside `vnc_csr_pos`.
+        mn_g2l_map = {int(g): i for i, g in enumerate(self.op_mn_global_i.detach().cpu().tolist())} if self.op_mn_global_i.numel() > 0 else {}
         if self.n_vnc_edges > 0:
             v_pre_g = self.vnc_pre_global.index_select(0, self.vnc_edge_pre).detach().cpu().numpy()
             v_post_g = self.vnc_post_global.index_select(0, self.vnc_edge_post).detach().cpu().numpy()
             v_exc_np = self.vnc_edge_is_exc.detach().cpu().numpy()
             sel_mask = np.zeros(self.n_vnc_edges, dtype=bool)
+            sel_inh_mask = np.zeros(self.n_vnc_edges, dtype=bool)
             for k_e in range(self.n_vnc_edges):
-                if not v_exc_np[k_e]:
-                    continue
                 pg, qg = int(v_pre_g[k_e]), int(v_post_g[k_e])
                 if not vnc_in_mask[pg]:
                     continue
-                if cts[pg].upper().startswith(_EXCL_COMM_EXC_HL):
-                    continue
-                if leg_dom_np[pg] >= 0 and leg_dom_np[pg] == leg_dom_np[qg] and leg_sel_np[pg] >= 0.25:
-                    sel_mask[k_e] = True
+                ct_up = cts[pg].upper()
+                if v_exc_np[k_e]:
+                    if ct_up.startswith(_EXCL_COMM_EXC_HL):
+                        continue
+                    if leg_dom_np[pg] >= 0 and leg_dom_np[pg] == leg_dom_np[qg] and leg_sel_np[pg] >= 0.25:
+                        sel_mask[k_e] = True
+                else:
+                    if ct_up.startswith(_EXCL_COMM_INH_HL):
+                        continue
+                    if leg_dom_np[qg] >= 0 and leg_sel_np[qg] >= 0.25 and is_right_motor_np[pg] == is_right_motor_np[qg]:
+                        sel_inh_mask[k_e] = True
             sel_idx_np = np.where(sel_mask)[0].astype(np.int64)
             self.op_in_mn_vnc_idx = torch.from_numpy(sel_idx_np).to(device=dev, dtype=torch.long)
             self.op_in_mn_edge_pre = self.vnc_edge_pre.index_select(0, self.op_in_mn_vnc_idx) if len(sel_idx_np) else torch.zeros(0, dtype=torch.long, device=dev)
             self.op_in_mn_edge_post = self.vnc_edge_post.index_select(0, self.op_in_mn_vnc_idx) if len(sel_idx_np) else torch.zeros(0, dtype=torch.long, device=dev)
             self.op_in_mn_edge_leg = torch.from_numpy(leg_dom_np[v_post_g[sel_idx_np]]).to(device=dev, dtype=torch.long) if len(sel_idx_np) else torch.zeros(0, dtype=torch.long, device=dev)
+            self.op_in_mn_post_to_mn = torch.tensor(
+                [mn_g2l_map.get(int(qg), -1) for qg in v_post_g[sel_idx_np].tolist()],
+                dtype=torch.long,
+                device=dev,
+            ) if len(sel_idx_np) else torch.zeros(0, dtype=torch.long, device=dev)
             self.n_op_in_mn_edges = int(len(sel_idx_np))
+
+            sel_inh_np = np.where(sel_inh_mask)[0].astype(np.int64)
+            self.op_inh_mn_vnc_idx = torch.from_numpy(sel_inh_np).to(device=dev, dtype=torch.long)
+            self.op_inh_mn_edge_pre = self.vnc_edge_pre.index_select(0, self.op_inh_mn_vnc_idx) if len(sel_inh_np) else torch.zeros(0, dtype=torch.long, device=dev)
+            self.op_inh_mn_edge_post = self.vnc_edge_post.index_select(0, self.op_inh_mn_vnc_idx) if len(sel_inh_np) else torch.zeros(0, dtype=torch.long, device=dev)
+            self.op_inh_mn_edge_leg = torch.from_numpy(leg_dom_np[v_post_g[sel_inh_np]]).to(device=dev, dtype=torch.long) if len(sel_inh_np) else torch.zeros(0, dtype=torch.long, device=dev)
+            self.op_inh_mn_post_to_mn = torch.tensor(
+                [mn_g2l_map.get(int(qg), -1) for qg in v_post_g[sel_inh_np].tolist()],
+                dtype=torch.long,
+                device=dev,
+            ) if len(sel_inh_np) else torch.zeros(0, dtype=torch.long, device=dev)
+            self.n_op_inh_mn_edges = int(len(sel_inh_np))
         else:
             self.op_in_mn_vnc_idx = torch.zeros(0, dtype=torch.long, device=dev)
             self.op_in_mn_edge_pre = torch.zeros(0, dtype=torch.long, device=dev)
             self.op_in_mn_edge_post = torch.zeros(0, dtype=torch.long, device=dev)
             self.op_in_mn_edge_leg = torch.zeros(0, dtype=torch.long, device=dev)
+            self.op_in_mn_post_to_mn = torch.zeros(0, dtype=torch.long, device=dev)
             self.n_op_in_mn_edges = 0
+            self.op_inh_mn_vnc_idx = torch.zeros(0, dtype=torch.long, device=dev)
+            self.op_inh_mn_edge_pre = torch.zeros(0, dtype=torch.long, device=dev)
+            self.op_inh_mn_edge_post = torch.zeros(0, dtype=torch.long, device=dev)
+            self.op_inh_mn_edge_leg = torch.zeros(0, dtype=torch.long, device=dev)
+            self.op_inh_mn_post_to_mn = torch.zeros(0, dtype=torch.long, device=dev)
+            self.n_op_inh_mn_edges = 0
 
         # --- v1.5.3 (F5.2D): `GABA_A` & `GluCla` Inhibitory Disinhibition (nt_block in (1, 2)) ---
         # Strictly excludes contralateral midline separators (IN13B, IN14A, IN12B, IN06B) & cross-side edges!
@@ -1544,7 +1613,7 @@ class PanCNSPlasticity:
         if self._frozen or eff_strength <= 1e-5 or eff_dt_s <= 0.0:
             return
         rate = 1.0 - math.exp(-float(self.params["k_shy_sleep_s"]) * eff_strength * eff_dt_s)
-        rate_prune = min(1.0, float(self.params["shy_labile_prune_mult"]) * rate)
+        rate_prune = 1.0 - math.exp(-float(self.params["k_shy_sleep_s"]) * float(self.params["shy_labile_prune_mult"]) * eff_strength * eff_dt_s)
         for mult_t in (
             self.cx_mult,
             self.al_mult,
@@ -1552,18 +1621,14 @@ class PanCNSPlasticity:
             self.fbi_mult,
             self.fbe_mult,
             self.ka_mult,
-            self.lal_relay_mult,
-            self.op_in_mn_mult,
-            self.lal_inh_mult,
-            self.op_inh_mult,
         ):
             if mult_t.numel() > 0:
                 is_pot = mult_t > 1.0
                 m_pot = 1.0 + (mult_t - 1.0) * (1.0 - rate)
-                m_dep = mult_t + (1.0 - mult_t) * (0.25 * rate)
+                m_dep = mult_t + (1.0 - mult_t) * rate
                 mult_t.copy_(torch.where(is_pot, m_pot, m_dep))
 
-        # v1.5.3: Protect consolidated `op` / `lal` synapses & `brp_cons` during SWS while pruning labile sprouts
+        # v1.6.0: Protect consolidated `op` / `lal` synapses, multi-hop relays & disinhibitory edges symmetrically
         for mult_t, brp_lab, brp_con, ctag in (
             (self.op_mult, self.op_brp_labile, self.op_brp_cons, self.op_cons_tag),
             (self.lal_mult, self.lal_brp_labile, self.lal_brp_cons, self.lal_cons_tag),
@@ -1572,7 +1637,7 @@ class PanCNSPlasticity:
                 unprot = (1.0 - ctag).clamp(0.0, 1.0)
                 is_pot = mult_t > 1.0
                 m_pot = 1.0 + (mult_t - 1.0) * (1.0 - rate * unprot)
-                m_dep = mult_t + (1.0 - mult_t) * (0.25 * rate * unprot)
+                m_dep = mult_t + (1.0 - mult_t) * (rate * unprot)
                 mult_t.copy_(torch.where(is_pot, m_pot, m_dep))
                 if self.enable_structural_brp_plasticity:
                     # Mature tagged labile sprouts into stable brp_cons during sleep consolidation
@@ -1582,6 +1647,57 @@ class PanCNSPlasticity:
                     brp_lab.sub_(xfer).clamp_min_(0.0)
                     # Prune unprotected labile sprouts (preserves brp_cons!)
                     brp_lab.mul_(1.0 - rate_prune * unprot).clamp_min_(0.0)
+
+        # Protect op_in_mn / op_inh_mn / op_inh via op_mn_cons_tag (and op_post tag for non-MN VNC_IN targets)
+        if self.op_mn_global_i.numel() > 0:
+            for mult_t, p2mn in (
+                (self.op_in_mn_mult, self.op_in_mn_post_to_mn),
+                (self.op_inh_mn_mult, self.op_inh_mn_post_to_mn),
+            ):
+                if mult_t.numel() > 0:
+                    valid_m = p2mn >= 0
+                    ctag_e = torch.where(valid_m, self.op_mn_cons_tag.index_select(0, p2mn.clamp_min(0)), torch.zeros_like(mult_t))
+                    unprot_e = (1.0 - ctag_e).clamp(0.0, 1.0)
+                    is_pot = mult_t > 1.0
+                    mult_t.copy_(torch.where(is_pot, 1.0 + (mult_t - 1.0) * (1.0 - rate * unprot_e), mult_t + (1.0 - mult_t) * (rate * unprot_e)))
+        if self.n_op_inh_edges > 0:
+            op_post_tag = torch.zeros(max(1, self.n_op_post), dtype=self.op_inh_mult.dtype, device=self.device)
+            if self.n_op_edges > 0:
+                op_post_cnt = torch.zeros_like(op_post_tag)
+                op_post_tag.index_add_(0, self.op_edge_post, self.op_cons_tag)
+                op_post_cnt.index_add_(0, self.op_edge_post, torch.ones_like(self.op_cons_tag))
+                op_post_tag = (op_post_tag / op_post_cnt.clamp_min(1.0)).clamp(0.0, 1.0)
+            p2op = self.op_inh_post_to_op.index_select(0, self.op_inh_edge_post)
+            valid_o = p2op >= 0
+            ctag_oi = torch.where(valid_o, op_post_tag.index_select(0, p2op.clamp_min(0)), torch.zeros_like(self.op_inh_mult))
+            unprot_oi = (1.0 - ctag_oi).clamp(0.0, 1.0)
+            is_pot = self.op_inh_mult > 1.0
+            self.op_inh_mult.copy_(torch.where(is_pot, 1.0 + (self.op_inh_mult - 1.0) * (1.0 - rate * unprot_oi), self.op_inh_mult + (1.0 - self.op_inh_mult) * (rate * unprot_oi)))
+
+        # Protect lal_relay_mult / lal_inh_mult via per-DN lal_cons_tag mean
+        if self.n_lal_edges > 0 and (self.n_lal_relay_edges > 0 or self.n_lal_inh_edges > 0):
+            lal_dn_tag = torch.zeros(max(1, self.n_lal_post), dtype=self.lal_mult.dtype, device=self.device)
+            lal_dn_cnt = torch.zeros_like(lal_dn_tag)
+            lal_dn_tag.index_add_(0, self.lal_edge_post, self.lal_cons_tag)
+            lal_dn_cnt.index_add_(0, self.lal_edge_post, torch.ones_like(self.lal_cons_tag))
+            lal_dn_tag = (lal_dn_tag / lal_dn_cnt.clamp_min(1.0)).clamp(0.0, 1.0)
+            if self.n_lal_inh_edges > 0:
+                p_li = self.lal_inh_post_to_lal_dn.index_select(0, self.lal_inh_edge_post)
+                valid_li = p_li >= 0
+                ctag_li = torch.where(valid_li, lal_dn_tag.index_select(0, p_li.clamp_min(0)), torch.zeros_like(self.lal_inh_mult))
+                unprot_li = (1.0 - ctag_li).clamp(0.0, 1.0)
+                is_pot = self.lal_inh_mult > 1.0
+                self.lal_inh_mult.copy_(torch.where(is_pot, 1.0 + (self.lal_inh_mult - 1.0) * (1.0 - rate * unprot_li), self.lal_inh_mult + (1.0 - self.lal_inh_mult) * (rate * unprot_li)))
+            if self.n_lal_relay_edges > 0:
+                if self._relay_to_dn_r.numel() > 0:
+                    r_tag = torch.zeros(self.n_lal_relay_post, dtype=self.lal_relay_mult.dtype, device=self.device)
+                    r_tag.index_add_(0, self._relay_to_dn_r, self._relay_to_dn_w * lal_dn_tag.index_select(0, self._relay_to_dn_d))
+                    ctag_rl = r_tag.index_select(0, self.lal_relay_edge_post).clamp(0.0, 1.0)
+                else:
+                    ctag_rl = torch.zeros_like(self.lal_relay_mult)
+                unprot_rl = (1.0 - ctag_rl).clamp(0.0, 1.0)
+                is_pot = self.lal_relay_mult > 1.0
+                self.lal_relay_mult.copy_(torch.where(is_pot, 1.0 + (self.lal_relay_mult - 1.0) * (1.0 - rate * unprot_rl), self.lal_relay_mult + (1.0 - self.lal_relay_mult) * (rate * unprot_rl)))
 
         if self.op_vth_offset.numel() > 0:
             unprot_mn = (1.0 - self.op_mn_cons_tag).clamp(0.0, 1.0)
@@ -1595,12 +1711,19 @@ class PanCNSPlasticity:
             return
         sync_fn = getattr(eng, "update_w_tri_values", None)
 
-        # Compose selective ipsilateral VNC_IN->MN operant multiplier with Circuit 3 hyperactivity brake
+        # Compose selective ipsilateral VNC_IN->MN (exc + inh disinhibition) multipliers with Circuit 3 brake
         if self.n_vnc_edges > 0:
-            if self.enable_multihop_and_disinh_plasticity and self.n_op_in_mn_edges > 0:
+            if self.enable_multihop_and_disinh_plasticity and (self.n_op_in_mn_edges > 0 or self.n_op_inh_mn_edges > 0):
                 self._op_in_mn_expand.fill_(1.0)
-                self._op_in_mn_expand.index_copy_(0, self.op_in_mn_vnc_idx, self.op_in_mn_mult)
-                w_vnc_eff = self.vnc_orig_w * (self.vnc_mult * self._op_in_mn_expand).clamp(0.40, 2.20)
+                if self.n_op_in_mn_edges > 0:
+                    self._op_in_mn_expand.index_copy_(0, self.op_in_mn_vnc_idx, self.op_in_mn_mult)
+                if self.n_op_inh_mn_edges > 0:
+                    self._op_inh_mn_expand.fill_(1.0)
+                    self._op_inh_mn_expand.index_copy_(0, self.op_inh_mn_vnc_idx, self.op_inh_mn_mult)
+                    comp_vnc_m = self._op_in_mn_expand * self._op_inh_mn_expand
+                else:
+                    comp_vnc_m = self._op_in_mn_expand
+                w_vnc_eff = self.vnc_orig_w * (self.vnc_mult * comp_vnc_m).clamp(0.40, 2.20)
             else:
                 w_vnc_eff = self.vnc_orig_w * self.vnc_mult
         else:
@@ -1623,28 +1746,29 @@ class PanCNSPlasticity:
         else:
             w_lal_eff = self.lal_orig_w
 
-        pairs_eff = (
-            (self.n_cx_edges, self.cx_csr_pos, self.cx_orig_w * self.cx_mult if self.n_cx_edges else self.cx_orig_w),
-            (self.n_al_edges, self.al_csr_pos, self.al_orig_w * self.al_mult if self.n_al_edges else self.al_orig_w),
-            (self.n_vnc_edges, self.vnc_csr_pos, w_vnc_eff),
-            (self.n_fbi_edges, self.fbi_csr_pos, self.fbi_orig_w * self.fbi_mult if self.n_fbi_edges else self.fbi_orig_w),
-            (self.n_fbe_edges, self.fbe_csr_pos, self.fbe_orig_w * self.fbe_mult if self.n_fbe_edges else self.fbe_orig_w),
-            (self.n_ka_edges, self.ka_csr_pos, self.ka_orig_w * self.ka_mult if self.n_ka_edges else self.ka_orig_w),
-            (self.n_op_edges, self.op_csr_pos, w_op_eff),
-            (self.n_lal_edges, self.lal_csr_pos, w_lal_eff),
-            (self.n_lal_relay_edges, self.lal_relay_csr_pos, self.lal_relay_orig_w * self.lal_relay_mult if self.n_lal_relay_edges else self.lal_relay_orig_w),
-            (self.n_lal_inh_edges, self.lal_inh_csr_pos, self.lal_inh_orig_w * self.lal_inh_mult if self.n_lal_inh_edges else self.lal_inh_orig_w),
-            (self.n_op_inh_edges, self.op_inh_csr_pos, self.op_inh_orig_w * self.op_inh_mult if self.n_op_inh_edges else self.op_inh_orig_w),
-        )
-        if callable(sync_fn):
-            for cnt, pos, w_new in pairs_eff:
+        if self._all_pan_csr_pos.numel() > 0:
+            buf = self._all_pan_w_buf
+            sl = self._pan_w_slices
+            for name, cnt, w_new in (
+                ("cx", self.n_cx_edges, self.cx_orig_w * self.cx_mult if self.n_cx_edges else self.cx_orig_w),
+                ("al", self.n_al_edges, self.al_orig_w * self.al_mult if self.n_al_edges else self.al_orig_w),
+                ("vnc", self.n_vnc_edges, w_vnc_eff),
+                ("fbi", self.n_fbi_edges, self.fbi_orig_w * self.fbi_mult if self.n_fbi_edges else self.fbi_orig_w),
+                ("fbe", self.n_fbe_edges, self.fbe_orig_w * self.fbe_mult if self.n_fbe_edges else self.fbe_orig_w),
+                ("ka", self.n_ka_edges, self.ka_orig_w * self.ka_mult if self.n_ka_edges else self.ka_orig_w),
+                ("op", self.n_op_edges, w_op_eff),
+                ("lal", self.n_lal_edges, w_lal_eff),
+                ("lal_relay", self.n_lal_relay_edges, self.lal_relay_orig_w * self.lal_relay_mult if self.n_lal_relay_edges else self.lal_relay_orig_w),
+                ("lal_inh", self.n_lal_inh_edges, self.lal_inh_orig_w * self.lal_inh_mult if self.n_lal_inh_edges else self.lal_inh_orig_w),
+                ("op_inh", self.n_op_inh_edges, self.op_inh_orig_w * self.op_inh_mult if self.n_op_inh_edges else self.op_inh_orig_w),
+            ):
                 if cnt > 0:
-                    sync_fn(pos, w_new)
-        else:
-            vals = eng.w_tri_gpu.values()
-            for cnt, pos, w_new in pairs_eff:
-                if cnt > 0:
-                    vals.index_copy_(0, pos, w_new)
+                    s0, s1 = sl[name]
+                    buf[s0:s1].copy_(w_new)
+            if callable(sync_fn):
+                sync_fn(self._all_pan_csr_pos, buf)
+            else:
+                eng.w_tri_gpu.values().index_copy_(0, self._all_pan_csr_pos, buf)
         if self.op_mn_global_i.numel() > 0 and hasattr(eng, "v_th") and hasattr(eng, "_v_th_base"):
             if hasattr(eng, "_op_vth_shift"):
                 eng._op_vth_shift.index_copy_(0, self.op_mn_global_i, self.op_vth_offset.unsqueeze(1))
@@ -1678,6 +1802,7 @@ class PanCNSPlasticity:
         self.al_r_ppl1.zero_()
         self.al_dishab_trace.zero_()
         self.vnc_r_pre.zero_()
+        self.vnc_r_pre_base.zero_()
         self.vnc_ca_mn.zero_()
         self.fbi_r_pre.zero_()
         self.fbi_r_post.zero_()
@@ -1703,11 +1828,22 @@ class PanCNSPlasticity:
         self.lal_relay_e_pre.zero_()
         self.lal_inh_e_pre.zero_()
         self.op_inh_e_pre.zero_()
-        self._pam_ema_l_t.zero_()
-        self._pam_ema_r_t.zero_()
-        self._ppl1_ema_l_t.zero_()
-        self._ppl1_ema_r_t.zero_()
-        self._dan_ema_ready_t.zero_()
+        self._pre_brp_used.zero_()
+        self._op_in_mn_expand.fill_(1.0)
+        self._op_inh_mn_expand.fill_(1.0)
+        if reset_weights:
+            self._pam_ema_l_t.zero_()
+            self._pam_ema_r_t.zero_()
+            self._ppl1_ema_l_t.zero_()
+            self._ppl1_ema_r_t.zero_()
+            self._dan_ema_ready_t.zero_()
+            self._dan_warmup_rem_t.fill_(300.0)
+        else:
+            # Preserve tonic DAN EMA baselines across episode resets to prevent phantom negative RPE dips
+            if self.pam_global_i.numel() > 0:
+                self.al_r_pam.copy_(torch.where(self._pam_is_r_mask > 0.5, self._pam_ema_r_t, self._pam_ema_l_t))
+            if self.ppl1_global_i.numel() > 0:
+                self.al_r_ppl1.copy_(torch.where(self._ppl1_is_r_mask > 0.5, self._ppl1_ema_r_t, self._ppl1_ema_l_t))
         self._last_r_val_l_t.zero_()
         self._last_r_val_r_t.zero_()
         self._last_arousal_gain_t.fill_(1.0)
@@ -1735,6 +1871,8 @@ class PanCNSPlasticity:
         do_reseed = reset_weights if reseed_rng is None else bool(reseed_rng)
         if do_reseed:
             self.cx_rng.manual_seed(self._cx_seed)
+            if self._cg_babble_rng is not None:
+                self._cg_babble_rng.manual_seed(self._cx_seed + 1)
         self._step_count = 0
         self._last_cx_gate = float(self.params["cx_gate_base"])
         if self._last_cx_gate_t is not None:
@@ -1759,6 +1897,7 @@ class PanCNSPlasticity:
             self.lal_mult.fill_(1.0)
             self.lal_relay_mult.fill_(1.0)
             self.op_in_mn_mult.fill_(1.0)
+            self.op_inh_mn_mult.fill_(1.0)
             self.lal_inh_mult.fill_(1.0)
             self.op_inh_mult.fill_(1.0)
             self.op_brp_labile.zero_()
@@ -1771,8 +1910,7 @@ class PanCNSPlasticity:
         else:
             # Re-apply persisted plastic weights & intrinsic op_vth_offset after engine.reset_state()
             self._push_weights_to_engine(self._engine)
-
-        self._refresh_metrics(updated=False)
+        self._last_metrics["updated"] = 0.0
 
     @staticmethod
     def _sample_activity(sp_1d: torch.Tensor, gr_1d: torch.Tensor, idx: torch.Tensor) -> torch.Tensor:
@@ -1786,6 +1924,7 @@ class PanCNSPlasticity:
         do_update: bool,
         has_ka_da: bool,
         has_vel: bool,
+        has_wind: bool,
     ) -> None:
         """Zero-sync, RNG-free 1 ms Pan-CNS plasticity core safe for `torch.cuda.CUDAGraph`."""
         p = self.params
@@ -1802,26 +1941,33 @@ class PanCNSPlasticity:
         oa_bath_t = sc[8]
         ht_bath_t = sc[9]
         sig_b_t = sc[10]
+        tarsal_sw_t = sc[11:17]
+        tarsal_bt_t = sc[17:23]
+        wind_fwd_t = sc[23]
+        wind_lat_t = sc[24]
         c_sky_t = self._cg_sky_t.clamp(0.0, 1.0)
         z0 = self._zero_scalar
         o1 = self._one_scalar
         rs = self._rate_scale_hz
         sp_1d_live = eng.last_spikes
 
+        c_wind_t = (torch.hypot(wind_fwd_t, wind_lat_t) / 0.25).clamp(0.0, 1.0) if has_wind else z0
         r_pol = 2.8 * c_pol_t
         r_vis = (1.0 * c_vis_t) / (1.0 + 2.4 * c_pol_t)
+        r_wind = 1.45 * c_wind_t
         r_sky = torch.where(c_sky_t > 0.05, 1.85 * c_sky_t, z0)
-        r_tot = r_vis + r_pol + r_sky
+        r_tot = r_vis + r_pol + r_wind + r_sky
         has_rt = r_tot > 1e-4
         inv_rt = r_tot.clamp_min(1e-4).reciprocal()
         q_c = self._q_cx_cue
-        upd_cues = (cues_spec_t > 0.5) | (c_sky_t > 0.05)
+        upd_cues = (cues_spec_t > 0.5) | (c_sky_t > 0.05) | (c_wind_t > 0.08)
         w_v_t = torch.where(has_rt, r_vis * inv_rt, z0)
         w_p_t = torch.where(has_rt, r_pol * inv_rt, z0)
+        w_w_t = torch.where(has_rt, r_wind * inv_rt, z0)
         w_s_t = torch.where(has_rt, r_sky * inv_rt, z0)
         self.cx_cue_weights[0] = torch.where(upd_cues, q_c * self.cx_cue_weights[0] + (1.0 - q_c) * w_v_t, self.cx_cue_weights[0])
         self.cx_cue_weights[1] = torch.where(upd_cues, q_c * self.cx_cue_weights[1] + (1.0 - q_c) * w_p_t, self.cx_cue_weights[1])
-        self.cx_cue_weights[2] = torch.where(upd_cues, q_c * self.cx_cue_weights[2], self.cx_cue_weights[2])
+        self.cx_cue_weights[2] = torch.where(upd_cues, q_c * self.cx_cue_weights[2] + (1.0 - q_c) * w_w_t, self.cx_cue_weights[2])
         self.cx_sky_grad_weight[0] = torch.where(upd_cues, q_c * self.cx_sky_grad_weight[0] + (1.0 - q_c) * w_s_t, q_c * self.cx_sky_grad_weight[0])
 
         self.cx_dark_drift_ou.mul_(self._q_cx_ou)
@@ -1850,6 +1996,24 @@ class PanCNSPlasticity:
             es_hd = z0
 
         self.pfna_wind_vec_allo.mul_(self._q_pfna_wind)
+        if has_wind:
+            g_pfn_base_w = float(p.get("pfn_base_carrier_ns", 0.35))
+            wg = float(p["pfn_wind_gain_ns"])
+            w_p45 = 0.70710678 * (wind_fwd_t + wind_lat_t)
+            w_m45 = 0.70710678 * (wind_fwd_t - wind_lat_t)
+            g_al = (g_pfn_base_w + wg * torch.relu(w_p45)).clamp_max(5.5)
+            g_ar = (g_pfn_base_w + wg * torch.relu(w_m45)).clamp_max(5.5)
+            if self.pfna_l.numel() > 0:
+                eng._ext_ge.index_add_(0, self.pfna_l, g_al.expand(self.pfna_l.numel()).unsqueeze(1))
+            if self.pfna_r.numel() > 0:
+                eng._ext_ge.index_add_(0, self.pfna_r, g_ar.expand(self.pfna_r.numel()).unsqueeze(1))
+            if self.lnoa_l.numel() > 0:
+                eng._ext_ge.index_add_(0, self.lnoa_l, (0.75 * wg * torch.relu(w_p45)).clamp_max(4.0).expand(self.lnoa_l.numel()).unsqueeze(1))
+            if self.lnoa_r.numel() > 0:
+                eng._ext_ge.index_add_(0, self.lnoa_r, (0.75 * wg * torch.relu(w_m45)).clamp_max(4.0).expand(self.lnoa_r.numel()).unsqueeze(1))
+            wx_allo = wind_fwd_t * ec_hd - wind_lat_t * es_hd
+            wy_allo = wind_fwd_t * es_hd + wind_lat_t * ec_hd
+            self.pfna_wind_vec_allo.add_(torch.stack((wx_allo, wy_allo)), alpha=1.0 - self._q_pfna_wind)
         if has_vel:
             g_pfn_base = float(p.get("pfn_base_carrier_ns", 0.35))
             vg_d = float(p["pfn_vel_gain_ns"])
@@ -1918,7 +2082,9 @@ class PanCNSPlasticity:
             self.al_dishab_trace.mul_(self._q_al_dishab).add_(drive_d, alpha=1.0 - self._q_al_dishab)
             self.al_dishab_trace.copy_(torch.where(ext_d_t > 0.0, torch.maximum(self.al_dishab_trace, drive_d), self.al_dishab_trace))
         if self.n_vnc_edges > 0:
-            self.vnc_r_pre.mul_(self._q_vnc_pre).add_(self._sample_activity(sp_1d, gr_1d, self.vnc_pre_global), alpha=(1.0 - self._q_vnc_pre) * rs)
+            sp_vnc_pre = self._sample_activity(sp_1d, gr_1d, self.vnc_pre_global)
+            self.vnc_r_pre.mul_(self._q_vnc_pre).add_(sp_vnc_pre, alpha=(1.0 - self._q_vnc_pre) * rs)
+            self.vnc_r_pre_base.mul_(self._q_post_base).add_(sp_vnc_pre, alpha=(1.0 - self._q_post_base) * rs)
             self.vnc_ca_mn.mul_(self._q_vnc_ca).add_(self._sample_activity(sp_1d, gr_1d, self.vnc_post_global), alpha=(1.0 - self._q_vnc_ca) * rs)
         if self.n_fbi_edges > 0:
             self.fbi_r_pre.mul_(self._q_fb_trace).add_(self._sample_activity(sp_1d, gr_1d, self.fbi_pre_global), alpha=(1.0 - self._q_fb_trace) * rs)
@@ -1976,7 +2142,7 @@ class PanCNSPlasticity:
             up_l_r = self._rutabaga_gate(self.lal_e_pre, p["lal_rate_half_hz"])
             self.lal_z_act.mul_(self._q_reaff_elig)
             self.lal_z_act.copy_(torch.maximum(self.lal_z_act, up_l_r.index_select(0, self.lal_edge_pre) * sw_ld.index_select(0, self.lal_edge_post)))
-        self._update_v153_extra_traces(sp_1d, gr_1d, rs, self._cg_tarsal_sw_6, self._cg_tarsal_bt_6)
+        self._update_v153_extra_traces(sp_1d, gr_1d, rs, tarsal_sw_t, tarsal_bt_t)
 
         if do_update:
             self._apply_circuit_updates(eng, valence_override=None, ka_local_da=(self._cg_ka_da[: self.n_kc_table] if has_ka_da else None))
@@ -2046,23 +2212,23 @@ class PanCNSPlasticity:
 
     @torch.no_grad()
     def _capture_pan_cuda_graph(self, eng: Any, cg_key: tuple[Any, ...]) -> bool:
-        do_update, has_ka_da, has_vel = bool(cg_key[0]), bool(cg_key[1]), bool(cg_key[2])
+        do_update, has_ka_da, has_vel, has_wind = bool(cg_key[0]), bool(cg_key[1]), bool(cg_key[2]), bool(cg_key[3])
         t_names = (
             "cx_r_pre", "cx_r_post", "cx_r_pen", "cx_mult", "cx_cue_weights", "cx_sky_grad_weight",
             "cx_dark_drift_ou", "cx_bump_phase_est", "pfna_wind_vec_allo", "_cx_bump_seeded_t",
             "al_r_pre", "al_r_post", "al_r_pam", "al_r_ppl1", "al_dishab_trace", "al_mult",
-            "vnc_r_pre", "vnc_ca_mn", "vnc_mult",
+            "vnc_r_pre", "vnc_r_pre_base", "vnc_ca_mn", "vnc_mult",
             "fbi_r_pre", "fbi_r_post", "fbi_mult", "fbe_r_pre", "fbe_r_post", "fbe_mult",
             "ka_r_pre", "ka_mult",
             "op_e_pre", "op_e_post", "op_e_mn", "op_e_post_base", "op_e_mn_base",
             "op_cmd_post", "op_reaff_post", "op_z_act",
             "op_cmd_mn", "op_reaff_mn", "op_mult", "op_vth_offset", "op_mn_cons_tag",
             "lal_e_pre", "lal_e_post", "lal_cmd_post", "lal_reaff_post", "lal_z_act", "lal_babble_ou", "lal_mult",
-            "lal_relay_e_pre", "lal_relay_mult", "op_in_mn_mult", "_op_in_mn_expand",
+            "lal_relay_e_pre", "lal_relay_mult", "op_in_mn_mult", "_op_in_mn_expand", "op_inh_mn_mult", "_op_inh_mn_expand",
             "lal_inh_e_pre", "lal_inh_mult", "op_inh_e_pre", "op_inh_mult",
             "op_brp_labile", "op_brp_cons", "op_cons_tag",
-            "lal_brp_labile", "lal_brp_cons", "lal_cons_tag", "_pre_brp_used",
-            "_pam_ema_l_t", "_pam_ema_r_t", "_ppl1_ema_l_t", "_ppl1_ema_r_t", "_dan_ema_ready_t",
+            "lal_brp_labile", "lal_brp_cons", "lal_cons_tag", "_pre_brp_used", "_all_pan_w_buf",
+            "_pam_ema_l_t", "_pam_ema_r_t", "_ppl1_ema_l_t", "_ppl1_ema_r_t", "_dan_ema_ready_t", "_dan_warmup_rem_t",
             "_last_r_val_l_t", "_last_r_val_r_t", "_last_arousal_gain_t",
             "_leg_move_reaff_6", "_leg_hold_reaff_6", "_leg_contact_ema_6", "_leg_contact_base_6",
             "_leg_tarsal_sw_6", "_leg_tarsal_bt_6", "_leg_r_val_6",
@@ -2081,11 +2247,11 @@ class PanCNSPlasticity:
             stream.wait_stream(torch.cuda.current_stream(self.device))
             with torch.cuda.stream(stream):
                 for _ in range(2):
-                    self._run_pan_step_core_cg(eng, do_update=do_update, has_ka_da=has_ka_da, has_vel=has_vel)
+                    self._run_pan_step_core_cg(eng, do_update=do_update, has_ka_da=has_ka_da, has_vel=has_vel, has_wind=has_wind)
             torch.cuda.current_stream(self.device).wait_stream(stream)
             g = torch.cuda.CUDAGraph()
             with torch.cuda.graph(g):
-                self._run_pan_step_core_cg(eng, do_update=do_update, has_ka_da=has_ka_da, has_vel=has_vel)
+                self._run_pan_step_core_cg(eng, do_update=do_update, has_ka_da=has_ka_da, has_vel=has_vel, has_wind=has_wind)
             self._cg_step_map[cg_key] = g
             ok = True
         except RuntimeError:
@@ -2131,12 +2297,16 @@ class PanCNSPlasticity:
         wind_upwind_gate: float = 0.0,
         tarsal_sweet_6: np.ndarray | Sequence[float] | None = None,
         tarsal_bitter_6: np.ndarray | Sequence[float] | None = None,
+        is_sleeping: bool = False,
         return_metrics: bool = True,
     ) -> dict[str, float]:
         """Advance all 5 Pan-CNS plasticity circuits using strictly causal connectome activity (no analytical CX/DN bypasses)."""
         eng = self._engine if engine is None else engine
         p = self.params
         dt_s_1 = self.dt_ms * 1e-3
+        w_fwd_in = float(wind_fwd)
+        w_lat_in = float(wind_lat)
+        has_wind = math.hypot(w_fwd_in, w_lat_in) > 0.02
 
         # Zero-sync Win32-safe dual CUDA Graph fast path
         if (
@@ -2147,7 +2317,6 @@ class PanCNSPlasticity:
             and eng is not None
             and valence_override is None
             and (not return_metrics)
-            and math.hypot(float(wind_fwd), float(wind_lat)) <= 0.02
             and (not bool(getattr(eng, "_has_ext_presyn_block", False)))
             and (ka_local_da is None or (isinstance(ka_local_da, torch.Tensor) and ka_local_da.numel() == self.n_kc_table))
             and (not torch.cuda.is_current_stream_capturing())
@@ -2168,24 +2337,24 @@ class PanCNSPlasticity:
                 or (sky_pol_angle_rad is not None)
             )
             babble_on = (
-                self.exploration_babble_ns > 0.0
+                (not is_sleeping)
+                and self.exploration_babble_ns > 0.0
                 and self.n_lal_post > 0
                 and bool(getattr(eng, "enable_ou_noise", False))
                 and float(getattr(eng, "ou_noise_scale", 0.0)) > 0.0
             )
             if babble_on:
-                z_b = torch.randn(self.n_lal_post, dtype=torch.float32, generator=self.cx_rng)
-                self._cg_babble_z[: self.n_lal_post].copy_(z_b, non_blocking=True)
+                torch.randn(self.n_lal_post, dtype=torch.float32, device=self.device, generator=self._cg_babble_rng, out=self._cg_babble_z[: self.n_lal_post])
                 babble_ns_eff = float(self.exploration_babble_ns)
                 sig_b_eff = math.sqrt(max(0.0, 1.0 - self._q_babble * self._q_babble))
             else:
                 babble_ns_eff = 0.0
                 sig_b_eff = 0.0
-            has_ka_da = ka_local_da is not None
-            if has_ka_da:
-                self._cg_ka_da[: self.n_kc_table].copy_(ka_local_da.reshape(-1).to(device=self.device, dtype=torch.float32))
+            has_ka_da = (not is_sleeping) and (ka_local_da is not None)
             self._step_count += 1
-            do_update = (self._step_count % self.update_interval_ms) == 0
+            do_update = (not is_sleeping) and ((self._step_count % self.update_interval_ms) == 0)
+            if has_ka_da and do_update:
+                self._cg_ka_da[: self.n_kc_table].copy_(ka_local_da.reshape(-1).to(device=self.device, dtype=torch.float32))
             sc = self._cg_scalars_cpu
             sc[0] = max(0.0, float(dishabituate_signal))
             sc[1] = v_fwd_f
@@ -2198,24 +2367,59 @@ class PanCNSPlasticity:
             sc[8] = max(0.0, float(getattr(eng, "pharm_oa_bath", 0.0)))
             sc[9] = max(0.0, float(getattr(eng, "pharm_5ht_bath", 0.0)))
             sc[10] = sig_b_eff
+            if tarsal_sweet_6 is not None:
+                if isinstance(tarsal_sweet_6, torch.Tensor):
+                    t_s_cpu = tarsal_sweet_6.detach().to(device="cpu", dtype=torch.float32).reshape(-1)
+                    n_s = min(6, int(t_s_cpu.numel()))
+                    sc[11:17].zero_()
+                    if n_s > 0:
+                        sc[11 : 11 + n_s].copy_(t_s_cpu[:n_s])
+                else:
+                    arr_s = np.asarray(tarsal_sweet_6, dtype=np.float32).ravel()
+                    n_s = min(6, int(arr_s.size))
+                    sc[11:17].zero_()
+                    for _i in range(n_s):
+                        sc[11 + _i] = float(arr_s[_i])
+            else:
+                sc[11:17].zero_()
+            if tarsal_bitter_6 is not None:
+                if isinstance(tarsal_bitter_6, torch.Tensor):
+                    t_b_cpu = tarsal_bitter_6.detach().to(device="cpu", dtype=torch.float32).reshape(-1)
+                    n_b = min(6, int(t_b_cpu.numel()))
+                    sc[17:23].zero_()
+                    if n_b > 0:
+                        sc[17 : 17 + n_b].copy_(t_b_cpu[:n_b])
+                else:
+                    arr_b = np.asarray(tarsal_bitter_6, dtype=np.float32).ravel()
+                    n_b = min(6, int(arr_b.size))
+                    sc[17:23].zero_()
+                    for _i in range(n_b):
+                        sc[17 + _i] = float(arr_b[_i])
+            else:
+                sc[17:23].zero_()
+            sc[23] = w_fwd_in if has_wind else 0.0
+            sc[24] = w_lat_in if has_wind else 0.0
+            sc[25] = 1.0 if is_sleeping else 0.0
+            sc[26] = 1.0 if has_wind else 0.0
             self._cg_scalars.copy_(sc, non_blocking=True)
             if sky_grad_deg_t is not None:
                 self._cg_sky_t.copy_(sky_grad_deg_t.reshape(()).to(device=self.device, dtype=torch.float32))
             else:
                 self._cg_sky_t.fill_(max(0.0, min(1.0, float(sky_grad_degree))))
-            if tarsal_sweet_6 is not None:
-                self._cg_tarsal_sw_6.copy_(torch.as_tensor(tarsal_sweet_6, dtype=torch.float32, device=self.device).reshape(-1)[:6])
-            else:
-                self._cg_tarsal_sw_6.zero_()
-            if tarsal_bitter_6 is not None:
-                self._cg_tarsal_bt_6.copy_(torch.as_tensor(tarsal_bitter_6, dtype=torch.float32, device=self.device).reshape(-1)[:6])
-            else:
-                self._cg_tarsal_bt_6.zero_()
             dt_tree_cg = getattr(eng, "_dendrite_tree", None)
+            w_ptrs = (
+                int(eng.w_tri_gpu.values().data_ptr()),
+                int(dt_tree_cg.w_branch_spmv.values().data_ptr()) if dt_tree_cg is not None else 0,
+                int(eng._ext_ge.data_ptr()),
+            )
+            if w_ptrs != self._cg_w_ptrs:
+                self._cg_step_map.clear()
+                self._cg_w_ptrs = w_ptrs
             cg_key = (
                 do_update,
-                has_ka_da,
+                has_ka_da and do_update,
                 has_vel,
+                has_wind,
                 id(eng),
                 bool(self.enable_operant_vnc),
                 bool(self.foxp_knockout),
@@ -2223,8 +2427,6 @@ class PanCNSPlasticity:
                 bool(self.enable_opponent_z_wait),
                 bool(self.enable_multihop_and_disinh_plasticity),
                 bool(self.enable_structural_brp_plasticity),
-                int(eng.w_tri_gpu.values().data_ptr()),
-                int(dt_tree_cg.w_branch_spmv.values().data_ptr()) if dt_tree_cg is not None else 0,
             )
             g_pan = self._cg_step_map.get(cg_key)
             if g_pan is None:
@@ -2233,7 +2435,7 @@ class PanCNSPlasticity:
             if g_pan is not None:
                 try:
                     g_pan.replay()
-                    if has_vel or babble_on or (
+                    if has_vel or has_wind or babble_on or (
                         self.enable_lal_dn_plasticity and (self.dan_l_idx.numel() > 0 or self.dan_r_idx.numel() > 0)
                     ):
                         eng._has_ext_input = True
@@ -2331,9 +2533,22 @@ class PanCNSPlasticity:
                     eng.add_external_conductance(self.lnoa_l, g_exc_nS=min(4.0, 0.75 * wg * w_p45))
                 if self.lnoa_r.numel() > 0 and w_m45 > 0.0:
                     eng.add_external_conductance(self.lnoa_r, g_exc_nS=min(4.0, 0.75 * wg * w_m45))
-                hd_w, _ = eng.compute_cx_compass()
-                wx_allo = w_fwd_f * math.cos(hd_w) - w_lat_f * math.sin(hd_w)
-                wy_allo = w_fwd_f * math.sin(hd_w) + w_lat_f * math.cos(hd_w)
+                if self.epg_global_i.numel() > 0 and hasattr(eng, "_epg_trace"):
+                    epg_act_w = eng._epg_trace
+                    epg_tot_w = epg_act_w.sum()
+                    epg_safe_w = epg_tot_w.clamp_min(1e-6)
+                    ex_w = (epg_act_w * self.epg_cos).sum() / epg_safe_w
+                    ey_w = (epg_act_w * self.epg_sin).sum() / epg_safe_w
+                    e_str_w = torch.hypot(ex_w, ey_w)
+                    e_norm_w = e_str_w.clamp_min(1e-6)
+                    has_epg_w = (epg_tot_w > 1e-6) & (e_str_w > 1e-5)
+                    ec_w = torch.where(has_epg_w, ex_w / e_norm_w, self._one_scalar)
+                    es_w = torch.where(has_epg_w, ey_w / e_norm_w, self._zero_scalar)
+                else:
+                    ec_w = self._one_scalar
+                    es_w = self._zero_scalar
+                wx_allo = w_fwd_f * ec_w - w_lat_f * es_w
+                wy_allo = w_fwd_f * es_w + w_lat_f * ec_w
                 self.pfna_wind_vec_allo[0] = q_w * self.pfna_wind_vec_allo[0] + (1.0 - q_w) * wx_allo
                 self.pfna_wind_vec_allo[1] = q_w * self.pfna_wind_vec_allo[1] + (1.0 - q_w) * wy_allo
             else:
@@ -2459,7 +2674,9 @@ class PanCNSPlasticity:
                 self.al_dishab_trace.copy_(torch.maximum(self.al_dishab_trace, drive_d))
 
         if self.n_vnc_edges > 0:
-            self.vnc_r_pre.mul_(self._q_vnc_pre).add_(self._sample_activity(sp_1d, gr_1d, self.vnc_pre_global), alpha=(1.0 - self._q_vnc_pre) * rs)
+            sp_vnc_pre = self._sample_activity(sp_1d, gr_1d, self.vnc_pre_global)
+            self.vnc_r_pre.mul_(self._q_vnc_pre).add_(sp_vnc_pre, alpha=(1.0 - self._q_vnc_pre) * rs)
+            self.vnc_r_pre_base.mul_(self._q_post_base).add_(sp_vnc_pre, alpha=(1.0 - self._q_post_base) * rs)
             self.vnc_ca_mn.mul_(self._q_vnc_ca).add_(self._sample_activity(sp_1d, gr_1d, self.vnc_post_global), alpha=(1.0 - self._q_vnc_ca) * rs)
 
         if self.n_fbi_edges > 0:
@@ -2474,12 +2691,16 @@ class PanCNSPlasticity:
         if (
             self.exploration_babble_ns > 0.0
             and (not self._frozen)
+            and (not is_sleeping)
             and self.n_lal_post > 0
             and bool(getattr(eng, "enable_ou_noise", False))
             and float(getattr(eng, "ou_noise_scale", 0.0)) > 0.0
         ):
             sig_b = math.sqrt(max(0.0, 1.0 - self._q_babble * self._q_babble))
-            z_b = torch.randn(self.n_lal_post, dtype=torch.float32, generator=self.cx_rng).to(self.device)
+            if self.device.type == "cuda" and self._cg_babble_rng is not None:
+                z_b = torch.randn(self.n_lal_post, dtype=torch.float32, device=self.device, generator=self._cg_babble_rng)
+            else:
+                z_b = torch.randn(self.n_lal_post, dtype=torch.float32, generator=self.cx_rng).to(self.device)
             self.lal_babble_ou.mul_(self._q_babble).add_(z_b, alpha=sig_b)
             g_bab = torch.relu(self.lal_babble_ou - 1.55) * float(self.exploration_babble_ns)
             eng.add_external_conductance(self.lal_post_global, g_exc_nS=g_bab)
@@ -2540,12 +2761,23 @@ class PanCNSPlasticity:
                     up_l_r.index_select(0, self.lal_edge_pre) * sw_ld.index_select(0, self.lal_edge_post),
                 )
             )
-        t_sw_e = torch.as_tensor(tarsal_sweet_6, dtype=torch.float32, device=self.device).reshape(-1)[:6] if tarsal_sweet_6 is not None else None
-        t_bt_e = torch.as_tensor(tarsal_bitter_6, dtype=torch.float32, device=self.device).reshape(-1)[:6] if tarsal_bitter_6 is not None else None
+        def _pad_tarsal(arr_in: Any) -> torch.Tensor | None:
+            if arr_in is None:
+                return None
+            src = torch.as_tensor(arr_in, dtype=torch.float32, device=self.device).reshape(-1)
+            if src.numel() >= 6:
+                return src[:6]
+            out = torch.zeros(6, dtype=torch.float32, device=self.device)
+            if src.numel() > 0:
+                out[: src.numel()].copy_(src)
+            return out
+
+        t_sw_e = _pad_tarsal(tarsal_sweet_6)
+        t_bt_e = _pad_tarsal(tarsal_bitter_6)
         self._update_v153_extra_traces(sp_1d, gr_1d, rs, t_sw_e, t_bt_e)
 
         self._step_count += 1
-        do_update = (not self._frozen) and (self._step_count % self.update_interval_ms == 0)
+        do_update = (not self._frozen) and (not is_sleeping) and (self._step_count % self.update_interval_ms == 0)
 
         if do_update:
             self._apply_circuit_updates(eng, valence_override=valence_override, ka_local_da=ka_local_da)
@@ -2687,12 +2919,26 @@ class PanCNSPlasticity:
             ppl_l_hz, ppl_r_hz = z0, z0
 
         alpha_b = 1.0 - (self._q_dan_ema ** float(self.update_interval_ms))
+        alpha_warm = 1.0 - math.exp(-float(self.dt_ms * self.update_interval_ms) / 120.0)
         ready = self._dan_ema_ready_t > 0.5
-        self._pam_ema_l_t.copy_(torch.where(ready, self._pam_ema_l_t + alpha_b * (pam_l_hz - self._pam_ema_l_t), pam_l_hz))
-        self._pam_ema_r_t.copy_(torch.where(ready, self._pam_ema_r_t + alpha_b * (pam_r_hz - self._pam_ema_r_t), pam_r_hz))
-        self._ppl1_ema_l_t.copy_(torch.where(ready, self._ppl1_ema_l_t + alpha_b * (ppl_l_hz - self._ppl1_ema_l_t), ppl_l_hz))
-        self._ppl1_ema_r_t.copy_(torch.where(ready, self._ppl1_ema_r_t + alpha_b * (ppl_r_hz - self._ppl1_ema_r_t), ppl_r_hz))
+        in_warmup = self._dan_warmup_rem_t > 0.0
+        # Compute surprise RPE against PRIOR EMA baseline BEFORE updating EMA!
+        raw_l = ((pam_l_hz - self._pam_ema_l_t) - 1.20 * (ppl_l_hz - self._ppl1_ema_l_t)) / 9.0
+        raw_r = ((pam_r_hz - self._pam_ema_r_t) - 1.20 * (ppl_r_hz - self._ppl1_ema_r_t)) / 9.0
+        # Allow genuine phasic population surges (|raw| >= 0.25, ~2.25 Hz jump above EMA) through
+        # immediately and end warmup so adapted reward tails remain visible, while suppressing slow
+        # sub-burst cold-start tonic ramps during the 300 ms warmup.
+        is_phasic_l = ready & (raw_l.abs() >= 0.25)
+        is_phasic_r = ready & (raw_r.abs() >= 0.25)
+        alpha_l = torch.where(in_warmup & (~is_phasic_l), self._one_scalar * alpha_warm, self._one_scalar * alpha_b)
+        alpha_r = torch.where(in_warmup & (~is_phasic_r), self._one_scalar * alpha_warm, self._one_scalar * alpha_b)
+        self._pam_ema_l_t.copy_(torch.where(ready, self._pam_ema_l_t + alpha_l * (pam_l_hz - self._pam_ema_l_t), pam_l_hz))
+        self._pam_ema_r_t.copy_(torch.where(ready, self._pam_ema_r_t + alpha_r * (pam_r_hz - self._pam_ema_r_t), pam_r_hz))
+        self._ppl1_ema_l_t.copy_(torch.where(ready, self._ppl1_ema_l_t + alpha_l * (ppl_l_hz - self._ppl1_ema_l_t), ppl_l_hz))
+        self._ppl1_ema_r_t.copy_(torch.where(ready, self._ppl1_ema_r_t + alpha_r * (ppl_r_hz - self._ppl1_ema_r_t), ppl_r_hz))
         self._dan_ema_ready_t.fill_(1.0)
+        next_warm = (self._dan_warmup_rem_t - float(self.dt_ms * self.update_interval_ms)).clamp_min(0.0)
+        self._dan_warmup_rem_t.copy_(torch.where(is_phasic_l | is_phasic_r, z0, next_warm))
 
         if valence_override is not None:
             r_val_t = self._zero_scalar.new_tensor(float(max(-1.0, min(1.0, valence_override))))
@@ -2700,30 +2946,35 @@ class PanCNSPlasticity:
             r_val_r_t = r_val_t
         else:
             dz = float(p["rpe_deadzone"])
-            raw_l = ((pam_l_hz - self._pam_ema_l_t) - 1.20 * (ppl_l_hz - self._ppl1_ema_l_t)) / 9.0
-            raw_r = ((pam_r_hz - self._pam_ema_r_t) - 1.20 * (ppl_r_hz - self._ppl1_ema_r_t)) / 9.0
-            r_val_l_t = torch.where(raw_l.abs() < dz, z0, raw_l.clamp(-1.0, 1.0))
-            r_val_r_t = torch.where(raw_r.abs() < dz, z0, raw_r.clamp(-1.0, 1.0))
+            ok_rpe_l = ready & ((~in_warmup) | is_phasic_l)
+            ok_rpe_r = ready & ((~in_warmup) | is_phasic_r)
+            r_val_l_t = torch.where(ok_rpe_l & (raw_l.abs() >= dz), raw_l.clamp(-1.0, 1.0), z0)
+            r_val_r_t = torch.where(ok_rpe_r & (raw_r.abs() >= dz), raw_r.clamp(-1.0, 1.0), z0)
             r_val_t = 0.5 * (r_val_l_t + r_val_r_t)
 
         self._last_r_val_l_t.copy_(r_val_l_t)
         self._last_r_val_r_t.copy_(r_val_r_t)
         self._last_fb_valence_t.copy_(r_val_t)
 
-        # v1.5.3 (F4): 6-leg contact-gated valence & quiet-neuromere threshold shielding
+        # v1.6.0: Mixed-modality 6-leg contact-gated valence (no negative punishment clamp on sweet leg;
+        # global quiet-leg shielding whenever any tarsus has active gustatory contact).
         is_r_leg_6 = self._is_r_leg_6
         r_hemi_6 = torch.where(is_r_leg_6, r_val_r_t.expand(6), r_val_l_t.expand(6))
         has_bt_6 = self._leg_tarsal_bt_6 > 0.02
         has_sw_6 = self._leg_tarsal_sw_6 > 0.02
         any_local_bt = has_bt_6.any()
-        any_local_sw = has_sw_6.any()
+        any_tarsal = (has_bt_6 | has_sw_6).any()
         r_tarsal_6 = (self._leg_tarsal_sw_6 - 1.20 * self._leg_tarsal_bt_6).clamp(-1.0, 1.0)
         if valence_override is not None:
             r_leg_6 = r_val_t.expand(6)
         else:
-            r_bt_mode = torch.where(has_bt_6 | has_sw_6, r_tarsal_6, torch.zeros_like(r_tarsal_6))
-            r_sw_mode = torch.where(has_sw_6, (0.65 * r_tarsal_6.clamp_min(0.0) + 0.35 * r_hemi_6.clamp_min(0.0)).clamp(0.0, 1.0), torch.zeros_like(r_tarsal_6))
-            r_leg_6 = torch.where(any_local_bt, r_bt_mode, torch.where(any_local_sw, r_sw_mode, r_hemi_6))
+            r_touched = torch.where(
+                has_bt_6,
+                (0.80 * r_tarsal_6 + 0.20 * r_hemi_6).clamp(-1.0, 1.0),
+                (0.65 * r_tarsal_6 + 0.35 * r_hemi_6).clamp(-1.0, 1.0),
+            )
+            r_tarsal_mode = torch.where(has_bt_6 | has_sw_6, r_touched, torch.zeros_like(r_tarsal_6))
+            r_leg_6 = torch.where(any_tarsal, r_tarsal_mode, r_hemi_6)
         self._leg_r_val_6.copy_(r_leg_6)
 
         # Commission-safe Wait+Pain gate: only sensitize unacted escape wires when NO limb acted / had bitter contact
@@ -2813,17 +3064,22 @@ class PanCNSPlasticity:
         else:
             avail_brp_n = None
 
+        op_brp_pending: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+        lal_brp_pending: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
         if self.enable_operant_vnc and (not self.foxp_knockout):
             op_half = p["op_rate_half_hz"]
             omin, omax = p["op_w_min"], p["op_w_max"]
             vlim = p["op_vth_max_mv"]
             w_opp_op = p["op_wait_opp_gain"] if self.enable_opponent_z_wait else 0.0
+            uo_phasic = None
+            reaff_op_node = None
             if self.n_op_edges > 0:
                 up = self._rutabaga_gate(self.op_e_pre, op_half)
                 # Baseline-subtracted phasic postsynaptic recruitment (stops standing postural tone from stealing reward!)
                 e_post_ex = (self.op_e_post - 1.12 * self.op_e_post_base).clamp_min(0.0)
                 uo_phasic = self._rutabaga_gate(e_post_ex, op_half)
-                reaff_op = (self.op_reaff_post / 0.18).clamp(0.0, 1.0).index_select(0, self.op_edge_post)
+                reaff_op_node = (self.op_reaff_post / 0.18).clamp(0.0, 1.0)
+                reaff_op = reaff_op_node.index_select(0, self.op_edge_post)
                 leg_idx_e = self.op_edge_leg.clamp_min(0)
                 has_leg_e = self.op_edge_leg >= 0
                 hold_e = torch.where(has_leg_e, self._leg_hold_reaff_6.index_select(0, leg_idx_e), torch.zeros_like(reaff_op))
@@ -2860,36 +3116,18 @@ class PanCNSPlasticity:
                     av_op = avail_brp_n.index_select(0, self.op_edge_pre_glob)
                     sp_drive = ((self.op_mult - 1.25).clamp_min(0.0) / 0.95) * r_op_e.clamp_min(0.0) * elig_pos * av_op
                     rt_drive = (-r_op_e).clamp_min(0.0) * elig_pos
-                    self.op_brp_labile.add_(
-                        (float(p["brp_k_sprout_s"]) * sp_drive - float(p["brp_k_retract_s"]) * rt_drive * self.op_brp_labile) * dt_s
-                    ).clamp_(0.0, bmax)
+                    op_brp_pending = (sp_drive, rt_drive, elig_pos)
                     tag_drv = ((self.op_mult - 1.15).clamp_min(0.0) / 1.05) * r_op_e.clamp_min(0.0) * elig_pos
-                    self.op_cons_tag.add_(float(p["brp_k_cons_tag_s"]) * tag_drv * (1.0 - self.op_cons_tag) * dt_s).clamp_(0.0, 1.0)
-                    xfer_op = (float(p["brp_k_mature_s"]) * self.op_cons_tag * self.op_brp_labile * dt_s).clamp_min(0.0)
-                    self.op_brp_cons.add_(xfer_op).clamp_(0.0, bmax)
-                    self.op_brp_labile.sub_(xfer_op).clamp_min_(0.0)
+                    self.op_cons_tag.add_(
+                        (float(p["brp_k_cons_tag_s"]) * tag_drv * (1.0 - self.op_cons_tag) - 0.50 * float(p["brp_k_cons_tag_s"]) * rt_drive * self.op_cons_tag) * dt_s
+                    ).clamp_(0.0, 1.0)
+                    # Reversal labilization: sustained punishment below 0.85x unlocks consolidated Brp into labile pool
+                    labil_op = (0.45 * ((0.85 - self.op_mult).clamp_min(0.0) / 0.35) * rt_drive * dt_s).clamp(0.0, 1.0)
+                    dx_rev_op = self.op_brp_cons * labil_op
+                    self.op_brp_cons.sub_(dx_rev_op).clamp_min_(0.0)
+                    self.op_brp_labile.add_(dx_rev_op)
 
-            # Selective ipsilateral VNC_IN -> MN_6leg operant composition (Circuit 3 brake preserved!)
-            if self.enable_multihop_and_disinh_plasticity and self.n_op_in_mn_edges > 0:
-                up_in = self._rutabaga_gate(self.vnc_r_pre, op_half).index_select(0, self.op_in_mn_edge_pre)
-                r_im = r_leg_6.index_select(0, self.op_in_mn_edge_leg.clamp_min(0))
-                im_act = r_im.abs() > 0.03
-                im_pos = r_im > 0.0
-                hr_im = torch.where(im_pos, (omax - self.op_in_mn_mult).clamp_min(0.0), (self.op_in_mn_mult - omin).clamp_min(0.0))
-                cand_im = (self.op_in_mn_mult + k_op_s * r_im * up_in * hr_im * dt_s).clamp(omin, omax)
-                self.op_in_mn_mult.copy_(torch.where(im_act, cand_im, self.op_in_mn_mult))
-
-            # Ipsilateral VNC GABA_A/GluCla disinhibition (excludes contra 13B/14A/12B/06B midline separators!)
-            if self.enable_multihop_and_disinh_plasticity and self.n_op_inh_edges > 0:
-                up_oi = self._rutabaga_gate(self.op_inh_e_pre, op_half).index_select(0, self.op_inh_edge_pre)
-                r_oi = r_leg_6.index_select(0, self.op_inh_edge_leg.clamp_min(0))
-                oi_act = r_oi.abs() > 0.03
-                oi_pos = r_oi > 0.0
-                # Inverted sign: reward -> inhibitory LTD (disinhibition toward 0.50x), punishment -> LTP (toward 2.20x)
-                hr_oi = torch.where(oi_pos, (self.op_inh_mult - omin).clamp_min(0.0), (omax - self.op_inh_mult).clamp_min(0.0))
-                cand_oi = (self.op_inh_mult - float(p["inh_disinh_k_syn_s"]) * g_arousal_t * r_oi * up_oi * hr_oi * dt_s).clamp(omin, omax)
-                self.op_inh_mult.copy_(torch.where(oi_act, cand_oi, self.op_inh_mult))
-
+            u_mn_eff_node: torch.Tensor | None = None
             if self.op_mn_global_i.numel() > 0:
                 e_mn_ex = (self.op_e_mn - 1.12 * self.op_e_mn_base).clamp_min(0.0)
                 u_mn = self._rutabaga_gate(e_mn_ex, op_half)
@@ -2899,14 +3137,67 @@ class PanCNSPlasticity:
                 mn_hold = torch.where(mn_has_leg, self._leg_hold_reaff_6.index_select(0, mn_leg_c), torch.zeros_like(u_mn))
                 r_mn_val = torch.where(mn_has_leg, r_leg_6.index_select(0, mn_leg_c), r_val_t.expand(self.op_mn_global_i.numel()))
                 mn_act = r_mn_val.abs() > 0.03
-                u_mn_eff = torch.maximum(u_mn, torch.maximum(r_mn * (r_mn >= 0.12).to(dtype=u_mn.dtype), mn_hold))
-                cand_vth = (self.op_vth_offset - float(p["op_k_vth_mv_s"]) * g_arousal_t * r_mn_val * u_mn_eff * dt_s).clamp(-vlim, vlim)
+                u_mn_eff_node = torch.maximum(u_mn, torch.maximum(r_mn * (r_mn >= 0.12).to(dtype=u_mn.dtype), mn_hold))
+                cand_vth = (self.op_vth_offset - float(p["op_k_vth_mv_s"]) * g_arousal_t * r_mn_val * u_mn_eff_node * dt_s).clamp(-vlim, vlim)
                 self.op_vth_offset.copy_(torch.where(mn_act, cand_vth, self.op_vth_offset))
                 # Gentle unconsolidated threshold decay prevents permanent -4 mV hair-trigger bystander drift
                 self.op_vth_offset.mul_(1.0 - float(p["op_k_vth_decay_s"]) * (1.0 - self.op_mn_cons_tag) * dt_s)
                 self.op_mn_cons_tag.add_(
-                    float(p["brp_k_cons_tag_s"]) * r_mn_val.clamp_min(0.0) * u_mn_eff * (1.0 - self.op_mn_cons_tag) * dt_s
+                    (
+                        float(p["brp_k_cons_tag_s"]) * r_mn_val.clamp_min(0.0) * u_mn_eff_node * (1.0 - self.op_mn_cons_tag)
+                        - 0.50 * float(p["brp_k_cons_tag_s"]) * (-r_mn_val).clamp_min(0.0) * u_mn_eff_node * self.op_mn_cons_tag
+                    )
+                    * dt_s
                 ).clamp_(0.0, 1.0)
+
+            # Selective ipsilateral VNC_IN -> MN_6leg operant composition (postsynaptic MN + baseline-subtracted pre gate!)
+            if self.enable_multihop_and_disinh_plasticity and (self.n_op_in_mn_edges > 0 or self.n_op_inh_mn_edges > 0):
+                vnc_pre_ex = (self.vnc_r_pre - 1.12 * self.vnc_r_pre_base).clamp_min(0.0)
+                up_vnc_ex = self._rutabaga_gate(vnc_pre_ex, op_half)
+                if self.n_op_in_mn_edges > 0:
+                    up_in = up_vnc_ex.index_select(0, self.op_in_mn_edge_pre)
+                    if u_mn_eff_node is not None and self.op_in_mn_post_to_mn.numel() > 0:
+                        valid_pm = self.op_in_mn_post_to_mn >= 0
+                        post_g = torch.where(valid_pm, u_mn_eff_node.index_select(0, self.op_in_mn_post_to_mn.clamp_min(0)), torch.zeros_like(up_in))
+                    else:
+                        post_g = torch.zeros_like(up_in)
+                    r_im = r_leg_6.index_select(0, self.op_in_mn_edge_leg.clamp_min(0))
+                    im_act = r_im.abs() > 0.03
+                    im_pos = r_im > 0.0
+                    hr_im = torch.where(im_pos, (omax - self.op_in_mn_mult).clamp_min(0.0), (self.op_in_mn_mult - omin).clamp_min(0.0))
+                    cand_im = (self.op_in_mn_mult + k_op_s * r_im * up_in * post_g * hr_im * dt_s).clamp(omin, omax)
+                    self.op_in_mn_mult.copy_(torch.where(im_act, cand_im, self.op_in_mn_mult))
+                if self.n_op_inh_mn_edges > 0:
+                    up_ihm = up_vnc_ex.index_select(0, self.op_inh_mn_edge_pre)
+                    if u_mn_eff_node is not None and self.op_inh_mn_post_to_mn.numel() > 0:
+                        valid_im = self.op_inh_mn_post_to_mn >= 0
+                        post_ihm = torch.where(valid_im, u_mn_eff_node.index_select(0, self.op_inh_mn_post_to_mn.clamp_min(0)), torch.zeros_like(up_ihm))
+                    else:
+                        post_ihm = torch.zeros_like(up_ihm)
+                    r_ihm = r_leg_6.index_select(0, self.op_inh_mn_edge_leg.clamp_min(0))
+                    ihm_act = r_ihm.abs() > 0.03
+                    ihm_pos = r_ihm > 0.0
+                    hr_ihm = torch.where(ihm_pos, (self.op_inh_mn_mult - omin).clamp_min(0.0), (omax - self.op_inh_mn_mult).clamp_min(0.0))
+                    cand_ihm = (self.op_inh_mn_mult - float(p["inh_disinh_k_syn_s"]) * g_arousal_t * r_ihm * up_ihm * post_ihm * hr_ihm * dt_s).clamp(omin, omax)
+                    self.op_inh_mn_mult.copy_(torch.where(ihm_act, cand_ihm, self.op_inh_mn_mult))
+
+            # Ipsilateral VNC GABA_A/GluCla disinhibition (postsynaptic gate on op_inh_post_to_op!)
+            if self.enable_multihop_and_disinh_plasticity and self.n_op_inh_edges > 0:
+                up_oi = self._rutabaga_gate(self.op_inh_e_pre, op_half).index_select(0, self.op_inh_edge_pre)
+                if uo_phasic is not None and reaff_op_node is not None and self.op_inh_post_to_op.numel() > 0:
+                    op_post_act = torch.maximum(uo_phasic, reaff_op_node)
+                    p2o = self.op_inh_post_to_op.index_select(0, self.op_inh_edge_post)
+                    valid_o = p2o >= 0
+                    post_oi = torch.where(valid_o, op_post_act.index_select(0, p2o.clamp_min(0)), torch.zeros_like(up_oi))
+                else:
+                    post_oi = torch.zeros_like(up_oi)
+                r_oi = r_leg_6.index_select(0, self.op_inh_edge_leg.clamp_min(0))
+                oi_act = r_oi.abs() > 0.03
+                oi_pos = r_oi > 0.0
+                # Inverted sign: reward -> inhibitory LTD (disinhibition toward 0.50x), punishment -> LTP (toward 2.20x)
+                hr_oi = torch.where(oi_pos, (self.op_inh_mult - omin).clamp_min(0.0), (omax - self.op_inh_mult).clamp_min(0.0))
+                cand_oi = (self.op_inh_mult - float(p["inh_disinh_k_syn_s"]) * g_arousal_t * r_oi * up_oi * post_oi * hr_oi * dt_s).clamp(omin, omax)
+                self.op_inh_mult.copy_(torch.where(oi_act, cand_oi, self.op_inh_mult))
 
         # 7. Site 3: `LAL/MBON/PFL/GNG/CB/CL/IPS/SPS/VPN -> DN` + 2-Hop Relays + Disinhibition + Brp (zero-sync GPU)
         if self.enable_lal_dn_plasticity and self.n_lal_edges > 0:
@@ -2919,9 +3210,13 @@ class PanCNSPlasticity:
             l_has_leg = self.lal_edge_leg >= 0
             l_hold = torch.where(l_has_leg, self._leg_hold_reaff_6.index_select(0, l_leg_c), torch.zeros_like(reaff_e))
             r_lal_e = torch.where(
-                self.lal_edge_is_r,
-                r_val_r_t.expand(self.n_lal_edges),
-                r_val_l_t.expand(self.n_lal_edges),
+                l_has_leg,
+                r_leg_6.index_select(0, l_leg_c),
+                torch.where(
+                    self.lal_edge_is_r,
+                    r_val_r_t.expand(self.n_lal_edges),
+                    r_val_l_t.expand(self.n_lal_edges),
+                ),
             )
             lal_e_active = r_lal_e.abs() > 0.03
             lal_e_pos = r_lal_e > 0.0
@@ -2949,14 +3244,15 @@ class PanCNSPlasticity:
                 av_l = avail_brp_n.index_select(0, self.lal_edge_pre_glob)
                 sp_l = ((self.lal_mult - 1.25).clamp_min(0.0) / 0.95) * r_lal_e.clamp_min(0.0) * z_act_e * av_l
                 rt_l = (-r_lal_e).clamp_min(0.0) * z_act_e
-                self.lal_brp_labile.add_(
-                    (float(p["brp_k_sprout_s"]) * sp_l - float(p["brp_k_retract_s"]) * rt_l * self.lal_brp_labile) * dt_s
-                ).clamp_(0.0, bmax)
+                lal_brp_pending = (sp_l, rt_l, z_act_e)
                 tag_l = ((self.lal_mult - 1.15).clamp_min(0.0) / 1.05) * r_lal_e.clamp_min(0.0) * z_act_e
-                self.lal_cons_tag.add_(float(p["brp_k_cons_tag_s"]) * tag_l * (1.0 - self.lal_cons_tag) * dt_s).clamp_(0.0, 1.0)
-                xfer_l = (float(p["brp_k_mature_s"]) * self.lal_cons_tag * self.lal_brp_labile * dt_s).clamp_min(0.0)
-                self.lal_brp_cons.add_(xfer_l).clamp_(0.0, bmax)
-                self.lal_brp_labile.sub_(xfer_l).clamp_min_(0.0)
+                self.lal_cons_tag.add_(
+                    (float(p["brp_k_cons_tag_s"]) * tag_l * (1.0 - self.lal_cons_tag) - 0.50 * float(p["brp_k_cons_tag_s"]) * rt_l * self.lal_cons_tag) * dt_s
+                ).clamp_(0.0, 1.0)
+                labil_l = (0.45 * ((0.85 - self.lal_mult).clamp_min(0.0) / 0.35) * rt_l * dt_s).clamp(0.0, 1.0)
+                dx_rev_l = self.lal_brp_cons * labil_l
+                self.lal_brp_cons.sub_(dx_rev_l).clamp_min_(0.0)
+                self.lal_brp_labile.add_(dx_rev_l)
 
             # 2-hop upstream visuomotor relay `(VPN|MBON|PFL) -> CB_Relay -> DN` with soft row normalization
             if self.enable_multihop_and_disinh_plasticity and self.n_lal_relay_edges > 0 and self._relay_to_dn_r.numel() > 0:
@@ -2965,10 +3261,16 @@ class PanCNSPlasticity:
                 relay_reaff.index_add_(0, self._relay_to_dn_r, self._relay_to_dn_w * dn_reaff_n.index_select(0, self._relay_to_dn_d))
                 up_rl = self._rutabaga_gate(self.lal_relay_e_pre, lhalf).index_select(0, self.lal_relay_edge_pre)
                 re_rl = (0.60 * relay_reaff).index_select(0, self.lal_relay_edge_post)
+                rl_leg_c = self._relay_post_leg.clamp_min(0)
+                rl_has_leg = self._relay_post_leg >= 0
                 r_rl = torch.where(
-                    self._relay_post_is_r,
-                    r_val_r_t.expand(self.n_lal_relay_post),
-                    r_val_l_t.expand(self.n_lal_relay_post),
+                    rl_has_leg,
+                    r_leg_6.index_select(0, rl_leg_c),
+                    torch.where(
+                        self._relay_post_is_r,
+                        r_val_r_t.expand(self.n_lal_relay_post),
+                        r_val_l_t.expand(self.n_lal_relay_post),
+                    ),
                 ).index_select(0, self.lal_relay_edge_post)
                 rl_act = r_rl.abs() > 0.03
                 rl_pos = r_rl > 0.0
@@ -2983,26 +3285,72 @@ class PanCNSPlasticity:
                 norm_rl = (self.lal_relay_mult * sc_rl.index_select(0, self.lal_relay_edge_post)).clamp(lmin, lmax)
                 self.lal_relay_mult.copy_(torch.where(rl_act, norm_rl, self.lal_relay_mult))
 
-            # Brain `GABA_A`/`GluCla -> DN` inhibitory disinhibition (inverted valence sign!)
+            # Brain `GABA_A`/`GluCla -> DN` inhibitory disinhibition (inverted valence sign; unmapped re_li=0.0!)
             if self.enable_multihop_and_disinh_plasticity and self.n_lal_inh_edges > 0:
                 up_li = self._rutabaga_gate(self.lal_inh_e_pre, lhalf).index_select(0, self.lal_inh_edge_pre)
                 if self._lal_inh_post_mapped:
                     dn_reaff_n = (self.lal_reaff_post / 0.18).clamp(0.0, 1.0)
                     p_map = self.lal_inh_post_to_lal_dn.index_select(0, self.lal_inh_edge_post)
                     valid_m = p_map >= 0
-                    re_li = torch.where(valid_m, dn_reaff_n.index_select(0, p_map.clamp_min(0)), torch.ones_like(up_li) * 0.5)
+                    re_li = torch.where(valid_m, dn_reaff_n.index_select(0, p_map.clamp_min(0)), torch.zeros_like(up_li))
                 else:
-                    re_li = torch.ones_like(up_li) * 0.5
+                    re_li = torch.zeros_like(up_li)
+                li_leg_c = self.lal_inh_edge_leg.clamp_min(0)
+                li_has_leg = self.lal_inh_edge_leg >= 0
                 r_li = torch.where(
-                    self.lal_inh_edge_is_r,
-                    r_val_r_t.expand(self.n_lal_inh_edges),
-                    r_val_l_t.expand(self.n_lal_inh_edges),
+                    li_has_leg,
+                    r_leg_6.index_select(0, li_leg_c),
+                    torch.where(
+                        self.lal_inh_edge_is_r,
+                        r_val_r_t.expand(self.n_lal_inh_edges),
+                        r_val_l_t.expand(self.n_lal_inh_edges),
+                    ),
                 )
                 li_act = r_li.abs() > 0.03
                 li_pos = r_li > 0.0
                 hr_li = torch.where(li_pos, (self.lal_inh_mult - lmin).clamp_min(0.0), (lmax - self.lal_inh_mult).clamp_min(0.0))
                 cand_li = (self.lal_inh_mult - float(p["inh_disinh_k_syn_s"]) * g_arousal_t * r_li * up_li * re_li * hr_li * dt_s).clamp(lmin, lmax)
                 self.lal_inh_mult.copy_(torch.where(li_act, cand_li, self.lal_inh_mult))
+
+        # Apply exact per-pre-neuron normalized structural Brp sprouting & maturation (`brp_labile + brp_cons <= bmax`)
+        if self.enable_structural_brp_plasticity and (op_brp_pending is not None or lal_brp_pending is not None):
+            k_sp = float(p["brp_k_sprout_s"])
+            k_rt = float(p["brp_k_retract_s"])
+            k_mat = float(p["brp_k_mature_s"])
+            rem_n = (self._pre_brp_cap - self._pre_brp_used).clamp_min(0.0)
+            req_n = torch.zeros_like(self._pre_brp_used)
+            d_add_op = None
+            d_add_lal = None
+            if op_brp_pending is not None:
+                sp_d, rt_d, _ = op_brp_pending
+                self.op_brp_labile.mul_((1.0 - k_rt * rt_d * dt_s).clamp_min(0.0))
+                cap_e_op = (bmax - self.op_brp_labile - self.op_brp_cons).clamp_min(0.0)
+                d_add_op = torch.minimum(k_sp * sp_d * dt_s, cap_e_op)
+                req_n.index_add_(0, self.op_edge_pre_glob, d_add_op)
+            if lal_brp_pending is not None:
+                sp_l, rt_l, _ = lal_brp_pending
+                self.lal_brp_labile.mul_((1.0 - k_rt * rt_l * dt_s).clamp_min(0.0))
+                cap_e_l = (bmax - self.lal_brp_labile - self.lal_brp_cons).clamp_min(0.0)
+                d_add_lal = torch.minimum(k_sp * sp_l * dt_s, cap_e_l)
+                req_n.index_add_(0, self.lal_edge_pre_glob, d_add_lal)
+            scale_n = torch.where(req_n > 1e-8, (rem_n / req_n.clamp_min(1e-8)).clamp(0.0, 1.0), torch.ones_like(req_n))
+            if d_add_op is not None:
+                self.op_brp_labile.add_(d_add_op * scale_n.index_select(0, self.op_edge_pre_glob))
+                xfer_op = (k_mat * self.op_cons_tag * self.op_brp_labile * dt_s).clamp_min(0.0)
+                xfer_op = torch.minimum(xfer_op, (bmax - self.op_brp_cons).clamp_min(0.0))
+                self.op_brp_cons.add_(xfer_op)
+                self.op_brp_labile.sub_(xfer_op).clamp_min_(0.0)
+            if d_add_lal is not None:
+                self.lal_brp_labile.add_(d_add_lal * scale_n.index_select(0, self.lal_edge_pre_glob))
+                xfer_l = (k_mat * self.lal_cons_tag * self.lal_brp_labile * dt_s).clamp_min(0.0)
+                xfer_l = torch.minimum(xfer_l, (bmax - self.lal_brp_cons).clamp_min(0.0))
+                self.lal_brp_cons.add_(xfer_l)
+                self.lal_brp_labile.sub_(xfer_l).clamp_min_(0.0)
+            self._pre_brp_used.zero_()
+            if self.n_op_edges > 0:
+                self._pre_brp_used.index_add_(0, self.op_edge_pre_glob, self.op_brp_labile + self.op_brp_cons)
+            if self.n_lal_edges > 0:
+                self._pre_brp_used.index_add_(0, self.lal_edge_pre_glob, self.lal_brp_labile + self.lal_brp_cons)
 
     @staticmethod
     def _vec_stats(t: torch.Tensor) -> tuple[float, float, float, float]:
@@ -3113,82 +3461,86 @@ class PanCNSPlasticity:
         self._last_fb_valence = float(self._last_fb_valence_t.item())
         self._last_op_valence = self._last_fb_valence
         self._last_lal_valence = self._last_fb_valence
+        _c = (lambda t: t.detach().cpu() if t.is_cuda else t.detach().clone())
         return {
-            "cx_r_pre": self.cx_r_pre.detach().cpu().clone(),
-            "cx_r_post": self.cx_r_post.detach().cpu().clone(),
-            "cx_r_pen": self.cx_r_pen.detach().cpu().clone(),
-            "cx_mult": self.cx_mult.detach().cpu().clone(),
-            "cx_cue_weights": self.cx_cue_weights.detach().cpu().clone(),
-            "cx_sky_grad_weight": self.cx_sky_grad_weight.detach().cpu().clone(),
-            "cx_dark_drift_ou": self.cx_dark_drift_ou.detach().cpu().clone(),
-            "cx_bump_phase_est": self.cx_bump_phase_est.detach().cpu().clone(),
-            "pfna_wind_vec_allo": self.pfna_wind_vec_allo.detach().cpu().clone(),
-            "al_r_pre": self.al_r_pre.detach().cpu().clone(),
-            "al_r_post": self.al_r_post.detach().cpu().clone(),
-            "al_r_pam": self.al_r_pam.detach().cpu().clone(),
-            "al_r_ppl1": self.al_r_ppl1.detach().cpu().clone(),
-            "al_dishab_trace": self.al_dishab_trace.detach().cpu().clone(),
-            "al_mult": self.al_mult.detach().cpu().clone(),
-            "vnc_r_pre": self.vnc_r_pre.detach().cpu().clone(),
-            "vnc_ca_mn": self.vnc_ca_mn.detach().cpu().clone(),
-            "vnc_mult": self.vnc_mult.detach().cpu().clone(),
-            "fbi_r_pre": self.fbi_r_pre.detach().cpu().clone(),
-            "fbi_r_post": self.fbi_r_post.detach().cpu().clone(),
-            "fbi_mult": self.fbi_mult.detach().cpu().clone(),
-            "fbe_r_pre": self.fbe_r_pre.detach().cpu().clone(),
-            "fbe_r_post": self.fbe_r_post.detach().cpu().clone(),
-            "fbe_mult": self.fbe_mult.detach().cpu().clone(),
-            "ka_r_pre": self.ka_r_pre.detach().cpu().clone(),
-            "ka_mult": self.ka_mult.detach().cpu().clone(),
-            "op_e_pre": self.op_e_pre.detach().cpu().clone(),
-            "op_e_post": self.op_e_post.detach().cpu().clone(),
-            "op_e_mn": self.op_e_mn.detach().cpu().clone(),
-            "op_e_post_base": self.op_e_post_base.detach().cpu().clone(),
-            "op_e_mn_base": self.op_e_mn_base.detach().cpu().clone(),
-            "op_cmd_post": self.op_cmd_post.detach().cpu().clone(),
-            "op_reaff_post": self.op_reaff_post.detach().cpu().clone(),
-            "op_z_act": self.op_z_act.detach().cpu().clone(),
-            "op_cmd_mn": self.op_cmd_mn.detach().cpu().clone(),
-            "op_reaff_mn": self.op_reaff_mn.detach().cpu().clone(),
-            "op_mult": self.op_mult.detach().cpu().clone(),
-            "op_vth_offset": self.op_vth_offset.detach().cpu().clone(),
-            "op_mn_cons_tag": self.op_mn_cons_tag.detach().cpu().clone(),
-            "lal_e_pre": self.lal_e_pre.detach().cpu().clone(),
-            "lal_e_post": self.lal_e_post.detach().cpu().clone(),
-            "lal_cmd_post": self.lal_cmd_post.detach().cpu().clone(),
-            "lal_reaff_post": self.lal_reaff_post.detach().cpu().clone(),
-            "lal_z_act": self.lal_z_act.detach().cpu().clone(),
-            "lal_babble_ou": self.lal_babble_ou.detach().cpu().clone(),
-            "lal_mult": self.lal_mult.detach().cpu().clone(),
-            "lal_relay_e_pre": self.lal_relay_e_pre.detach().cpu().clone(),
-            "lal_relay_mult": self.lal_relay_mult.detach().cpu().clone(),
-            "op_in_mn_mult": self.op_in_mn_mult.detach().cpu().clone(),
-            "lal_inh_e_pre": self.lal_inh_e_pre.detach().cpu().clone(),
-            "lal_inh_mult": self.lal_inh_mult.detach().cpu().clone(),
-            "op_inh_e_pre": self.op_inh_e_pre.detach().cpu().clone(),
-            "op_inh_mult": self.op_inh_mult.detach().cpu().clone(),
-            "op_brp_labile": self.op_brp_labile.detach().cpu().clone(),
-            "op_brp_cons": self.op_brp_cons.detach().cpu().clone(),
-            "op_cons_tag": self.op_cons_tag.detach().cpu().clone(),
-            "lal_brp_labile": self.lal_brp_labile.detach().cpu().clone(),
-            "lal_brp_cons": self.lal_brp_cons.detach().cpu().clone(),
-            "lal_cons_tag": self.lal_cons_tag.detach().cpu().clone(),
-            "_pam_ema_l_t": self._pam_ema_l_t.detach().cpu().clone(),
-            "_pam_ema_r_t": self._pam_ema_r_t.detach().cpu().clone(),
-            "_ppl1_ema_l_t": self._ppl1_ema_l_t.detach().cpu().clone(),
-            "_ppl1_ema_r_t": self._ppl1_ema_r_t.detach().cpu().clone(),
-            "_dan_ema_ready_t": self._dan_ema_ready_t.detach().cpu().clone(),
-            "_last_r_val_l_t": self._last_r_val_l_t.detach().cpu().clone(),
-            "_last_r_val_r_t": self._last_r_val_r_t.detach().cpu().clone(),
-            "_last_arousal_gain_t": self._last_arousal_gain_t.detach().cpu().clone(),
-            "_leg_move_reaff_6": self._leg_move_reaff_6.detach().cpu().clone(),
-            "_leg_hold_reaff_6": self._leg_hold_reaff_6.detach().cpu().clone(),
-            "_leg_contact_ema_6": self._leg_contact_ema_6.detach().cpu().clone(),
-            "_leg_contact_base_6": self._leg_contact_base_6.detach().cpu().clone(),
-            "_leg_tarsal_sw_6": self._leg_tarsal_sw_6.detach().cpu().clone(),
-            "_leg_tarsal_bt_6": self._leg_tarsal_bt_6.detach().cpu().clone(),
-            "_leg_r_val_6": self._leg_r_val_6.detach().cpu().clone(),
-            "an_reaff_lr": self.an_reaff_lr.detach().cpu().clone(),
+            "cx_r_pre": _c(self.cx_r_pre),
+            "cx_r_post": _c(self.cx_r_post),
+            "cx_r_pen": _c(self.cx_r_pen),
+            "cx_mult": _c(self.cx_mult),
+            "cx_cue_weights": _c(self.cx_cue_weights),
+            "cx_sky_grad_weight": _c(self.cx_sky_grad_weight),
+            "cx_dark_drift_ou": _c(self.cx_dark_drift_ou),
+            "cx_bump_phase_est": _c(self.cx_bump_phase_est),
+            "pfna_wind_vec_allo": _c(self.pfna_wind_vec_allo),
+            "al_r_pre": _c(self.al_r_pre),
+            "al_r_post": _c(self.al_r_post),
+            "al_r_pam": _c(self.al_r_pam),
+            "al_r_ppl1": _c(self.al_r_ppl1),
+            "al_dishab_trace": _c(self.al_dishab_trace),
+            "al_mult": _c(self.al_mult),
+            "vnc_r_pre": _c(self.vnc_r_pre),
+            "vnc_r_pre_base": _c(self.vnc_r_pre_base),
+            "vnc_ca_mn": _c(self.vnc_ca_mn),
+            "vnc_mult": _c(self.vnc_mult),
+            "fbi_r_pre": _c(self.fbi_r_pre),
+            "fbi_r_post": _c(self.fbi_r_post),
+            "fbi_mult": _c(self.fbi_mult),
+            "fbe_r_pre": _c(self.fbe_r_pre),
+            "fbe_r_post": _c(self.fbe_r_post),
+            "fbe_mult": _c(self.fbe_mult),
+            "ka_r_pre": _c(self.ka_r_pre),
+            "ka_mult": _c(self.ka_mult),
+            "op_e_pre": _c(self.op_e_pre),
+            "op_e_post": _c(self.op_e_post),
+            "op_e_mn": _c(self.op_e_mn),
+            "op_e_post_base": _c(self.op_e_post_base),
+            "op_e_mn_base": _c(self.op_e_mn_base),
+            "op_cmd_post": _c(self.op_cmd_post),
+            "op_reaff_post": _c(self.op_reaff_post),
+            "op_z_act": _c(self.op_z_act),
+            "op_cmd_mn": _c(self.op_cmd_mn),
+            "op_reaff_mn": _c(self.op_reaff_mn),
+            "op_mult": _c(self.op_mult),
+            "op_vth_offset": _c(self.op_vth_offset),
+            "op_mn_cons_tag": _c(self.op_mn_cons_tag),
+            "lal_e_pre": _c(self.lal_e_pre),
+            "lal_e_post": _c(self.lal_e_post),
+            "lal_cmd_post": _c(self.lal_cmd_post),
+            "lal_reaff_post": _c(self.lal_reaff_post),
+            "lal_z_act": _c(self.lal_z_act),
+            "lal_babble_ou": _c(self.lal_babble_ou),
+            "lal_mult": _c(self.lal_mult),
+            "lal_relay_e_pre": _c(self.lal_relay_e_pre),
+            "lal_relay_mult": _c(self.lal_relay_mult),
+            "op_in_mn_mult": _c(self.op_in_mn_mult),
+            "op_inh_mn_mult": _c(self.op_inh_mn_mult),
+            "lal_inh_e_pre": _c(self.lal_inh_e_pre),
+            "lal_inh_mult": _c(self.lal_inh_mult),
+            "op_inh_e_pre": _c(self.op_inh_e_pre),
+            "op_inh_mult": _c(self.op_inh_mult),
+            "op_brp_labile": _c(self.op_brp_labile),
+            "op_brp_cons": _c(self.op_brp_cons),
+            "op_cons_tag": _c(self.op_cons_tag),
+            "lal_brp_labile": _c(self.lal_brp_labile),
+            "lal_brp_cons": _c(self.lal_brp_cons),
+            "lal_cons_tag": _c(self.lal_cons_tag),
+            "_pam_ema_l_t": _c(self._pam_ema_l_t),
+            "_pam_ema_r_t": _c(self._pam_ema_r_t),
+            "_ppl1_ema_l_t": _c(self._ppl1_ema_l_t),
+            "_ppl1_ema_r_t": _c(self._ppl1_ema_r_t),
+            "_dan_ema_ready_t": _c(self._dan_ema_ready_t),
+            "_dan_warmup_rem_t": _c(self._dan_warmup_rem_t),
+            "_last_r_val_l_t": _c(self._last_r_val_l_t),
+            "_last_r_val_r_t": _c(self._last_r_val_r_t),
+            "_last_arousal_gain_t": _c(self._last_arousal_gain_t),
+            "_leg_move_reaff_6": _c(self._leg_move_reaff_6),
+            "_leg_hold_reaff_6": _c(self._leg_hold_reaff_6),
+            "_leg_contact_ema_6": _c(self._leg_contact_ema_6),
+            "_leg_contact_base_6": _c(self._leg_contact_base_6),
+            "_leg_tarsal_sw_6": _c(self._leg_tarsal_sw_6),
+            "_leg_tarsal_bt_6": _c(self._leg_tarsal_bt_6),
+            "_leg_r_val_6": _c(self._leg_r_val_6),
+            "an_reaff_lr": _c(self.an_reaff_lr),
             "meta_v153_flags": torch.tensor(
                 [
                     1 if self.enable_multihop_and_disinh_plasticity else 0,
@@ -3196,9 +3548,9 @@ class PanCNSPlasticity:
                 ],
                 dtype=torch.int64,
             ),
-            "home_vec_xy": self.home_vec_xy.detach().cpu().clone(),
-            "pfl_rates_3": self.pfl_rates_3.detach().cpu().clone(),
-            "pi_food_state": self.pi_food_state.detach().cpu().clone(),
+            "home_vec_xy": _c(self.home_vec_xy),
+            "pfl_rates_3": _c(self.pfl_rates_3),
+            "pi_food_state": _c(self.pi_food_state),
             "meta_step_count": torch.tensor([self._step_count], dtype=torch.int64),
             "meta_update_interval_ms": torch.tensor([self.update_interval_ms], dtype=torch.int64),
             "meta_frozen": torch.tensor([1 if self._frozen else 0], dtype=torch.int64),
@@ -3273,7 +3625,9 @@ class PanCNSPlasticity:
         self.lal_mult.fill_(1.0)
         self.lal_relay_e_pre.zero_()
         self.lal_relay_mult.fill_(1.0)
+        self.vnc_r_pre_base.zero_()
         self.op_in_mn_mult.fill_(1.0)
+        self.op_inh_mn_mult.fill_(1.0)
         self.lal_inh_e_pre.zero_()
         self.lal_inh_mult.fill_(1.0)
         self.op_inh_e_pre.zero_()
@@ -3289,6 +3643,7 @@ class PanCNSPlasticity:
         self._ppl1_ema_l_t.zero_()
         self._ppl1_ema_r_t.zero_()
         self._dan_ema_ready_t.zero_()
+        self._dan_warmup_rem_t.fill_(0.0 if ("_dan_ema_ready_t" in state and "_dan_warmup_rem_t" not in state) else 300.0)
         self._last_r_val_l_t.zero_()
         self._last_r_val_r_t.zero_()
         self._last_arousal_gain_t.fill_(1.0)
@@ -3314,7 +3669,7 @@ class PanCNSPlasticity:
             "cx_r_pre", "cx_r_post", "cx_r_pen", "cx_mult",
             "cx_cue_weights", "cx_sky_grad_weight", "cx_dark_drift_ou", "cx_bump_phase_est", "pfna_wind_vec_allo",
             "al_r_pre", "al_r_post", "al_r_pam", "al_r_ppl1", "al_dishab_trace", "al_mult",
-            "vnc_r_pre", "vnc_ca_mn", "vnc_mult",
+            "vnc_r_pre", "vnc_r_pre_base", "vnc_ca_mn", "vnc_mult",
             "fbi_r_pre", "fbi_r_post", "fbi_mult",
             "fbe_r_pre", "fbe_r_post", "fbe_mult",
             "ka_r_pre", "ka_mult",
@@ -3323,11 +3678,11 @@ class PanCNSPlasticity:
             "op_cmd_mn", "op_reaff_mn", "op_mult", "op_vth_offset", "op_mn_cons_tag",
             "lal_e_pre", "lal_e_post", "lal_cmd_post", "lal_reaff_post", "lal_z_act",
             "lal_babble_ou", "lal_mult",
-            "lal_relay_e_pre", "lal_relay_mult", "op_in_mn_mult",
+            "lal_relay_e_pre", "lal_relay_mult", "op_in_mn_mult", "op_inh_mn_mult",
             "lal_inh_e_pre", "lal_inh_mult", "op_inh_e_pre", "op_inh_mult",
             "op_brp_labile", "op_brp_cons", "op_cons_tag",
             "lal_brp_labile", "lal_brp_cons", "lal_cons_tag",
-            "_pam_ema_l_t", "_pam_ema_r_t", "_ppl1_ema_l_t", "_ppl1_ema_r_t", "_dan_ema_ready_t",
+            "_pam_ema_l_t", "_pam_ema_r_t", "_ppl1_ema_l_t", "_ppl1_ema_r_t", "_dan_ema_ready_t", "_dan_warmup_rem_t",
             "_last_r_val_l_t", "_last_r_val_r_t", "_last_arousal_gain_t",
             "_leg_move_reaff_6", "_leg_hold_reaff_6", "_leg_contact_ema_6", "_leg_contact_base_6",
             "_leg_tarsal_sw_6", "_leg_tarsal_bt_6", "_leg_r_val_6",

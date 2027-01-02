@@ -926,7 +926,9 @@ class WorldAndNaturalRLPort:
                         shape=(n_e, n_e),
                         dtype=np.float32,
                     )
-                    p_fwd = a_exc.T.tocsr()
+                    row_s = np.asarray(a_exc.sum(axis=1), dtype=np.float32).ravel()
+                    inv_r = np.where(row_s > 1e-6, 1.0 / np.maximum(row_s, 1e-6), 0.0).astype(np.float32)
+                    p_fwd = (_sp.diags(inv_r, format="csr") @ a_exc).T.tocsr()
                     pam_all_e = np.asarray(engine.resolve_indices("PAM"), dtype=np.int64)
                     ppl1_e = np.asarray(engine.resolve_indices("PPL1"), dtype=np.int64)
                     if cts_e is not None and len(pam_all_e) > 0:
@@ -958,6 +960,25 @@ class WorldAndNaturalRLPort:
                     sw_list.append(int(gi))
                 elif pol < -1e-7:
                     bt_list.append(int(gi))
+            # Minimum-pool top-polarity guard so neither sweet nor bitter LgAG pool is starved
+            if len(lgag_arr) >= 6:
+                k_min = max(3, len(lgag_arr) // 3)
+                if len(sw_list) < k_min or len(bt_list) < k_min:
+                    ordered = sorted(lgag_arr.tolist(), key=lambda g: pol_map.get(int(g), 0.0), reverse=True)
+                    sw_set = set(sw_list)
+                    bt_set = set(bt_list)
+                    for gi in ordered:
+                        if len(sw_list) >= k_min:
+                            break
+                        if int(gi) not in sw_set and int(gi) not in bt_set:
+                            sw_list.append(int(gi))
+                            sw_set.add(int(gi))
+                    for gi in reversed(ordered):
+                        if len(bt_list) >= k_min:
+                            break
+                        if int(gi) not in bt_set and int(gi) not in sw_set:
+                            bt_list.append(int(gi))
+                            bt_set.add(int(gi))
             # Assign unpolarized LgAG subtypes cleanly without overlapping sweet & bitter pools
             unpol = [int(gi) for gi in lgag_arr.tolist() if int(gi) not in sw_list and int(gi) not in bt_list]
             for k_u, gi in enumerate(unpol):
@@ -1122,7 +1143,8 @@ class WorldAndNaturalRLPort:
                     all_idx.append(arr_i)
                     all_slot.append(np.full(arr_i.size, slot_id, dtype=np.int64))
                 slot_id += 1
-            self._world_g_buf_cpu = np.zeros(slot_id, dtype=np.float32)
+            self._world_g_buf_cpu_t = torch.zeros(slot_id, dtype=torch.float32, pin_memory=(dev.type == "cuda"))
+            self._world_g_buf_cpu = self._world_g_buf_cpu_t.numpy()
             self._world_g_buf_gpu = torch.zeros(slot_id, dtype=torch.float32, device=dev)
             if all_idx:
                 self._world_all_idx_gpu = torch.as_tensor(np.concatenate(all_idx), dtype=torch.long, device=dev)
@@ -2175,6 +2197,7 @@ class WorldAndNaturalRLPort:
             "heat_nociception_effective": noci_in,
         }
 
+    @torch.no_grad()
     def step_1ms(
         self,
         engine: Any,
@@ -2277,7 +2300,10 @@ class WorldAndNaturalRLPort:
         )
 
         if self._world_all_idx_gpu is not None and self._world_g_buf_gpu is not None:
-            self._world_g_buf_gpu.copy_(torch.from_numpy(self._world_g_buf_cpu), non_blocking=True)
+            if hasattr(self, "_world_g_buf_cpu_t"):
+                self._world_g_buf_gpu.copy_(self._world_g_buf_cpu_t, non_blocking=True)
+            else:
+                self._world_g_buf_gpu.copy_(torch.from_numpy(self._world_g_buf_cpu), non_blocking=True)
             g_flat_all = self._world_g_buf_gpu.index_select(0, self._world_all_slot_gpu)
             engine.add_external_conductance(self._world_all_idx_gpu, g_exc_nS=g_flat_all)
 

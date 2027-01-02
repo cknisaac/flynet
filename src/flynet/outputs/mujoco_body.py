@@ -1226,6 +1226,11 @@ class MuJoCoFlyBodyPort:
         self._mn_buf = np.zeros((6, 12, 3), dtype=np.float64)
         self._ltm_buf = np.zeros((6, 3), dtype=np.float64)
         self._ttm_buf = np.zeros(6, dtype=np.float64)
+        self.freeze_php: bool = False
+        self._sn_g_cpu_t: Any | None = None
+        self._sn_g_gpu_t: Any | None = None
+        self._org_g_cpu_t: Any | None = None
+        self._org_g_gpu_t: Any | None = None
         self._last_output = MotorOutput()
 
         if engine is not None:
@@ -1872,7 +1877,7 @@ class MuJoCoFlyBodyPort:
         self._surface_normal[:] = (0.0, 0.0, 1.0)
         return self.model.opt.gravity.copy()
 
-    def reset(self) -> None:
+    def reset(self, *, reset_plasticity: bool = True) -> None:
         """Reset MuJoCo physics, NMJ states, FIFOs, and mechanosensory channels."""
         mujoco.mj_resetData(self.model, self.data)
         self._rng = np.random.default_rng(self._seed)
@@ -1926,7 +1931,8 @@ class MuJoCoFlyBodyPort:
         self._cs_tr_fe_ti_3x6 = np.zeros((3, 6), dtype=np.float64)
         self._cs_strain_dir_vec_6x2 = np.zeros((6, 2), dtype=np.float64)
         self._hair_plate_6x2 = np.zeros((6, 2), dtype=np.float64)
-        self.php_gain = np.ones((6, 12), dtype=np.float64)
+        if reset_plasticity or (not hasattr(self, "php_gain")):
+            self.php_gain = np.ones((6, 12), dtype=np.float64)
         self._cs_stance_reinforce_6 = np.zeros(6, dtype=np.float64)
         self._bristle_drive_10 = np.zeros(10, dtype=np.float64)
         self._bristle_fifo_25x10 = np.zeros((25, 10), dtype=np.float64)
@@ -2326,13 +2332,15 @@ class MuJoCoFlyBodyPort:
 
         # Retrograde NMJ Presynaptic Homeostatic Plasticity (PHP; Gbb/BMP slow compensation)
         # Tracks sustained postsynaptic GluRIIA deficit and scales quantal content [0.85, 1.40] with tau=60 s
-        _iia_mean = self.des_iia.mean(axis=2)
-        _target_php = np.clip(1.0 + 0.80 * (1.0 - _iia_mean), 0.85, 1.40)
-        self.php_gain = np.clip(
-            self.php_gain + (1.0 - math.exp(-1.0 / 60000.0)) * (_target_php - self.php_gain),
-            0.85,
-            1.40,
-        )
+        if not getattr(self, "freeze_php", False):
+            _w_iia = self._frac_iia / np.maximum(self._frac_iia.sum(), 1e-8)
+            _iia_mean = (self.des_iia * _w_iia[None, None, :]).sum(axis=2)
+            _target_php = np.clip(1.0 + 0.80 * (1.0 - _iia_mean), 0.85, 1.40)
+            self.php_gain = np.clip(
+                self.php_gain + (1.0 - math.exp(-1.0 / 60000.0)) * (_target_php - self.php_gain),
+                0.85,
+                1.40,
+            )
         oa_rel = 1.0 + _NMJ_PARAMS["oa_release_gain"] * oa
         q_rel = self.stp_u * self.stp_r * incoming_6x12x3 * oa_rel * self.php_gain[:, :, None]
         # Continuous 20 ms EMA of tibia flexor/extensor S/I/F population firing rates (Hz per neuron)
@@ -3735,9 +3743,10 @@ class MuJoCoFlyBodyPort:
         # + Dallmann et al. (2017) unloading-rate transient u_ul (K_cs = 2.8 uN -> ~55-115 Hz tripod, <3 Hz air)
         self._cs_peak_force_6 = np.maximum(forces_uN, self._cs_peak_force_6 * math.exp(-1.0 / 120.0))
         neg_dfdt = np.maximum(0.0, -self._dfdt_uN_s)
-        self._cs_max_unload_rate_6 = np.maximum(
-            15.0,
+        self._cs_max_unload_rate_6 = np.clip(
             np.maximum(neg_dfdt, self._cs_max_unload_rate_6 * math.exp(-1.0 / 250.0)),
+            15.0,
+            180.0,
         )
         tau_cxtr_pos = np.maximum(0.0, self.muscle_torque_uNmm[:, 0] - self.muscle_torque_uNmm[:, 1])
         tau_ft_abs = np.abs(self.muscle_torque_uNmm[:, 2] - self.muscle_torque_uNmm[:, 3])
@@ -3775,7 +3784,8 @@ class MuJoCoFlyBodyPort:
             t_ft_flx = self.muscle_torque_uNmm[:, 2]
             t_ft_ext = self.muscle_torque_uNmm[:, 3]
             ext_release = np.clip((t_ft_ext - t_ft_flx) / (np.abs(t_ft_ext) + np.abs(t_ft_flx) + 1.0), 0.0, 1.0)
-            ul_gain = np.where((ext_release > 0.15) | (forces_uN < 0.25 * self._cs_peak_force_6), 0.65, 1.35)
+            load_gate = np.clip(forces_uN / np.maximum(0.25 * self._cs_peak_force_6, 1e-6), 0.0, 1.0)
+            ul_gain = 0.65 + 0.70 * (1.0 - ext_release) * load_gate
             s_cs_comb = 0.55 * s_tr + 0.30 * s_fe + ul_gain * u_ul
             g[:, 7] = 1.95 * (s_cs_comb / (2.8 + s_cs_comb))
         else:
@@ -3807,9 +3817,36 @@ class MuJoCoFlyBodyPort:
         if eng is None or not hasattr(eng, "add_external_conductance"):
             return
 
+        eng_dev = getattr(eng, "device", None)
         if self._sn_flat_idx.size > 0:
             g_vec = delayed_g.ravel()[self._sn_flat_ch].astype(np.float32, copy=False)
-            if not self._sn_has_dups:
+            if eng_dev is not None and eng_dev.type == "cuda":
+                import torch
+                if not self._sn_has_dups:
+                    sn_idx_gpu = getattr(self, "_sn_flat_idx_gpu", None)
+                    if sn_idx_gpu is None or sn_idx_gpu.device != eng_dev:
+                        sn_idx_gpu = torch.as_tensor(self._sn_flat_idx, dtype=torch.long, device=eng_dev)
+                        self._sn_flat_idx_gpu = sn_idx_gpu
+                    if self._sn_g_cpu_t is None or self._sn_g_cpu_t.numel() != g_vec.size or self._sn_g_gpu_t is None or self._sn_g_gpu_t.device != eng_dev:
+                        self._sn_g_cpu_t = torch.zeros(g_vec.size, dtype=torch.float32, pin_memory=True)
+                        self._sn_g_gpu_t = torch.zeros(g_vec.size, dtype=torch.float32, device=eng_dev)
+                    self._sn_g_cpu_t.numpy()[:] = g_vec
+                    self._sn_g_gpu_t.copy_(self._sn_g_cpu_t, non_blocking=True)
+                    eng.add_external_conductance(sn_idx_gpu, g_exc_nS=self._sn_g_gpu_t)
+                else:
+                    sum_g = np.zeros(self._sn_uniq_idx.size, dtype=np.float32)
+                    np.add.at(sum_g, self._sn_uniq_inv, g_vec)
+                    sn_u_gpu = getattr(self, "_sn_uniq_idx_gpu", None)
+                    if sn_u_gpu is None or sn_u_gpu.device != eng_dev:
+                        sn_u_gpu = torch.as_tensor(self._sn_uniq_idx, dtype=torch.long, device=eng_dev)
+                        self._sn_uniq_idx_gpu = sn_u_gpu
+                    if self._sn_g_cpu_t is None or self._sn_g_cpu_t.numel() != sum_g.size or self._sn_g_gpu_t is None or self._sn_g_gpu_t.device != eng_dev:
+                        self._sn_g_cpu_t = torch.zeros(sum_g.size, dtype=torch.float32, pin_memory=True)
+                        self._sn_g_gpu_t = torch.zeros(sum_g.size, dtype=torch.float32, device=eng_dev)
+                    self._sn_g_cpu_t.numpy()[:] = sum_g
+                    self._sn_g_gpu_t.copy_(self._sn_g_cpu_t, non_blocking=True)
+                    eng.add_external_conductance(sn_u_gpu, g_exc_nS=self._sn_g_gpu_t)
+            elif not self._sn_has_dups:
                 eng.add_external_conductance(self._sn_flat_idx, g_exc_nS=g_vec)
             else:
                 sum_g = np.zeros(self._sn_uniq_idx.size, dtype=np.float32)
@@ -3818,7 +3855,33 @@ class MuJoCoFlyBodyPort:
 
         if self._org_sn_flat_idx.size > 0:
             go_vec = delayed_org_g[self._org_sn_flat_ch].astype(np.float32, copy=False)
-            if not self._org_sn_has_dups:
+            if eng_dev is not None and eng_dev.type == "cuda":
+                import torch
+                if not self._org_sn_has_dups:
+                    org_idx_gpu = getattr(self, "_org_sn_flat_idx_gpu", None)
+                    if org_idx_gpu is None or org_idx_gpu.device != eng_dev:
+                        org_idx_gpu = torch.as_tensor(self._org_sn_flat_idx, dtype=torch.long, device=eng_dev)
+                        self._org_sn_flat_idx_gpu = org_idx_gpu
+                    if self._org_g_cpu_t is None or self._org_g_cpu_t.numel() != go_vec.size or self._org_g_gpu_t is None or self._org_g_gpu_t.device != eng_dev:
+                        self._org_g_cpu_t = torch.zeros(go_vec.size, dtype=torch.float32, pin_memory=True)
+                        self._org_g_gpu_t = torch.zeros(go_vec.size, dtype=torch.float32, device=eng_dev)
+                    self._org_g_cpu_t.numpy()[:] = go_vec
+                    self._org_g_gpu_t.copy_(self._org_g_cpu_t, non_blocking=True)
+                    eng.add_external_conductance(org_idx_gpu, g_exc_nS=self._org_g_gpu_t)
+                else:
+                    sum_go = np.zeros(self._org_sn_uniq_idx.size, dtype=np.float32)
+                    np.add.at(sum_go, self._org_sn_uniq_inv, go_vec)
+                    org_u_gpu = getattr(self, "_org_sn_uniq_idx_gpu", None)
+                    if org_u_gpu is None or org_u_gpu.device != eng_dev:
+                        org_u_gpu = torch.as_tensor(self._org_sn_uniq_idx, dtype=torch.long, device=eng_dev)
+                        self._org_sn_uniq_idx_gpu = org_u_gpu
+                    if self._org_g_cpu_t is None or self._org_g_cpu_t.numel() != sum_go.size or self._org_g_gpu_t is None or self._org_g_gpu_t.device != eng_dev:
+                        self._org_g_cpu_t = torch.zeros(sum_go.size, dtype=torch.float32, pin_memory=True)
+                        self._org_g_gpu_t = torch.zeros(sum_go.size, dtype=torch.float32, device=eng_dev)
+                    self._org_g_cpu_t.numpy()[:] = sum_go
+                    self._org_g_gpu_t.copy_(self._org_g_cpu_t, non_blocking=True)
+                    eng.add_external_conductance(org_u_gpu, g_exc_nS=self._org_g_gpu_t)
+            elif not self._org_sn_has_dups:
                 eng.add_external_conductance(self._org_sn_flat_idx, g_exc_nS=go_vec)
             else:
                 sum_go = np.zeros(self._org_sn_uniq_idx.size, dtype=np.float32)
@@ -4066,6 +4129,7 @@ class MuJoCoFlyBodyPort:
         octopamine: float | None = None,
         mn_spikes: Any | None = None,
         inject_proprioception: bool = True,
+        build_output: bool = True,
     ) -> MotorOutput:
         """Advance 3D MuJoCo body, 3-tier NMJ, and closed-loop 10-ch proprioception by 1 ms."""
         oa_base = self.octopamine if octopamine is None else float(np.clip(octopamine, 0.0, 1.0))
@@ -4195,7 +4259,8 @@ class MuJoCoFlyBodyPort:
         if inject_proprioception:
             self._inject_delayed_proprioception(engine)
         self._update_aux_and_custom_channels(spikes_1d)
-        self._last_output = self._build_motor_output()
+        if build_output:
+            self._last_output = self._build_motor_output()
         return self._last_output
 
     def step(
@@ -4207,11 +4272,13 @@ class MuJoCoFlyBodyPort:
         octopamine: float | None = None,
         mn_spikes: Any | None = None,
         inject_proprioception: bool = True,
+        build_output: bool = True,
     ) -> MotorOutput:
         """Step 1 ms (or T ms if given 2D `(T, N)` spike window or `dt_ms > 1`)."""
         if spikes is not None and getattr(spikes, "ndim", 0) == 2:
             out = self._last_output
             mn_is_2d = mn_spikes is not None and getattr(mn_spikes, "ndim", 0) == 2
+            t_last = spikes.shape[0] - 1
             for t in range(spikes.shape[0]):
                 mn_t = mn_spikes[t] if mn_is_2d else (mn_spikes if t == 0 else None)
                 out = self.step_1ms(
@@ -4220,17 +4287,19 @@ class MuJoCoFlyBodyPort:
                     octopamine=octopamine,
                     mn_spikes=mn_t,
                     inject_proprioception=inject_proprioception,
+                    build_output=(build_output and (t == t_last)),
                 )
             return out
         n_steps = max(1, int(round(dt_ms)))
         out = self._last_output
-        for _ in range(n_steps):
+        for t in range(n_steps):
             out = self.step_1ms(
                 spikes,
                 engine=engine,
                 octopamine=octopamine,
                 mn_spikes=mn_spikes,
                 inject_proprioception=inject_proprioception,
+                build_output=(build_output and (t == n_steps - 1)),
             )
         return out
 

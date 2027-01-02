@@ -342,8 +342,8 @@ def _subms_hh_tree_loop_impl(
     q_cal_cdi_1ms: float,
     q_ih_s: float,
     q_bk_s: float,
-    q_dsk_s: float,
-    q_kcnq_s: float,
+    q_dsk_s: torch.Tensor,
+    q_kcnq_s: torch.Tensor,
     q_shk_m_s: float,
     q_shk_h_s: float,
     q_cal_ax_s: float,
@@ -1360,6 +1360,8 @@ class SubMsHHEphapticSolver:
         self._cg_g_dsk_ca = torch.zeros((n, 1), dtype=torch.float32, device=dev)
         self._cg_gi_bg_eff = torch.zeros((n, 1), dtype=torch.float32, device=dev)
         self._cg_q_gaba_s = torch.zeros((n, 1), dtype=torch.float32, device=dev)
+        self._cg_q_dsk_s = torch.zeros((n, 1), dtype=torch.float32, device=dev)
+        self._cg_q_kcnq_s = torch.zeros((n, 1), dtype=torch.float32, device=dev)
         self._cg_acc_i_ca_d = torch.zeros((n, 1), dtype=torch.float32, device=dev)
         self._cg_acc_i_nat_s = torch.zeros((n, 1), dtype=torch.float32, device=dev)
         self._cg_acc_i_nap_s = torch.zeros((n, 1), dtype=torch.float32, device=dev)
@@ -1404,9 +1406,10 @@ class SubMsHHEphapticSolver:
         self._cg_tree_b = b
 
     def _refresh_para_isoform_vectors(self, eng: MaleCNSEngine) -> None:
-        """Sync homeostatic `s_para` and TTX `pharm_para_avail` cleanly without double-counting `para_dv_m_mv`."""
+        """Sync homeostatic `s_para`, operant `_op_vth_shift`, and TTX `pharm_para_avail` cleanly."""
         p = self.params
-        v_th_no_iso = eng._v_th_base - 4.2 * torch.log(torch.clamp(eng.s_para, 0.50, 2.00))
+        op_sh = eng._op_vth_shift if hasattr(eng, "_op_vth_shift") else 0.0
+        v_th_no_iso = eng._v_th_base - 4.2 * torch.log(torch.clamp(eng.s_para, 0.50, 2.00)) + op_sh
         self._v_shift.copy_(
             torch.where(eng.is_spiking_bool, (v_th_no_iso - (-45.0)).clamp(-8.0, 8.0), torch.zeros_like(v_th_no_iso))
         )
@@ -1507,8 +1510,16 @@ class SubMsHHEphapticSolver:
             q_cal_cdi_s = self.q_cal_cdi_sub ** q10
             q_ih_s = self.q_ih_sub ** q10
             q_bk_s = self.q_bk_sub ** q10
-            q_dsk_s = self.q_dsk_sub ** q10
-            q_kcnq_s = self.q_kcnq_sub ** q10
+            if hasattr(eng, "_tau_dsk_vec"):
+                torch.clamp_min(eng._tau_dsk_vec, 1.0, out=self._cg_q_dsk_s)
+                self._cg_q_dsk_s.reciprocal_().mul_(-(self.dt_sub_ms * q10)).exp_()
+            else:
+                self._cg_q_dsk_s.fill_(self.q_dsk_sub ** q10)
+            if hasattr(eng, "_tau_kcnq_vec"):
+                torch.clamp_min(eng._tau_kcnq_vec, 1.0, out=self._cg_q_kcnq_s)
+                self._cg_q_kcnq_s.reciprocal_().mul_(-(self.dt_sub_ms * q10)).exp_()
+            else:
+                self._cg_q_kcnq_s.fill_(self.q_kcnq_sub ** q10)
             q_shk_m_s = self.q_shk_m_sub ** q10
             q_shk_h_s = self.q_shk_h_sub ** q10
             q_cal_ax_s = self.q_cal_ax_sub ** q10
@@ -1529,8 +1540,16 @@ class SubMsHHEphapticSolver:
             q_cal_cdi_s = self.q_cal_cdi_sub
             q_ih_s = self.q_ih_sub
             q_bk_s = self.q_bk_sub
-            q_dsk_s = self.q_dsk_sub
-            q_kcnq_s = self.q_kcnq_sub
+            if hasattr(eng, "_tau_dsk_vec"):
+                torch.clamp_min(eng._tau_dsk_vec, 1.0, out=self._cg_q_dsk_s)
+                self._cg_q_dsk_s.reciprocal_().mul_(-self.dt_sub_ms).exp_()
+            else:
+                self._cg_q_dsk_s.fill_(self.q_dsk_sub)
+            if hasattr(eng, "_tau_kcnq_vec"):
+                torch.clamp_min(eng._tau_kcnq_vec, 1.0, out=self._cg_q_kcnq_s)
+                self._cg_q_kcnq_s.reciprocal_().mul_(-self.dt_sub_ms).exp_()
+            else:
+                self._cg_q_kcnq_s.fill_(self.q_kcnq_sub)
             q_shk_m_s = self.q_shk_m_sub
             q_shk_h_s = self.q_shk_h_sub
             q_cal_ax_s = self.q_cal_ax_sub
@@ -2116,8 +2135,8 @@ class SubMsHHEphapticSolver:
             q_cal_cdi_1ms,
             q_ih_s,
             q_bk_s,
-            q_dsk_s,
-            q_kcnq_s,
+            self._cg_q_dsk_s,
+            self._cg_q_kcnq_s,
             q_shk_m_s,
             q_shk_h_s,
             q_cal_ax_s,
@@ -2382,7 +2401,8 @@ class SubMsHHEphapticSolver:
         if eng.enable_stp:
             eng.x_stp.sub_(1.0).mul_(eng.q_rec_stp).add_(1.0)
             eng.u_stp.sub_(eng.u_stp_0).mul_(eng.q_fac_stp).add_(eng.u_stp_0)
-            x_eff = eng.stp_x_floor + (1.0 - eng.stp_x_floor) * eng.x_stp
+            xf_v = eng._stp_x_floor_vec if hasattr(eng, "_stp_x_floor_vec") else eng.stp_x_floor
+            x_eff = xf_v + (1.0 - xf_v) * eng.x_stp
             p_rel_pre = eng.u_stp * x_eff
             sp_eff = self._sp_1ms_f * self._ap_ca_factor_col * (p_rel_pre * eng.inv_u_stp_0)
             u_plus = torch.where(
@@ -2402,7 +2422,8 @@ class SubMsHHEphapticSolver:
 
         g_cat_end = (float(eng.pharm_cav3_avail) * eng.gbar_cat) * (eng.m_cat * eng.m_cat) * eng.h_cat
         i_cat_pA = g_cat_end * torch.clamp(eng.e_ca - eng._v_d, min=0.0)
-        r_cat_burst = eng.cat_rel_gain * torch.clamp((i_cat_pA - 6.0) * 0.035, min=0.0, max=1.5)
+        cr_v = eng._cat_rel_gain_vec if hasattr(eng, "_cat_rel_gain_vec") else eng.cat_rel_gain
+        r_cat_burst = cr_v * torch.clamp((i_cat_pA - 6.0) * 0.035, min=0.0, max=1.5)
 
         cc_rel = float(getattr(eng, "chill_coma_paralysis", 0.0))
         eff_ca_rel = float(eng.pharm_ca_rel_avail) * ((1.0 - 0.70 * cc_rel) if cc_rel > 0.05 else 1.0)

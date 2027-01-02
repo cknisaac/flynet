@@ -223,6 +223,8 @@ def main() -> None:
             total_reward += reward
             last_res = res
             if terminated or truncated:
+                if prev_reward != 0.0:
+                    _, last_res = adapter.act(obs, reward=prev_reward)
                 break
 
         t = last_res.telemetry if last_res is not None else None
@@ -236,9 +238,10 @@ def main() -> None:
             f"PAM={pam_val:.3f} PPL1={ppl1_val:.3f} Orb2={orb2_val:.4f}"
         )
 
-        # Offline dark rest between episodes consolidates Mushroom Body LTM
+        # Offline dark rest between episodes consolidates Mushroom Body LTM, then reset episode traces
         if ep < args.episodes:
             fly.rest(seconds=1.0)
+            fly.reset(reset_plasticity_weights=False)
 
     print("\nFinished! Swap FlyDodgerEnv for any Gymnasium env (Atari, MuJoCo, custom 3D) using the same adapter.")
 

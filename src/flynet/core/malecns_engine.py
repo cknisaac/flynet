@@ -708,8 +708,8 @@ class MaleCNSEngine:
         seed: int | None = None,
         individual_seed: int | None = None,
         individuality_config: IndividualityConfig | Mapping[str, Any] | None = None,
-        enable_bilateral_em_completeness_scaling: bool = True,
-        enable_intrinsic_cell_diversity: bool = True,
+        enable_bilateral_em_completeness_scaling: bool | None = None,
+        enable_intrinsic_cell_diversity: bool | None = None,
         force_rebuild: bool = False,
     ) -> None:
         cfg = config or FlyConfig()
@@ -751,8 +751,17 @@ class MaleCNSEngine:
         self.ou_noise_scale = float(cfg.ou_noise_scale if ou_noise_scale is None else ou_noise_scale)
         self.enable_siz_homeostasis = bool(enable_siz_homeostasis)
         self.enable_nmda = bool(enable_nmda)
-        self.enable_bilateral_em_completeness_scaling = bool(enable_bilateral_em_completeness_scaling)
-        self.enable_intrinsic_cell_diversity = bool(enable_intrinsic_cell_diversity)
+        self.enable_bilateral_em_completeness_scaling = bool(
+            getattr(cfg, "enable_bilateral_em_completeness_scaling", True)
+            if enable_bilateral_em_completeness_scaling is None
+            else enable_bilateral_em_completeness_scaling
+        )
+        self.enable_intrinsic_cell_diversity = bool(
+            getattr(cfg, "enable_intrinsic_cell_diversity", True)
+            if enable_intrinsic_cell_diversity is None
+            else enable_intrinsic_cell_diversity
+        )
+        self._siz_frozen: bool = False
         self.seed = int(cfg.seed if seed is None else seed)
         self.gen = torch.Generator(device=self.device)
 
@@ -1164,11 +1173,24 @@ class MaleCNSEngine:
         self._tau_fac_base = _col("tau_fac_stp", 0.0)
         self.has_fac_stp = self._tau_fac_base > 0.5
 
-        # v1.5.3: Bilateral EM proofreading completeness scaling (T1_R deficit) & intrinsic motor-circuit diversity.
-        # Applied strictly on engine-owned buffers — NEVER mutates `tables_np` or changes CACHE_SCHEMA_VERSION.
+        # v1.5.3+: Bilateral EM proofreading completeness scaling (T1_R deficit) & intrinsic motor-circuit diversity.
+        # Pre-allocate kinetic decay tensors once so temperature/reset updates are strictly in-place (CUDAGraph-safe!).
+        self.q_gaba_vec = torch.exp(-dt / self.tau_gaba_vec)
+        self.q_rec_stp = torch.exp(-dt / self._tau_rec_base)
+        self.q_fac_stp = torch.where(
+            self.has_fac_stp,
+            torch.exp(-dt / torch.clamp(self._tau_fac_base, min=1.0)),
+            torch.zeros_like(self._tau_fac_base),
+        )
+        self._q_dn_lat_girk: float = math.exp(-self.dt_ms / 22.0)
+        self._homeo_upper_only_mask: torch.Tensor = torch.from_numpy(
+            np.isin(np.asarray(t.get("family_id", np.zeros(n, dtype=np.int32)), dtype=np.int32), [8, 15, 16, 17, 18, 19, 21])
+        ).to(device=dev, dtype=torch.bool).unsqueeze(1)
         self._apply_bilateral_em_completeness_scaling(t)
         self._apply_intrinsic_cell_diversity(t)
+        self._rebuild_nmda_csr(t)
         self._recompute_kinetic_decays()
+        self._has_resting_graded: bool = False
 
         # 7. Wireless GPCR pools (incl. FB_DAN & Tyramine)
         def _lidx(k: str) -> torch.Tensor:
@@ -1374,6 +1396,11 @@ class MaleCNSEngine:
         dev = self.device
         tau_nmda_ms = float(self.params.get("tau_nmda_ms", 35.0))
         tau_ach_ms = max(1e-6, float(self.params.get("tau_ach_ms", 2.5)))
+        w_vals_live = (
+            self.w_tri_gpu.values().detach().cpu().numpy().astype(np.float32, copy=False)
+            if hasattr(self, "w_tri_gpu") and isinstance(self.w_tri_gpu, torch.Tensor)
+            else np.asarray(t["w_tri_data"], dtype=np.float32)
+        )
         cap_new = float(self.params.get("nmda_cap_rel", 2.2)) * (self.g_ld + self.g_c)
         if hasattr(self, "_g_nmda_cap") and self._g_nmda_cap.shape == cap_new.shape:
             self._g_nmda_cap.copy_(cap_new)
@@ -1401,7 +1428,7 @@ class MaleCNSEngine:
         if nnz_b0 > 0:
             b0_rows = np.repeat(np.arange(n, dtype=np.int32), np.diff(indptr_b0))
             b0_cols = t["w_tri_indices"][:nnz_b0].astype(np.int32)
-            b0_vals = t["w_tri_data"][:nnz_b0].astype(np.float32)
+            b0_vals = w_vals_live[:nnz_b0]
             b0_pre = b0_cols % n
             m_nmda_b0 = is_glu_pre_np[b0_pre] & (f_eglu_np[b0_rows] > 1e-3) & (alpha_nmda_np[b0_rows] > 1e-4)
             if np.any(m_nmda_b0):
@@ -1418,7 +1445,7 @@ class MaleCNSEngine:
         if b2_end > b2_off:
             b2_rows = np.repeat(np.arange(n, dtype=np.int32), np.diff(indptr_b2))
             b2_cols = t["w_tri_indices"][b2_off:b2_end].astype(np.int32)
-            b2_vals = t["w_tri_data"][b2_off:b2_end].astype(np.float32)
+            b2_vals = w_vals_live[b2_off:b2_end]
             b2_pre = b2_cols % n
             m_nmda_b2 = is_glu_pre_np[b2_pre] & (f_eglu_np[b2_rows] <= 1e-3) & (alpha_nmda_np[b2_rows] > 1e-4)
             if np.any(m_nmda_b2):
@@ -1464,7 +1491,7 @@ class MaleCNSEngine:
         self.gamma_ach_slow = (1.0 - self.q_ach_slow) / max(1e-9, 1.0 - self.q_ach)
         self.gamma_fs = (1.0 - self.q_ach_slow) / max(1e-9, 1.0 - self.q_ach_fast)
         self.q_gaba = math.exp(-dt_eff / float(p["tau_gaba_ms"]))
-        self.q_gaba_vec = torch.exp(-dt_eff / self.tau_gaba_vec)
+        self.q_gaba_vec.copy_(torch.exp(-dt_eff / self.tau_gaba_vec))
         self.q_ort = math.exp(-dt_eff / float(p.get("tau_ort_ms", 1.6)))
         self.ort_charge_ratio = (1.0 - self.q_ort) / max(1e-9, 1.0 - self.q_gaba)
         self.q_glucl = math.exp(-dt_eff / float(p["tau_glucl_ms"]))
@@ -1510,18 +1537,35 @@ class MaleCNSEngine:
         self.q_da_ppl2 = math.exp(-dt_eff / float(p["tau_da_ppl2_ms"]))
         self.q_tyr = math.exp(-dt_eff / float(p.get("tau_tyr_ms", 400.0)))
 
-        self.q_rec_stp = torch.exp(-dt_eff / self._tau_rec_base)
-        self.q_fac_stp = torch.where(
-            self.has_fac_stp,
-            torch.exp(-dt_eff / torch.clamp(self._tau_fac_base, min=1.0)),
-            torch.zeros_like(self._tau_fac_base),
+        self.q_rec_stp.copy_(torch.exp(-dt_eff / self._tau_rec_base))
+        self.q_fac_stp.copy_(
+            torch.where(
+                self.has_fac_stp,
+                torch.exp(-dt_eff / torch.clamp(self._tau_fac_base, min=1.0)),
+                torch.zeros_like(self._tau_fac_base),
+            )
         )
+        self._q_dn_lat_girk = math.exp(-dt_eff / 22.0)
+        if hasattr(self, "ou_drift_e") and hasattr(self, "g_ld"):
+            self.q_bg = math.exp(-dt_eff / float(p["tau_bg_ms"]))
+            ou_s = self.ou_noise_scale if self.enable_ou_noise else 0.0
+            ou_diff = math.sqrt(max(0.0, 1.0 - self.q_bg * self.q_bg))
+            self.ou_drift_e.copy_(self.g_ld * (float(p["ou_mu_e_rel"]) * (1.0 - self.q_bg) * ou_s))
+            self.ou_std_e.copy_(self.g_ld * (float(p["ou_sigma_e_rel"]) * ou_diff * ou_s))
+            self.ou_drift_i.copy_(self.g_ld * (float(p["ou_mu_i_rel"]) * (1.0 - self.q_bg) * ou_s))
+            self.ou_std_i.copy_(self.g_ld * (float(p["ou_sigma_i_rel"]) * ou_diff * ou_s))
         self.nernst_rtf = 25.52 * ((273.15 + self.body_temp_c) / 296.15)
 
-    def set_body_temperature_c(self, temp_c: float, *, force: bool = False) -> None:
+    def set_body_temperature_c(
+        self,
+        temp_c: float,
+        *,
+        force: bool = False,
+        hysteresis_c: float = 0.05,
+    ) -> None:
         """Update ectotherm body temperature (`Q10 ~ 2.2` channel/synapse kinetics, `Q10 ~ 2.6` Na+/K+ pump)."""
         t_clamped = max(0.0, min(45.0, float(temp_c)))
-        if (not force) and abs(t_clamped - self.body_temp_c) < 0.05:
+        if (not force) and abs(t_clamped - self.body_temp_c) < float(hysteresis_c):
             return
         self.body_temp_c = t_clamped
         t_ref = float(self.params.get("temp_ref_c", 23.0))
@@ -1713,7 +1757,17 @@ class MaleCNSEngine:
         self._cg_map: dict[tuple[bool, bool, bool], torch.cuda.CUDAGraph] = {}
         self._cg_failed: bool = False
         self._cg_scalars: torch.Tensor = torch.zeros(7, dtype=torch.float32, device=dev)
-        self._cg_scalars_cpu: torch.Tensor = torch.zeros(7, dtype=torch.float32)
+        self._cg_scalars_cpu: torch.Tensor = (
+            torch.zeros(7, dtype=torch.float32, pin_memory=True)
+            if dev.type == "cuda"
+            else torch.zeros(7, dtype=torch.float32)
+        )
+        r_init_chk = torch.where(
+            self.is_graded_bool,
+            self.grade_gain * (torch.sigmoid((self.e_l - self.grade_v_half) * self.grade_inv_k) - self.grade_r_rest).clamp_min(0.0),
+            torch.zeros_like(self.e_l),
+        )
+        self._has_resting_graded = bool(float(r_init_chk.max().item()) > 0.0)
 
     # -----------------------------------------------------------------------
     # Public Organ, Retinotopy, Glomerulus, Motor & Sensory Query API
@@ -2050,7 +2104,13 @@ class MaleCNSEngine:
     # Core 1.0 ms Unipolar 3-Compartment Biophysical Stepper
     # -----------------------------------------------------------------------
     @torch.no_grad()
-    def reset_state(self, seed: int | None = None, *, reseed_rng: bool = True) -> None:
+    def reset_state(
+        self,
+        seed: int | None = None,
+        *,
+        reseed_rng: bool = True,
+        reset_homeostasis: bool = True,
+    ) -> None:
         if seed is not None:
             self.seed = int(seed)
             self.gen.manual_seed(self.seed)
@@ -2140,13 +2200,14 @@ class MaleCNSEngine:
         self._tree_d_gaba.zero_()
         self._tree_d_glucl.zero_()
         self._feco_hook_efference_shunt.zero_()
-        self.r_homeo_hz.copy_(self.homeo_target_hz)
-        self.s_para.fill_(1.0)
-        self.s_siz.fill_(1.0)
-        self.s_exon_l.copy_(self._s_exon_l_base)
         self._homeo_sp_acc.zero_()
         self._op_vth_shift.zero_()
         self._homeo_step_mod = 0
+        if reset_homeostasis:
+            self.r_homeo_hz.copy_(self.homeo_target_hz)
+            self.s_para.fill_(1.0)
+            self.s_siz.fill_(1.0)
+            self.s_exon_l.copy_(self._s_exon_l_base)
         self._apply_siz_homeostasis_scales()
 
         # Pre-seed resting tonic graded release (L1/L2/L3/Mi9/Dm9 in full_malecns)
@@ -2159,7 +2220,7 @@ class MaleCNSEngine:
         self._last_spikes_col.zero_()
         for b in range(self.n_delay_bins):
             self.sp_stack[b * self.num_neurons : (b + 1) * self.num_neurons].copy_(r_init)
-        if float(r_init.max().item()) > 0.0:
+        if self._has_resting_graded:
             tri0 = torch.sparse.mm(self.w_tri_gpu, self.sp_stack)
             n = self.num_neurons
             inv_1_q_ach = 1.0 / max(1e-6, 1.0 - self.q_ach)
@@ -2199,7 +2260,7 @@ class MaleCNSEngine:
         self._dn_lat_girk.zero_()
         self.chill_coma_paralysis = 0.0
         self._locomotor_speed_mm_s = 0.0
-        self.set_body_temperature_c(float(self.params.get("temp_ref_c", 23.0)), force=True)
+        self.set_body_temperature_c(float(self.params.get("temp_ref_c", 23.0)), force=False, hysteresis_c=1e-5)
 
         self.sp_cnt.zero_()
         self.sim_time_ms = 0.0
@@ -2512,7 +2573,7 @@ class MaleCNSEngine:
     @torch.no_grad()
     def step_siz_homeostasis(self, dt_h_s: float = 0.050, inst_rate_hz: torch.Tensor | None = None) -> None:
         """Update Pumilio -> Para (`s_para`), Pasilla Exon-K/L (`s_exon_l`), & Cdk5 distal SIZ (`s_siz` -> `g_c`)."""
-        if not self.enable_siz_homeostasis or dt_h_s <= 0.0:
+        if not self.enable_siz_homeostasis or self._siz_frozen or dt_h_s <= 0.0:
             return
         tau_h = max(0.05, float(self.params.get("tau_siz_homeo_s", 20.0)))
         q_h = math.exp(-dt_h_s / tau_h)
@@ -2528,6 +2589,11 @@ class MaleCNSEngine:
             1.0,
         )
         err = torch.where(active_m & (err.abs() > 0.12), err, torch.zeros_like(err))
+        # Upper-only deadband on phasic/sparse motor, DN, sensory & KC families (and any neuron with
+        # active operant _op_vth_shift) so quiet circuits never upscale into runaway hyperexcitability
+        # and Pumilio homeostasis never cancels operant FoxP/aPKC threshold plasticity!
+        upper_only = self._homeo_upper_only_mask | (self._op_vth_shift.abs() > 1e-4)
+        err = torch.where(upper_only, torch.minimum(err, torch.zeros_like(err)), err)
         k_pum = float(self.params.get("k_pumilio_s", 0.025))
         k_cdk5 = float(self.params.get("k_cdk5_s", 0.015))
         k_pasilla = float(self.params.get("k_pasilla_s", 0.012))
@@ -3628,6 +3694,13 @@ class MaleCNSEngine:
             [float(self.chill_coma_paralysis), float(self._locomotor_speed_mm_s)],
             dtype=torch.float64,
         )
+        tensors["_engine_v153_flags_t"] = torch.tensor(
+            [
+                1 if self.enable_bilateral_em_completeness_scaling else 0,
+                1 if self.enable_intrinsic_cell_diversity else 0,
+            ],
+            dtype=torch.int8,
+        )
         return {
             "preset": self.preset,
             "num_neurons": self.num_neurons,
@@ -3657,7 +3730,7 @@ class MaleCNSEngine:
 
         tensors = state["tensors"]
         for k, val in tensors.items():
-            if k in ("_ext_flags_t", "_homeo_step_mod_t", "_w4_scalars_t"):
+            if k in ("_ext_flags_t", "_homeo_step_mod_t", "_w4_scalars_t", "_engine_v153_flags_t"):
                 continue
             if hasattr(self, k):
                 dst_t = getattr(self, k)
@@ -3708,6 +3781,11 @@ class MaleCNSEngine:
             self._homeo_step_mod = int(tensors["_homeo_step_mod_t"].reshape(-1)[0].item())
         else:
             self._homeo_step_mod = int(state.get("homeo_step_mod", 0))
+        if "_engine_v153_flags_t" in tensors:
+            ef = tensors["_engine_v153_flags_t"].reshape(-1).tolist()
+            if len(ef) >= 2:
+                self.enable_bilateral_em_completeness_scaling = bool(ef[0] != 0)
+                self.enable_intrinsic_cell_diversity = bool(ef[1] != 0)
         self._apply_siz_homeostasis_scales()
 
         if self.km_csr_pos.numel() > 0 and "w_tri_km_vals" in state:

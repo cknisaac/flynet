@@ -842,9 +842,10 @@ class GliaMetabolismSleepEngine:
         self._zero_16 = torch.zeros(NUM_GLIAL_REGIONS, dtype=torch.float32, device=dev)
         self._sandman_sleep_cap = torch.tensor([0.12], dtype=torch.float32, device=dev)
         # Preallocated H2D parameter vectors + optional Win32-safe CUDA Graph slots
-        self._glia_pre_in_cpu = torch.zeros(20, dtype=torch.float32)
+        _pin = dev.type == "cuda"
+        self._glia_pre_in_cpu = torch.zeros(20, dtype=torch.float32, pin_memory=_pin)
         self._glia_pre_in_gpu = torch.zeros(20, dtype=torch.float32, device=dev)
-        self._glia_post_in_cpu = torch.zeros(16, dtype=torch.float32)
+        self._glia_post_in_cpu = torch.zeros(16, dtype=torch.float32, pin_memory=_pin)
         self._glia_post_in_gpu = torch.zeros(16, dtype=torch.float32, device=dev)
         self._cg_pre: Any = None
         self._cg_post: Any = None
@@ -852,7 +853,7 @@ class GliaMetabolismSleepEngine:
         self._cg_eng: Any = None
         self._cg_disabled: bool = dev.type != "cuda"
         self._i_total_pA = torch.zeros(n, dtype=torch.float32, device=dev)
-        self._cg_full_scalars_cpu = torch.zeros(9, dtype=torch.float32)
+        self._cg_full_scalars_cpu = torch.zeros(9, dtype=torch.float32, pin_memory=_pin)
         self._cg_full_scalars_gpu = torch.zeros(9, dtype=torch.float32, device=dev)
 
         self.reset_state()
@@ -1861,6 +1862,7 @@ class GliaMetabolismSleepEngine:
         return ok
 
     @torch.no_grad()
+    @torch.no_grad()
     def step_1ms(
         self,
         engine: MaleCNSEngine | None = None,
@@ -1902,7 +1904,16 @@ class GliaMetabolismSleepEngine:
         # Autonomous hysteretic wake <-> sleep state machine (zero extra CUDA syncs: 1 packed 3-float read / sync_interval_ms!)
         step_idx = int(round(self._sim_time_ms / max(dt_ms, 1e-6)))
         s_int = max(1, int(sync_interval_ms))
-        if self.device.type == "cpu" or (step_idx % s_int) == 0:
+        enter_sp_eff_est = max(0.25, float(p["auto_sleep_enter_sp"]) - 0.50 * nemuri_v)
+        awake_far = (
+            (not is_sleeping)
+            and (not self._cached_auto_sleep)
+            and (nemuri_v < 0.25)
+            and (self._cached_sp_val < enter_sp_eff_est - 0.05)
+        )
+        eff_sync_int = max(s_int, 250) if awake_far else s_int
+        need_sync = (self.device.type == "cpu") or (step_idx > 0 and (step_idx % eff_sync_int) == 0)
+        if need_sync:
             sync_vals = (
                 torch.stack((self._sleep_pressure[0], self._er5_aux_t[2], self._er5_aux_t[3]))
                 .detach()

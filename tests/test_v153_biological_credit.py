@@ -165,6 +165,10 @@ def test_multihop_and_gaba_disinhibition_recruits_sparse_t1r_within_caps() -> No
     pan.lal_z_act.fill_(0.50)
     pan.lal_relay_e_pre.fill_(25.0)
     pan.vnc_r_pre.fill_(25.0)
+    pan.op_e_post.fill_(25.0)
+    pan.op_reaff_post.fill_(0.25)
+    pan.op_e_mn.fill_(25.0)
+    pan.op_reaff_mn.fill_(0.25)
     pan.lal_inh_e_pre.fill_(25.0)
     pan.op_inh_e_pre.fill_(25.0)
     pan._leg_tarsal_sw_6.zero_()
@@ -327,7 +331,7 @@ def test_v153_checkpoint_zero_reload_drift(tmp_path: Path) -> None:
     """Exact 0.0 allow_pickle=False .npz round-trip across all v1.5.3 buffers + legacy v1.5.2 backward compatibility."""
     fly = FlyNet(preset="lite_6k", body="dn_direct", device="cpu", seed=17)
     try:
-        assert flynet.__version__ == "1.5.3"
+        assert flynet.__version__ == "1.6.0"
         pan = fly.pan_plasticity
         assert pan is not None
         pan.enable_lal_dn_plasticity = True
@@ -353,7 +357,7 @@ def test_v153_checkpoint_zero_reload_drift(tmp_path: Path) -> None:
         ckpt_p = tmp_path / "fly_v153.npz"
         fly.save(ckpt_p)
         with np.load(ckpt_p, allow_pickle=False) as z:
-            assert str(z["meta__flynet_version"][0]) == "1.5.3"
+            assert str(z["meta__flynet_version"][0]) == "1.6.0"
             assert len(z["pan_m__edge_counts"]) == 6
 
         ref_w = fly.engine.w_tri_gpu.values().clone()

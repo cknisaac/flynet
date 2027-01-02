@@ -183,9 +183,18 @@ def _wind_to_head_frame(
 def _compute_visual_contrast(vision: np.ndarray | torch.Tensor) -> float:
     """Compute normalized `[0, 1]` spatial visual contrast of a vision frame for CX cue weighting."""
     if isinstance(vision, torch.Tensor):
-        im = vision.detach().cpu().numpy()
-    else:
-        im = np.asarray(vision)
+        if vision.numel() == 0:
+            return 0.0
+        im_t = vision.detach()
+        im_t = (im_t.to(dtype=torch.float32) / 255.0) if (not im_t.is_floating_point()) else im_t.to(dtype=torch.float32)
+        im_t = torch.nan_to_num(im_t, nan=0.0, posinf=1.0, neginf=0.0).clamp_(0.0, 1.0)
+        if im_t.ndim == 3:
+            if im_t.shape[-1] in (1, 3, 4):
+                im_t = im_t.mean(dim=-1)
+            elif im_t.shape[0] in (1, 3, 4):
+                im_t = im_t.mean(dim=0)
+        return float(max(0.0, min(1.0, float(im_t.std(unbiased=False).item()) * 3.5)))
+    im = np.asarray(vision)
     if im.size == 0:
         return 0.0
     im_f = (im.astype(np.float32) / 255.0) if np.issubdtype(im.dtype, np.integer) else im.astype(np.float32)
@@ -417,9 +426,13 @@ class FlyNet:
         individuality_config: IndividualityConfig | Mapping[str, Any] | None = None,
         enable_spatial_neuromod: bool | None = None,
         spatial_neuromod_config: SpatialNeuromodConfig | Mapping[str, Any] | None = None,
-        enable_lal_dn_plasticity: bool = False,
-        enable_opponent_z_wait: bool = False,
-        exploration_babble_ns: float = 0.0,
+        enable_lal_dn_plasticity: bool | None = None,
+        enable_opponent_z_wait: bool | None = None,
+        exploration_babble_ns: float | None = None,
+        enable_multihop_and_disinh_plasticity: bool | None = None,
+        enable_structural_brp_plasticity: bool | None = None,
+        enable_bilateral_em_completeness_scaling: bool | None = None,
+        enable_intrinsic_cell_diversity: bool | None = None,
         seed: int | None = None,
         data_dir: Path | str | None = None,
     ) -> None:
@@ -458,6 +471,13 @@ class FlyNet:
             ("individuality_config", individuality_config),
             ("enable_spatial_neuromod", enable_spatial_neuromod),
             ("spatial_neuromod_config", spatial_neuromod_config),
+            ("enable_lal_dn_plasticity", enable_lal_dn_plasticity),
+            ("enable_opponent_z_wait", enable_opponent_z_wait),
+            ("exploration_babble_ns", exploration_babble_ns),
+            ("enable_multihop_and_disinh_plasticity", enable_multihop_and_disinh_plasticity),
+            ("enable_structural_brp_plasticity", enable_structural_brp_plasticity),
+            ("enable_bilateral_em_completeness_scaling", enable_bilateral_em_completeness_scaling),
+            ("enable_intrinsic_cell_diversity", enable_intrinsic_cell_diversity),
             ("seed", seed),
             ("data_dir", data_dir),
         ):
@@ -479,6 +499,8 @@ class FlyNet:
             quantal_tbar_mode=self.config.quantal_tbar_mode,
             individual_seed=self.config.individual_seed,
             individuality_config=self.config.individuality_config,
+            enable_bilateral_em_completeness_scaling=self.config.enable_bilateral_em_completeness_scaling,
+            enable_intrinsic_cell_diversity=self.config.enable_intrinsic_cell_diversity,
         )
 
         # 2. 5-Zone Mushroom Body Plasticity + Pan-CNS (CX/AL/VNC) Plasticity
@@ -493,9 +515,11 @@ class FlyNet:
             else None
         )
         if self.pan_plasticity is not None:
-            self.pan_plasticity.enable_lal_dn_plasticity = bool(enable_lal_dn_plasticity)
-            self.pan_plasticity.enable_opponent_z_wait = bool(enable_opponent_z_wait)
-            self.pan_plasticity.exploration_babble_ns = max(0.0, float(exploration_babble_ns))
+            self.pan_plasticity.enable_lal_dn_plasticity = bool(self.config.enable_lal_dn_plasticity)
+            self.pan_plasticity.enable_opponent_z_wait = bool(self.config.enable_opponent_z_wait)
+            self.pan_plasticity.exploration_babble_ns = max(0.0, float(self.config.exploration_babble_ns))
+            self.pan_plasticity.enable_multihop_and_disinh_plasticity = bool(self.config.enable_multihop_and_disinh_plasticity)
+            self.pan_plasticity.enable_structural_brp_plasticity = bool(self.config.enable_structural_brp_plasticity)
         self.freeze_plasticity(not self.config.plasticity)
 
         # 3. 16-Region 4-Subtype Glia/[K+]_o/ATP/Sleep + 2-Level 8-Branch 3D Dendrites + Viscera/Circadian + 32 Peptides
@@ -620,6 +644,10 @@ class FlyNet:
         }
         self._dn_telemetry_names: tuple[str, ...] = tuple(self._dn_telemetry_groups.keys())
         self._last_oa_vuma1_f: float = 0.0
+        self._cached_atp_g_t: torch.Tensor = torch.ones((), dtype=torch.float32, device=self.engine.device)
+        self._cached_atp_g_f: float = 1.0
+        self._shy_acc_dt_s: float = 0.0
+        self._shy_last_dp: float = 0.0
 
     @property
     def preset(self) -> PresetName:
@@ -662,12 +690,21 @@ class FlyNet:
         )
 
     def freeze_plasticity(self, frozen: bool = True) -> None:
-        """Freeze (`True`) or unfreeze (`False`) all MB & Pan-CNS synaptic plasticity."""
-        self.config.plasticity = not bool(frozen)
+        """Freeze (`True`) or unfreeze (`False`) all MB, Pan-CNS, SIZ homeostasis & NMJ PHP plasticity."""
+        f = bool(frozen)
+        self.config.plasticity = not f
         if self.mb is not None:
-            self.mb.freeze(bool(frozen))
+            self.mb.freeze(f)
         if self.pan_plasticity is not None:
-            self.pan_plasticity.freeze(bool(frozen))
+            self.pan_plasticity.freeze(f)
+        if hasattr(self, "engine") and self.engine is not None and hasattr(self.engine, "_siz_frozen"):
+            self.engine._siz_frozen = f
+        if hasattr(self, "body_port") and self.body_port is not None and hasattr(self.body_port, "freeze_php"):
+            self.body_port.freeze_php = f
+
+    def set_plasticity(self, enabled: bool) -> None:
+        """Convenience alias for `freeze_plasticity(not enabled)`."""
+        self.freeze_plasticity(not bool(enabled))
 
     def apply_drug(
         self,
@@ -936,20 +973,25 @@ class FlyNet:
         is_cuda_core = self.engine.device.type == "cuda"
         if self.mb is not None:
             k_upd = max(1, int(self.mb.edge_update_interval_ms))
-            need_atp = (self.glia is not None) and (((self.mb._step_counter + 1) % k_upd) == 0)
+            need_atp = (self.glia is not None) and (
+                (self.mb._step_counter == 0) or (((self.mb._step_counter + 1) % k_upd) == 0)
+            )
             need_pdf = self.peptides is not None
             atp_g_t: torch.Tensor | None = None
             pdf_v_t: torch.Tensor | None = None
             sky_d_t: torch.Tensor | None = None
             if is_cuda_core:
-                # Zero-sync GPU tensor handoff directly into MB & PanCNS CUDAGraphs (eliminates mid-step D2H stall!)
+                # Persistent GPU ATP gate prevents non-sync steps from overwriting mb._cg_atp_t with 1.0!
                 if need_atp:
-                    atp_g_t = self.glia._compute_atp_ltm_gate_tensor().reshape(()).to(dtype=torch.float32)
+                    self._cached_atp_g_t.copy_(self.glia._compute_atp_ltm_gate_tensor().reshape(()).to(dtype=torch.float32))
+                elif self.glia is None:
+                    self._cached_atp_g_t.fill_(1.0)
+                atp_g_t = self._cached_atp_g_t
                 if need_pdf:
                     pdf_v_t = self.peptides.r_occ[2].reshape(()).to(dtype=torch.float32)
                 if need_sky_sync:
                     sky_d_t = self.vision_port._sky_grad_deg_t.reshape(()).to(device=self.engine.device, dtype=torch.float32)
-                atp_g = 1.0
+                atp_g = self._cached_atp_g_f
                 pdf_v = self.viscera.pdf_level if self.viscera is not None else 0.60
             else:
                 sync_ts: list[torch.Tensor] = []
@@ -973,7 +1015,13 @@ class FlyNet:
                     packed = torch.stack(sync_ts).detach().cpu().tolist()
                     for tag_k, v_k in zip(sync_tags, packed):
                         sync_vals[tag_k] = float(v_k)
-                atp_g = sync_vals.get("atp", 1.0)
+                if "atp" in sync_vals:
+                    self._cached_atp_g_f = sync_vals["atp"]
+                    self._cached_atp_g_t.fill_(self._cached_atp_g_f)
+                elif self.glia is None:
+                    self._cached_atp_g_f = 1.0
+                    self._cached_atp_g_t.fill_(1.0)
+                atp_g = self._cached_atp_g_f
                 pdf_v = sync_vals.get("pdf", self.viscera.pdf_level if self.viscera is not None else 0.60)
                 if need_oa_sync:
                     self._last_oa_vuma1_f = sync_vals.get("oa", 0.0)
@@ -1029,7 +1077,15 @@ class FlyNet:
             sky_d_t = None
 
         if self.pan_plasticity is not None:
-            ka_da = self.mb.c_da_kc.max(dim=1).values if self.mb is not None else None
+            k_pan_upd = max(1, int(self.pan_plasticity.update_interval_ms))
+            need_ka_da = (self.mb is not None) and (
+                (k_pan_upd <= 1) or (((self.pan_plasticity._step_count + 1) % k_pan_upd) == 0)
+            )
+            ka_da = (
+                (self.mb.c_da_kc - self.mb.da_base_kc).clamp_min(0.0).max(dim=1).values
+                if need_ka_da
+                else None
+            )
             self.pan_plasticity.step_1ms(
                 self.engine,
                 dishabituate_signal=dishabituate_signal,
@@ -1048,18 +1104,24 @@ class FlyNet:
                 tarsal_sweet_6=tarsal_sweet_6,
                 tarsal_bitter_6=tarsal_bitter_6,
                 ka_local_da=ka_da,
+                is_sleeping=eff_sleeping,
                 return_metrics=False,
             )
 
         # Synaptic Homeostasis Hypothesis (SHY; Bushey, Tononi & Cirelli Science 2011) slow-wave downscaling!
-        if eff_sleeping and self.glia is not None:
+        # Strided at 50 ms during Stage-2 DEEP_PES (mathematically identical exponential decay, 50x fewer scatters!).
+        if eff_sleeping and slp_stage == 2 and self.glia is not None:
             dp = float(self.glia._last_delta_power) if is_cuda_core else self.glia.delta_wave_power
             if dp > 1e-4:
-                dt_s_1 = self.config.dt_ms * 1e-3
-                if self.mb is not None:
-                    self.mb.apply_shy_sleep_downscaling(dp, dt_s_1)
-                if self.pan_plasticity is not None:
-                    self.pan_plasticity.apply_shy_sleep_downscaling(dp, dt_s_1)
+                self._shy_acc_dt_s += self.config.dt_ms * 1e-3
+                self._shy_last_dp = dp
+                if self._shy_acc_dt_s >= 0.050:
+                    dt_flush = self._shy_acc_dt_s
+                    self._shy_acc_dt_s = 0.0
+                    if self.mb is not None:
+                        self.mb.apply_shy_sleep_downscaling(dp, dt_flush)
+                    if self.pan_plasticity is not None:
+                        self.pan_plasticity.apply_shy_sleep_downscaling(dp, dt_flush)
         return spikes
 
     @torch.no_grad()
@@ -1162,7 +1224,23 @@ class FlyNet:
             else s.odor
         )
         odor_cva_in = _extract_cva_from_odor(odor_eff, self._da1_glom_idx)
-        vis_contrast: float | None = _compute_visual_contrast(s.vision) if s.vision is not None else None
+        # Pre-upload & corneal-PSF pre-blur unchanged video frames once per outer `fly.step()` call
+        # so multi-substep calls (and 1 ms RL steps) never repeat F.conv2d ops, H2D copies, or ocelli D2H downloads!
+        dev = self.engine.device
+        s_vis_dev: Any = s.vision
+        vis_preblur: tuple[torch.Tensor, torch.Tensor | None] | None = None
+        pre_ocelli_3: np.ndarray | None = None
+        if s.vision is not None:
+            if isinstance(s.vision, torch.Tensor):
+                s_vis_dev = s.vision.detach().to(device=dev)
+            else:
+                s_vis_dev = torch.as_tensor(np.asarray(s.vision), device=dev)
+            if n_substeps >= 1 and hasattr(self.vision_port, "preblur_image_frame"):
+                vis_preblur = self.vision_port.preblur_image_frame(s_vis_dev)
+            if s.ocelli is None:
+                pre_ocelli_3 = self.ocelli_port.extract_dorsal_irradiance(vision=s_vis_dev)
+
+        vis_contrast: float | None = _compute_visual_contrast(s_vis_dev) if s.vision is not None else None
         pol_deg: float | None = float(s.sky_pol_degree) if float(s.sky_pol_degree) > 0.0 else None
         if s.sky_pol_angle_rad is None:
             pol_ang: float | None = None
@@ -1216,22 +1294,8 @@ class FlyNet:
         is_mujoco = self.config.body.startswith("mujoco")
         vel_scale = 0.08 if is_mujoco else 1.0
 
-        # Pre-upload & corneal-PSF pre-blur unchanged video frames once per outer `fly.step()` call
-        # so multi-substep calls (e.g. 16-17 ms @ 60 Hz) never repeat 8 F.conv2d ops, H2D copies, or 17 ocelli D2H downloads!
-        s_vis_dev: Any = s.vision
-        vis_preblur: tuple[torch.Tensor, torch.Tensor | None] | None = None
-        pre_ocelli_3: np.ndarray | None = None
-        if s.vision is not None:
-            if isinstance(s.vision, torch.Tensor):
-                s_vis_dev = s.vision.detach().to(device=dev)
-            else:
-                s_vis_dev = torch.as_tensor(np.asarray(s.vision), device=dev)
-            if n_substeps > 1 and hasattr(self.vision_port, "preblur_image_frame"):
-                vis_preblur = self.vision_port.preblur_image_frame(s_vis_dev)
-            if s.ocelli is None and last_pose.get("head_world_rotmat", None) is None:
-                pre_ocelli_3 = self.ocelli_port.extract_dorsal_irradiance(vision=s.vision)
-
-        for _ in range(n_substeps):
+        # Pre-upload handled above before `_compute_visual_contrast`
+        for sub_i in range(n_substeps):
             self.pharmacology.step_1ms(self.engine)
 
             sens_gate = self.glia.sensory_sleep_gate if self.glia is not None else 1.0
@@ -1264,7 +1328,7 @@ class FlyNet:
                 )
                 read_vis_sky = hasattr(self.vision_port, "_sky_grad_deg_t") and hasattr(self.vision_port, "_sky_grad_ang_t")
             if s.vision is not None or s.ocelli is not None:
-                use_pre_oc = pre_ocelli_3 is not None and r_head_w is None
+                use_pre_oc = pre_ocelli_3 is not None
                 self.ocelli_port.step_1ms(
                     self.engine,
                     ocelli=pre_ocelli_3 if use_pre_oc else s.ocelli,
@@ -1445,12 +1509,30 @@ class FlyNet:
                     dn_sums_t[name].add_(spikes.index_select(0, idx_t).mean())
 
             oa_val = min(1.0, self._last_oa_vuma1_f + self.pharmacology.pharm_oa_bath) if need_body_oa else 0.0
-            motor_out = self.body_port.step_1ms(
-                spikes,
-                engine=self.engine,
-                octopamine=oa_val,
-                inject_proprioception=True,
-            )
+            is_last_sub = sub_i == (n_substeps - 1)
+            if is_last_sub:
+                motor_out = self.body_port.step_1ms(
+                    spikes,
+                    engine=self.engine,
+                    octopamine=oa_val,
+                    inject_proprioception=True,
+                )
+            else:
+                try:
+                    motor_out = self.body_port.step_1ms(
+                        spikes,
+                        engine=self.engine,
+                        octopamine=oa_val,
+                        inject_proprioception=True,
+                        build_output=False,
+                    )
+                except TypeError:
+                    motor_out = self.body_port.step_1ms(
+                        spikes,
+                        engine=self.engine,
+                        octopamine=oa_val,
+                        inject_proprioception=True,
+                    )
             if motor_out.body_pose:
                 last_pose = motor_out.body_pose
                 self._last_body_pose = last_pose
@@ -1469,13 +1551,23 @@ class FlyNet:
         tel_tensors = [total_spikes_t, mbon_app_t, mbon_avd_t] + [dn_sums_t[k] for k in self._dn_telemetry_names]
         if need_oa_tel_sync:
             tel_tensors.append(self.engine.c_oa_vuma1.reshape(()).to(dtype=torch.float32))
-        tel_vals = torch.stack(tel_tensors).detach().cpu().tolist()
+        gpu_tel_map: dict[str, Any] | None = None
+        if dev.type == "cuda":
+            extra_names, extra_ts = self._collect_gpu_telemetry_tensors(dev)
+            base_n = len(tel_tensors)
+            tel_tensors.extend(extra_ts)
+            tel_vals = torch.stack(tel_tensors).detach().cpu().tolist()
+            gpu_tel_map = {nm: float(tel_vals[base_n + idx_k]) for idx_k, nm in enumerate(extra_names)}
+            if need_oa_tel_sync:
+                self._last_oa_vuma1_f = float(tel_vals[base_n - 1])
+        else:
+            tel_vals = torch.stack(tel_tensors).detach().cpu().tolist()
+            if need_oa_tel_sync:
+                self._last_oa_vuma1_f = float(tel_vals[-1])
         total_spikes = int(round(tel_vals[0]))
         mbon_app_spikes = float(tel_vals[1])
         mbon_avd_spikes = float(tel_vals[2])
         dn_spike_sums = {k: float(tel_vals[3 + i]) for i, k in enumerate(self._dn_telemetry_names)}
-        if need_oa_tel_sync:
-            self._last_oa_vuma1_f = float(tel_vals[-1])
 
         telemetry = self._build_telemetry(
             n_substeps=n_substeps,
@@ -1483,6 +1575,7 @@ class FlyNet:
             mbon_app_spikes=mbon_app_spikes,
             mbon_avd_spikes=mbon_avd_spikes,
             dn_spike_sums=dn_spike_sums,
+            gpu_tel=gpu_tel_map,
         )
         return FlyStepResult(motor=motor_out, telemetry=telemetry)
 
@@ -1509,10 +1602,14 @@ class FlyNet:
         dn_sums_t: dict[str, torch.Tensor] = {
             k: torch.zeros((), dtype=torch.float32, device=dev) for k in self._dn_telemetry_names
         }
-        atp_gate = self.glia.atp_ltm_gate if self.glia is not None else 1.0
+        atp_gate = (
+            self.glia.atp_ltm_gate
+            if (self.glia is not None and dpm_consolidation_drive_nS > 0.0)
+            else 1.0
+        )
 
         for step_i in range(n_ms):
-            if (step_i > 0) and ((step_i % 50) == 0) and (self.glia is not None):
+            if dpm_consolidation_drive_nS > 0.0 and (step_i > 0) and ((step_i % 50) == 0) and (self.glia is not None):
                 atp_gate = self.glia.atp_ltm_gate
             if len(self._idx_dpm) > 0 and dpm_consolidation_drive_nS > 0.0:
                 self.engine.add_external_conductance(
@@ -1541,15 +1638,34 @@ class FlyNet:
 
             need_oa_rest = self.config.body != "dn_direct" and hasattr(self.engine, "c_oa_vuma1")
             oa_rest = min(1.0, self._last_oa_vuma1_f + self.pharmacology.pharm_oa_bath) if need_oa_rest else 0.0
-            m_rest = self.body_port.step_1ms(
-                spikes, engine=self.engine, octopamine=oa_rest, inject_proprioception=True
-            )
+            if step_i == (n_ms - 1):
+                m_rest = self.body_port.step_1ms(
+                    spikes, engine=self.engine, octopamine=oa_rest, inject_proprioception=True
+                )
+            else:
+                try:
+                    m_rest = self.body_port.step_1ms(
+                        spikes, engine=self.engine, octopamine=oa_rest, inject_proprioception=True, build_output=False
+                    )
+                except TypeError:
+                    m_rest = self.body_port.step_1ms(
+                        spikes, engine=self.engine, octopamine=oa_rest, inject_proprioception=True
+                    )
             if m_rest.body_pose:
                 self._last_body_pose = m_rest.body_pose
             is_mj_rest = self.config.body.startswith("mujoco")
             vs_rest = 0.08 if is_mj_rest else 1.0
             self._last_v_fwd = float(np.clip(m_rest.forward * vs_rest, -1.5, 1.5))
             self._last_v_lat = float(np.clip(-m_rest.lateral * vs_rest, -1.5, 1.5))
+
+        if self._shy_acc_dt_s > 0.0 and self._shy_last_dp > 1e-4:
+            dt_flush = self._shy_acc_dt_s
+            dp_flush = self._shy_last_dp
+            self._shy_acc_dt_s = 0.0
+            if self.mb is not None:
+                self.mb.apply_shy_sleep_downscaling(dp_flush, dt_flush)
+            if self.pan_plasticity is not None:
+                self.pan_plasticity.apply_shy_sleep_downscaling(dp_flush, dt_flush)
 
         need_oa_rest_sync = (
             dev.type == "cuda"
@@ -1559,13 +1675,23 @@ class FlyNet:
         tel_tensors = [total_spikes_t, mbon_app_t, mbon_avd_t] + [dn_sums_t[k] for k in self._dn_telemetry_names]
         if need_oa_rest_sync:
             tel_tensors.append(self.engine.c_oa_vuma1.reshape(()).to(dtype=torch.float32))
-        tel_vals = torch.stack(tel_tensors).detach().cpu().tolist()
+        gpu_tel_map: dict[str, Any] | None = None
+        if dev.type == "cuda":
+            extra_names, extra_ts = self._collect_gpu_telemetry_tensors(dev)
+            base_n = len(tel_tensors)
+            tel_tensors.extend(extra_ts)
+            tel_vals = torch.stack(tel_tensors).detach().cpu().tolist()
+            gpu_tel_map = {nm: float(tel_vals[base_n + idx_k]) for idx_k, nm in enumerate(extra_names)}
+            if need_oa_rest_sync:
+                self._last_oa_vuma1_f = float(tel_vals[base_n - 1])
+        else:
+            tel_vals = torch.stack(tel_tensors).detach().cpu().tolist()
+            if need_oa_rest_sync:
+                self._last_oa_vuma1_f = float(tel_vals[-1])
         total_spikes = int(round(tel_vals[0]))
         mbon_app_spikes = float(tel_vals[1])
         mbon_avd_spikes = float(tel_vals[2])
         dn_spike_sums = {k: float(tel_vals[3 + i]) for i, k in enumerate(self._dn_telemetry_names)}
-        if need_oa_rest_sync:
-            self._last_oa_vuma1_f = float(tel_vals[-1])
 
         return self._build_telemetry(
             n_substeps=n_ms,
@@ -1573,11 +1699,96 @@ class FlyNet:
             mbon_app_spikes=mbon_app_spikes,
             mbon_avd_spikes=mbon_avd_spikes,
             dn_spike_sums=dn_spike_sums,
+            gpu_tel=gpu_tel_map,
         )
 
     def sleep(self, seconds: float = 5.0) -> NeuralTelemetry:
         """Enter biological `dFB/R5` sleep: clears `[K+]_o` 2.5x faster, restores `ATP`, decays sleep drive, and consolidates `Orb2` LTM."""
         return self.rest(seconds=seconds, dpm_consolidation_drive_nS=0.0, is_sleeping=True)
+
+    def _collect_gpu_telemetry_tensors(self, dev: torch.device) -> tuple[list[str], list[torch.Tensor]]:
+        """Gather all telemetry scalars as 0-D GPU tensors for ONE single batched D2H transfer."""
+        names: list[str] = []
+        ts: list[torch.Tensor] = []
+        z0 = torch.zeros((), dtype=torch.float32, device=dev)
+
+        def _add(nm: str, t: torch.Tensor) -> None:
+            names.append(nm)
+            ts.append(t.reshape(()).to(device=dev, dtype=torch.float32))
+
+        eng = self.engine
+        if getattr(eng, "_epg_idx_t", None) is not None and eng._epg_idx_t.numel() > 0:
+            act = eng._epg_trace
+            _add("cx_tot", act.sum())
+            _add("cx_x", (act * eng._epg_cos_t).sum())
+            _add("cx_y", (act * eng._epg_sin_t).sum())
+            v_epg = (eng.v_dend_mV.index_select(0, eng._epg_idx_t) - eng.e_l.squeeze(1).index_select(0, eng._epg_idx_t)).clamp_min(0.0)
+            _add("cx_vtot", v_epg.sum())
+            _add("cx_vx", (v_epg * eng._epg_cos_t).sum())
+            _add("cx_vy", (v_epg * eng._epg_sin_t).sum())
+
+        if self.mb is not None:
+            mb = self.mb
+            _add("kc_frac", (mb.kc_act_trace > 0.1).float().mean() if mb.n_kc > 0 else z0)
+            if mb.n_dan > 0:
+                if not hasattr(self, "_mb_pam_mask_t") or self._mb_pam_mask_dev != id(mb):
+                    pw = torch.mv(mb.w_dan_mbon, mb.dan_pam_mask) > 0.05
+                    pl = torch.mv(mb.w_dan_mbon, mb.dan_ppl1_mask) > 0.05
+                    self._mb_pam_mask_t = pw
+                    self._mb_ppl_mask_t = pl
+                    self._mb_pam_has = bool(pw.any().item())
+                    self._mb_ppl_has = bool(pl.any().item())
+                    self._mb_pam_mask_dev = id(mb)
+                _add("pam_da", mb.c_da_mbon[self._mb_pam_mask_t].mean() if self._mb_pam_has else mb.c_da_mbon.mean())
+                _add("ppl1_da", mb.c_da_mbon[self._mb_ppl_mask_t].mean() if self._mb_ppl_has else z0)
+            else:
+                _add("pam_da", z0)
+                _add("ppl1_da", z0)
+            _add("dpm_5ht", mb.dpm_5ht.mean())
+            _add("orb2_mean", mb.edge_orb2.mean() if mb.n_edges > 0 else z0)
+            _add("lh_app", mb.lhon_app_rate_hz)
+            _add("lh_avd", mb.lhon_avd_rate_hz)
+            _add("mb_app", mb.mbon_app_rate_hz)
+            _add("mb_avd", mb.mbon_avd_rate_hz)
+        else:
+            _add("kc_frac", eng.last_spikes.index_select(0, self._idx_kc).mean() if self._idx_kc.numel() > 0 else z0)
+
+        if self.glia is not None:
+            g = self.glia
+            _add("mean_atp", g.atp.mean())
+            _add("max_k", g.k_ext_mM.max())
+            _add("sp_press", g._sleep_pressure[0])
+            _add("er5_pwr", g._er5_aux_t[2])
+            _add("er5_hz", g._er5_aux_t[3])
+            if hasattr(g, "dfb_rate_hz") and isinstance(g.dfb_rate_hz, torch.Tensor) and g.dfb_rate_hz.numel() > 0:
+                _add("dfb_hz", g.dfb_rate_hz.mean())
+            elif hasattr(g, "_dfb_rate_hz") and isinstance(g._dfb_rate_hz, torch.Tensor) and g._dfb_rate_hz.numel() > 0:
+                _add("dfb_hz", g._dfb_rate_hz.mean())
+
+        if self.dendrites is not None:
+            vb = self.dendrites.v_branch_mV
+            _add("b_spread", (vb.max(dim=1).values - vb.min(dim=1).values).mean())
+
+        if self.pan_plasticity is not None:
+            pp = self.pan_plasticity
+            _add("cw0", pp.cx_cue_weights[0])
+            _add("cw1", pp.cx_cue_weights[1])
+            _add("cw2", pp.cx_cue_weights[2])
+            _add("wx", pp.pfna_wind_vec_allo[0])
+            _add("wy", pp.pfna_wind_vec_allo[1])
+            _add("pi0", pp.pi_food_state[0])
+            _add("pi1", pp.pi_food_state[1])
+
+        if self.peptides is not None and self.config.sex != "female":
+            pep = self.peptides
+            if hasattr(pep, "p1_courtship_state") and isinstance(pep.p1_courtship_state, torch.Tensor):
+                _add("pep_c", pep.p1_courtship_state[0])
+                _add("pep_a", pep.p1_aggression_state[0])
+                _add("pep_p", pep.song_cpg_state[0])
+                _add("pep_s", pep.song_cpg_state[1])
+                _add("pep_l", pep._agg_lunge_t[0])
+
+        return names, ts
 
     def _build_telemetry(
         self,
@@ -1587,56 +1798,132 @@ class FlyNet:
         mbon_app_spikes: float,
         mbon_avd_spikes: float,
         dn_spike_sums: Mapping[str, float],
+        gpu_tel: Mapping[str, float] | None = None,
     ) -> NeuralTelemetry:
         window_s = max(1e-6, (n_substeps * self.config.dt_ms) * 1e-3)
-        cx_heading, cx_strength = self.engine.compute_cx_compass()
         hunger = self.viscera.hunger_drive if self.viscera is not None else 0.45
-        if self.mb is not None:
-            kc_frac = self.mb.kc_active_fraction
-            pam_da = self.mb.pam_reward_da
-            ppl1_da = self.mb.ppl1_aversive_da
-            dpm_5ht = self.mb.dpm_5ht_level
-            orb2_mean = self.mb.orb2_ltm_mean
-            lh_val, mb_val, net_val = self.mb.compute_olfactory_valence(hunger_drive=hunger)
+        if gpu_tel is not None:
+            if "cx_tot" in gpu_tel:
+                tot_c = gpu_tel["cx_tot"]
+                if tot_c > 1e-6:
+                    cx_heading = math.atan2(gpu_tel["cx_y"], gpu_tel["cx_x"])
+                    cx_strength = min(1.0, math.hypot(gpu_tel["cx_x"], gpu_tel["cx_y"]) / (tot_c + 1e-9))
+                elif gpu_tel["cx_vtot"] > 1e-6:
+                    cx_heading = math.atan2(gpu_tel["cx_vy"], gpu_tel["cx_vx"])
+                    cx_strength = min(1.0, math.hypot(gpu_tel["cx_vx"], gpu_tel["cx_vy"]) / (gpu_tel["cx_vtot"] + 1e-9))
+                else:
+                    cx_heading, cx_strength = 0.0, 0.0
+            else:
+                cx_heading, cx_strength = 0.0, 0.0
+            kc_frac = gpu_tel["kc_frac"]
+            if self.mb is not None:
+                pam_da = gpu_tel["pam_da"]
+                ppl1_da = gpu_tel["ppl1_da"]
+                bath_5ht = max(0.0, float(getattr(self.engine, "pharm_5ht_bath", 0.0)))
+                dpm_5ht = gpu_tel["dpm_5ht"] + bath_5ht
+                orb2_mean = gpu_tel["orb2_mean"]
+                p_mb = self.mb.params
+                g_h = 0.70 + 0.65 * max(0.0, min(1.5, float(hunger)))
+                r_0 = float(p_mb["lh_valence_r0_hz"])
+                n_lh_min = min(int(self.mb.lhon_app_global_i.numel()), int(self.mb.lhon_avd_global_i.numel()))
+                n_mb_min = min(int(self.mb.mbon_app_loc.numel()), int(self.mb.mbon_avd_loc.numel()))
+                lh_gain = max(1.0, float(n_lh_min) / 10.0) if n_lh_min > 0 else 1.0
+                mb_gain = max(1.0, float(n_mb_min) / 6.0) if n_mb_min > 0 else 1.0
+                dr_la = max(0.0, gpu_tel["lh_app"]) * lh_gain
+                dr_lv = max(0.0, gpu_tel["lh_avd"]) * lh_gain
+                dr_ma = max(0.0, gpu_tel["mb_app"]) * mb_gain
+                dr_mv = max(0.0, gpu_tel["mb_avd"]) * mb_gain
+                lh_val = (g_h * dr_la - dr_lv) / (g_h * dr_la + dr_lv + r_0)
+                mb_val = (dr_ma - dr_mv) / (dr_ma + dr_mv + r_0)
+                net_val = max(-1.0, min(1.0, float(p_mb["lh_valence_w_lh"]) * lh_val + float(p_mb["lh_valence_w_mb"]) * mb_val))
+            else:
+                pam_da = ppl1_da = dpm_5ht = orb2_mean = lh_val = mb_val = net_val = 0.0
+            mean_atp = gpu_tel.get("mean_atp", 1.0)
+            max_k = gpu_tel.get("max_k", 4.5)
+            sp_press = gpu_tel.get("sp_press", 0.0)
+            dfb_hz = gpu_tel["dfb_hz"] if "dfb_hz" in gpu_tel else (self.glia.dfb_firing_rate_hz if self.glia is not None else 0.0)
+            er5_pwr = gpu_tel.get("er5_pwr", 0.0)
+            er5_hz = gpu_tel.get("er5_hz", 0.0)
+            b_spread = gpu_tel.get("b_spread", 0.0)
+            if self.pan_plasticity is not None:
+                cx_cue_w = (gpu_tel["cw0"], gpu_tel["cw1"], gpu_tel["cw2"])
+                wx, wy = gpu_tel["wx"], gpu_tel["wy"]
+                pfna_wind_hd = 0.0 if math.hypot(wx, wy) <= 1e-6 else float(math.atan2(wy, wx))
+                pi_fmem = gpu_tel["pi0"]
+                pi_home_act = gpu_tel["pi1"] > 0.5
+            else:
+                cx_cue_w = (1.0, 0.0, 0.0)
+                pfna_wind_hd = 0.0
+                pi_fmem = 0.0
+                pi_home_act = False
+            if self.peptides is None:
+                soc_mode = "idle"
+            elif "pep_c" in gpu_tel:
+                if getattr(self.peptides, "_last_mating_refractory", 0.0) > 0.50:
+                    soc_mode = "refractory"
+                else:
+                    c_v, a_v, u_p, u_s, lunge_v = gpu_tel["pep_c"], gpu_tel["pep_a"], gpu_tel["pep_p"], gpu_tel["pep_s"], gpu_tel["pep_l"]
+                    if lunge_v > 0.10:
+                        soc_mode = "lunge"
+                    elif a_v > 0.15 and a_v >= c_v:
+                        soc_mode = "threat"
+                    elif u_p > 0.15 and u_p >= u_s:
+                        soc_mode = "courtship_pulse"
+                    elif u_s > 0.15 and u_s > u_p:
+                        soc_mode = "courtship_sine"
+                    else:
+                        soc_mode = "idle"
+            else:
+                soc_mode = self.peptides.social_mode
         else:
-            kc_frac = (
-                float(self.engine.last_spikes.index_select(0, self._idx_kc).mean().item())
-                if self._idx_kc.numel() > 0
+            cx_heading, cx_strength = self.engine.compute_cx_compass()
+            if self.mb is not None:
+                kc_frac = self.mb.kc_active_fraction
+                pam_da = self.mb.pam_reward_da
+                ppl1_da = self.mb.ppl1_aversive_da
+                dpm_5ht = self.mb.dpm_5ht_level
+                orb2_mean = self.mb.orb2_ltm_mean
+                lh_val, mb_val, net_val = self.mb.compute_olfactory_valence(hunger_drive=hunger)
+            else:
+                kc_frac = (
+                    float(self.engine.last_spikes.index_select(0, self._idx_kc).mean().item())
+                    if self._idx_kc.numel() > 0
+                    else 0.0
+                )
+                pam_da = 0.0
+                ppl1_da = 0.0
+                dpm_5ht = 0.0
+                orb2_mean = 0.0
+                lh_val = 0.0
+                mb_val = 0.0
+                net_val = 0.0
+
+            mean_atp = self.glia.mean_atp if self.glia is not None else 1.0
+            max_k = self.glia.max_k_ext_mM if self.glia is not None else 4.5
+            sp_press = self.glia.sleep_pressure if self.glia is not None else 0.0
+            dfb_hz = self.glia.dfb_firing_rate_hz if self.glia is not None else 0.0
+            b_spread = (
+                float((self.dendrites.v_branch_mV.max(dim=1).values - self.dendrites.v_branch_mV.min(dim=1).values).mean().item())
+                if self.dendrites is not None
                 else 0.0
             )
-            pam_da = 0.0
-            ppl1_da = 0.0
-            dpm_5ht = 0.0
-            orb2_mean = 0.0
-            lh_val = 0.0
-            mb_val = 0.0
-            net_val = 0.0
+            if self.pan_plasticity is not None:
+                cx_cue_w = self.pan_plasticity.cx_cue_weights_vis_pol_wind
+                pfna_wind_hd = self.pan_plasticity.pfna_wind_heading_rad
+                pi_fmem = float(self.pan_plasticity.pi_food_memory)
+                pi_home_act = bool(self.pan_plasticity.pi_homing_active)
+            else:
+                cx_cue_w = (1.0, 0.0, 0.0)
+                pfna_wind_hd = 0.0
+                pi_fmem = 0.0
+                pi_home_act = False
+            soc_mode = self.peptides.social_mode if self.peptides is not None else "idle"
+            er5_hz = float(self.glia.er5_slow_wave_hz) if self.glia is not None else 0.0
+            er5_pwr = float(self.glia.er5_slow_wave_power) if self.glia is not None else 0.0
 
-        mean_atp = self.glia.mean_atp if self.glia is not None else 1.0
-        max_k = self.glia.max_k_ext_mM if self.glia is not None else 4.5
-        sp_press = self.glia.sleep_pressure if self.glia is not None else 0.0
-        dfb_hz = self.glia.dfb_firing_rate_hz if self.glia is not None else 0.0
         zt_h = self.viscera.circadian_hour if self.viscera is not None else 2.0
         hr_hz = self.viscera.heart_rate_hz if self.viscera is not None else 2.5
-        b_spread = (
-            float((self.dendrites.v_branch_mV.max(dim=1).values - self.dendrites.v_branch_mV.min(dim=1).values).mean().item())
-            if self.dendrites is not None
-            else 0.0
-        )
-        if self.pan_plasticity is not None:
-            cx_cue_w = self.pan_plasticity.cx_cue_weights_vis_pol_wind
-            pfna_wind_hd = self.pan_plasticity.pfna_wind_heading_rad
-            pi_fmem = float(self.pan_plasticity.pi_food_memory)
-            pi_home_act = bool(self.pan_plasticity.pi_homing_active)
-        else:
-            cx_cue_w = (1.0, 0.0, 0.0)
-            pfna_wind_hd = 0.0
-            pi_fmem = 0.0
-            pi_home_act = False
-        soc_mode = self.peptides.social_mode if self.peptides is not None else "idle"
         opto_heat = float(self.opto.optical_heating_delta_c)
-        er5_hz = float(self.glia.er5_slow_wave_hz) if self.glia is not None else 0.0
-        er5_pwr = float(self.glia.er5_slow_wave_power) if self.glia is not None else 0.0
         cib_hz = float(self.viscera.cibarial_pump_hz) if self.viscera is not None else 0.0
         nem_lvl = float(self.viscera.nemuri_level) if self.viscera is not None else 0.0
         jh_val = float(self.viscera.jh_hormone) if self.viscera is not None else 0.5
@@ -1713,7 +2000,7 @@ class FlyNet:
             if hasattr(self.world_port, "_seed"):
                 self.world_port._seed = s_i
             do_reseed = True
-        self.engine.reset_state(seed=seed, reseed_rng=do_reseed)
+        self.engine.reset_state(seed=seed, reseed_rng=do_reseed, reset_homeostasis=reset_plasticity_weights)
         self.pharmacology.reset(washout_drugs=washout_drugs, engine=self.engine)
         if self.mb is not None:
             self.mb.reset_state(reset_weights=reset_plasticity_weights, reset_traces=True)
@@ -1736,10 +2023,17 @@ class FlyNet:
         self.audition_port.reset()
         self.world_port.reset()
         self.opto.reset(clear_channels=True, clear_recorders=False)
-        self.body_port.reset()
+        try:
+            self.body_port.reset(reset_plasticity=reset_plasticity_weights)
+        except TypeError:
+            self.body_port.reset()
         self._last_v_fwd = 0.0
         self._last_v_lat = 0.0
         self._last_oa_vuma1_f = 0.0
+        self._cached_atp_g_t.fill_(1.0)
+        self._cached_atp_g_f = 1.0
+        self._shy_acc_dt_s = 0.0
+        self._shy_last_dp = 0.0
         self._last_body_pose = {}
 
     def close(self) -> None:
@@ -1754,7 +2048,14 @@ class FlyNet:
         eng_sd = self.engine.state_dict()
         arrays: dict[str, np.ndarray] = {
             "meta__schema_version": np.array([2], dtype=np.int32),
-            "meta__flynet_version": np.array(["1.5.3"]),
+            "meta__flynet_version": np.array(["1.6.0"]),
+            "meta__engine_v153_flags": np.array(
+                [
+                    1 if self.engine.enable_bilateral_em_completeness_scaling else 0,
+                    1 if self.engine.enable_intrinsic_cell_diversity else 0,
+                ],
+                dtype=np.int8,
+            ),
             "meta__preset": np.array([str(eng_sd["preset"])]),
             "meta__sex": np.array([str(self.config.sex)]),
             "meta__num_neurons": np.array([int(eng_sd["num_neurons"])], dtype=np.int64),
@@ -1928,6 +2229,12 @@ class FlyNet:
         if self.glia is not None:
             g = self.glia
             gp = g.params
+            if hasattr(g, "_g_ls") and hasattr(eng, "g_ls"):
+                g._g_ls.copy_(eng.g_ls.squeeze(1).detach())
+            if hasattr(g, "_g_ld") and hasattr(eng, "g_ld"):
+                g._g_ld.copy_(eng.g_ld.squeeze(1).detach())
+            if hasattr(g, "_g_tot") and hasattr(g, "_g_ls") and hasattr(g, "_g_ld"):
+                g._g_tot.copy_(g._g_ls + g._g_ld)
             g._g_katp_max.copy_(g._g_ls * float(gp["katp_g_rel_max"]))
             g._g_k_leak.copy_(g._g_ls * float(gp["k_leak_fraction"]))
             if g.sleep_circuit_indices.numel() > 0:
@@ -1980,11 +2287,25 @@ class FlyNet:
                     return z[v1_key][0]
                 return default
 
-            # 0. Developmental Individuality structural regeneration (must run BEFORE dynamic state restore)
+            # 0. Developmental Individuality & engine v1.5.3+ structural flag regeneration
             saved_ind_seed, saved_ind_cfg = parse_individuality_state_dict_numpy(z)
-            if (saved_ind_seed != self.engine.individual_seed) or (
+            cur_eng_flags = (
+                bool(self.engine.enable_bilateral_em_completeness_scaling),
+                bool(self.engine.enable_intrinsic_cell_diversity),
+            )
+            if "meta__engine_v153_flags" in files:
+                ef_arr = z["meta__engine_v153_flags"]
+                saved_eng_flags = (bool(int(ef_arr[0]) != 0), bool(int(ef_arr[1]) != 0))
+            else:
+                saved_eng_flags = cur_eng_flags
+            need_ind_rebuild = (saved_ind_seed != self.engine.individual_seed) or (
                 saved_ind_seed is not None and saved_ind_cfg != self.engine.individuality_config
-            ):
+            )
+            if need_ind_rebuild or (saved_eng_flags != cur_eng_flags):
+                self.engine.enable_bilateral_em_completeness_scaling = saved_eng_flags[0]
+                self.engine.enable_intrinsic_cell_diversity = saved_eng_flags[1]
+                self.config.enable_bilateral_em_completeness_scaling = saved_eng_flags[0]
+                self.config.enable_intrinsic_cell_diversity = saved_eng_flags[1]
                 clean_tables, _ = load_preset_tables(self.preset, data_dir=self.config.data_dir)
                 apply_developmental_variability(
                     self,

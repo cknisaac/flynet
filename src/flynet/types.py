@@ -52,6 +52,13 @@ class FlyConfig:
     individuality_config: Any | None = None
     enable_spatial_neuromod: bool = False
     spatial_neuromod_config: Any | None = None
+    enable_lal_dn_plasticity: bool = False
+    enable_opponent_z_wait: bool = False
+    exploration_babble_ns: float = 0.0
+    enable_multihop_and_disinh_plasticity: bool = True
+    enable_structural_brp_plasticity: bool = True
+    enable_bilateral_em_completeness_scaling: bool = True
+    enable_intrinsic_cell_diversity: bool = True
 
 
 @dataclass
